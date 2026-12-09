@@ -43,8 +43,7 @@ class Iap2SenderSession(
      */
     private val onEndpointUpdate: ((CarPlayEndpoint) -> Unit)? = null,
     /**
-     * 仅用于 MFi 挑战长度的按车机持久化记忆（[MfiLengthMemory]）。null = 只用进程内
-     * 内存表（单测/纯 JVM），不影响协议流程。
+     * 读取 Android 通信状态及按车机持久化 MFi 挑战长度（[MfiLengthMemory]）。
      */
     private val context: android.content.Context? = null,
     /**
@@ -720,8 +719,7 @@ class Iap2SenderSession(
      *
      * 此前这四条应答只存在于 WiFi 隧道的 MIB3 形态，蓝牙 bring-up 阶段收到同样订阅
      * 只会被丢进「非预期帧暂存区」不回状态；按 SPEC §2.8 发起方约 10 秒后会关掉
-     * 控制通道。`0x4158` 的空态字节与隧道侧共用 [Iap2SubscriptionReplies]，
-     * 避免一侧改了参数布局另一侧还在回旧帧。
+     * 控制通道。`0x4158` 与隧道侧共用 [CommunicationsUpdate]。
      *
      * `0x5200` 特判：车机可收清单里**明确没有** 0x52xx 时不回 `0x5201`，
      * 避免给不接受导航数据的车机塞越权消息；清单未到（null）则照回空态。
@@ -735,6 +733,11 @@ class Iap2SenderSession(
             AccessoryDeclaration.acceptsRouteGuidance() == false
         ) {
             log("iap2 0x5200 订阅但车机可收清单未声明导航引导——不回 0x5201（按声明裁剪）")
+            return true
+        }
+        if (replyId == Iap2SubscriptionReplies.COMMUNICATIONS_UPDATE) {
+            send(replyId, CommunicationsUpdate.reply(context, frame.body))
+            log("iap2 订阅应答 0x4157 → 0x4158")
             return true
         }
         val body = Iap2SubscriptionReplies.idleBodyFor(replyId) ?: return false

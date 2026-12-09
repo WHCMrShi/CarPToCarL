@@ -1962,8 +1962,10 @@ class AirPlayClient(
                     alive = { resources === scope && !scope.isClosed && socket?.isClosed == false },
                     nowPlayingProvider = { nowPlayingSource?.invoke() },
                     callStateProvider = { callStateSource?.invoke() ?: 0 },
-                    phoneListContext = context?.applicationContext?.takeIf { receiverIdentity() == "DELPHI AUDI 3162" },
-                    startPhoneListWorker = { task -> scope.start("airplay-phone-lists", body = task) },
+                    deviceContext = context?.applicationContext,
+                    startPhoneListWorker = if (context != null && receiverIdentity() == "DELPHI AUDI 3162") {
+                        { task -> scope.start("airplay-phone-lists", body = task) }
+                    } else null,
                     onAuthenticationFailure = {
                         scope.start("airplay-mfi-failure") {
                             if (owner != null) failMfiIfCurrent(owner, scope, generation)

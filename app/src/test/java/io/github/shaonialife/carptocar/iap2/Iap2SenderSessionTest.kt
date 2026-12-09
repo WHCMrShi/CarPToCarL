@@ -17,6 +17,27 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class Iap2SenderSessionTest {
     @Test
+    fun bluetoothCommunicationsReplyUsesRequestedFields() {
+        val pair = InMemoryStreamPair()
+        Iap2LinkChannel(pair.sideA).use { phone ->
+            Iap2LinkChannel(pair.sideB).use { car ->
+                assertTrue(car.awaitReady(3_000))
+                val session = Iap2SenderSession(phone, {})
+                val pump = Thread { session.pumpIncomingForever() }.apply { isDaemon = true; start() }
+                try {
+                    val request = Iap2Csm.param(8, byteArrayOf())
+                    assertTrue(car.sendControl(Iap2Csm.encode(0x4157, request)))
+                    val reply = Iap2Csm.Parser().offer(checkNotNull(car.recvControl(3_000))).single()
+                    assertEquals(Iap2Csm.Frame(0x4158, Iap2Csm.u8(8, 0)), reply)
+                } finally {
+                    phone.close()
+                    pump.join(3_000)
+                }
+            }
+        }
+    }
+
+    @Test
     fun fullBringUpAgainstMockAccessory() {
         val pair = InMemoryStreamPair()
         val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone")

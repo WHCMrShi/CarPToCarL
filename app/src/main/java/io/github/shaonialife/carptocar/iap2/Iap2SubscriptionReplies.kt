@@ -9,7 +9,7 @@ package io.github.shaonialife.carptocar.iap2
  * 收到同样订阅时只会被丢进「非预期帧暂存区」——车机白等。两条链路共用这一份定义，
  * 避免一侧改了参数布局、另一侧还在回旧字节。
  *
- * 报文体来源：`0x4158` 是奥迪 MIB3 Frida 抓包的逐字节常量（勿重新编码字段）；
+ * `0x4158` 由 [CommunicationsUpdate] 按车机订阅的参数读取 Android 当前状态。
  * `0x4155` / `0x4171` 与隧道侧既有的动态编码逐参数一致；`0x5201` 目前**只回空体**——
  * 真机没有 maneuver 样本，凭空编导航报文比不回更危险（见 SPEC §7「越权」条）。
  */
@@ -33,14 +33,6 @@ object Iap2SubscriptionReplies {
             else -> null
         }
 
-    /** 0x4158 CommunicationsUpdate 空态（无 SIM/无信号场景的可用占位），完整 CSM 帧。 */
-    internal val COMMUNICATIONS_UPDATE_IDLE: ByteArray =
-        hex(
-            "404000644158000500000100050001060005000200000e0004e697a053494de58da1" +
-                "00000500050100050006010005000700000500080000050009000005000a000005" +
-                "000b000005000c010005000d000005000e000005000f0000050010000005001100",
-        )
-
     /**
      * 生成应答报文体。
      *
@@ -52,12 +44,6 @@ object Iap2SubscriptionReplies {
         callState: Int = 0,
     ): ByteArray? =
         when (replyId) {
-            COMMUNICATIONS_UPDATE ->
-                COMMUNICATIONS_UPDATE_IDLE.copyOfRange(
-                    Iap2Csm.HEADER_BYTES,
-                    COMMUNICATIONS_UPDATE_IDLE.size,
-                )
-
             CALL_STATE_UPDATE -> Iap2Csm.param(CALL_STATE_PARAM, byteArrayOf(callState.toByte()))
             LIST_UPDATE ->
                 Iap2Csm.param(0x0000, byteArrayOf(0)) +
@@ -68,15 +54,4 @@ object Iap2SubscriptionReplies {
             ROUTE_GUIDANCE_UPDATE -> ByteArray(0)
             else -> null
         }
-
-    private const val HEX_DIGITS = "0123456789abcdef"
-
-    private fun hex(s: String): ByteArray {
-        val clean = s.replace(" ", "")
-        return ByteArray(clean.length / 2) { i ->
-            val hi = HEX_DIGITS.indexOf(clean[i * 2])
-            val lo = HEX_DIGITS.indexOf(clean[i * 2 + 1])
-            ((hi shl 4) or lo).toByte()
-        }
-    }
 }

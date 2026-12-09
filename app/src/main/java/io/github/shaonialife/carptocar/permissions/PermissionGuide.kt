@@ -77,7 +77,7 @@ internal class PermissionGuide(
                     finish()
                     return
                 }
-                show("连接权限设置", "将集中申请附近设备、精确位置（核对车机热点，不读取坐标）和通知权限。系统可能分组确认。\n\n随后可选设置暗幕与后台打开界面、后台运行、音乐信息；每项均可跳过。已授权项自动跳过，拒绝后不再自动申请。",
+                show("连接权限设置", "将集中申请附近设备、精确位置（核对车机热点，不读取坐标）和通知权限。电话状态权限为可选，用于向车机报告网络注册与通话状态。系统可能分组确认。\n\n随后可选设置暗幕与后台打开界面、后台运行、音乐信息；每项均可跳过。已授权项自动跳过，拒绝后不再自动申请。",
                     "开始设置", { moveNext(step); advance() }, { finish() })
             }
             PermissionGuidePlan.RUNTIME -> {
@@ -158,6 +158,7 @@ internal class PermissionGuide(
     private fun missingRuntime(): List<String> = buildList {
         add(Manifest.permission.BLUETOOTH_CONNECT)
         add(Manifest.permission.BLUETOOTH_SCAN)
+        if (activity.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) add(Manifest.permission.READ_PHONE_STATE)
         if (Build.VERSION.SDK_INT >= 33) {
             add(Manifest.permission.NEARBY_WIFI_DEVICES)
             add(Manifest.permission.POST_NOTIFICATIONS)

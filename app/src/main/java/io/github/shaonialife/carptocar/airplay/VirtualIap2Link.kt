@@ -3,6 +3,7 @@ package io.github.shaonialife.carptocar.airplay
 import android.content.Context
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
+import io.github.shaonialife.carptocar.iap2.CommunicationsUpdate
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSender
 import io.github.shaonialife.carptocar.iap2.Iap2CapabilityReport
 import io.github.shaonialife.carptocar.iap2.Iap2Csm
@@ -76,7 +77,7 @@ class VirtualIap2Link(
     /** Must only enqueue owner-scoped recovery; invoked under the link lock, at most once. */
     private val onAuthenticationFailure: (() -> Unit)? = null,
     private val onAuthenticationComplete: (() -> Unit)? = null,
-    private val phoneListContext: Context? = null,
+    private val deviceContext: Context? = null,
     private val startPhoneListWorker: ((() -> Unit) -> Unit)? = null,
 ) : AutoCloseable {
     @Volatile private var closed = false
@@ -288,7 +289,7 @@ class VirtualIap2Link(
     }
 
     private fun answerPhoneListLocked(body: ByteArray) {
-        val context = phoneListContext
+        val context = deviceContext
         val start = startPhoneListWorker
         val request = PhoneListUpdate.Request.parse(body)
         val empty = Iap2SubscriptionReplies.idleBodyFor(LIST_UPDATE)!!
@@ -736,8 +737,8 @@ class VirtualIap2Link(
 
             START_COMMUNICATIONS_UPDATES -> {
                 if (!mib3) return
-                sendRawCsmLocked(Iap2SubscriptionReplies.COMMUNICATIONS_UPDATE_IDLE)
-                log("IAPLINK: MIB3 0x4157 → 0x4158（空态）")
+                sendCsmLocked(Iap2SubscriptionReplies.COMMUNICATIONS_UPDATE, CommunicationsUpdate.reply(deviceContext, frame.body))
+                log("IAPLINK: MIB3 0x4157 → 0x4158")
             }
 
             // 车机点名要 CarPlay 导航引导数据（MIB3 4398/CL3B 投仪表/HUD 的入口）。
@@ -943,7 +944,7 @@ class VirtualIap2Link(
 
     /**
      * 0xAA05 后的突发（Frida：真机在认证成功后立即发这一批，先于车机的订阅请求）。
-     * 0xFFFA/0xFFF0/0x4158/0x5001 用逐字节常量——字段布局只存在于真机抓包里，
+     * 0xFFFA/0xFFF0/0x5001 用逐字节常量——字段布局只存在于真机抓包里，
      * 重新编码极易走样（对照 AADisplay WifiIap2Link 的 Frida 常量）。
      */
     private fun sendMib3BurstLocked() {
@@ -1159,14 +1160,6 @@ class VirtualIap2Link(
                     "0500100000050012000005001a8000250001000500000000080001000000000005" +
                     "000500000500060000050007000005001000",
             )
-
-        /**
-         * 0x4158 CommunicationsUpdate 空态。字节定义已收口到
-         * [Iap2SubscriptionReplies]（蓝牙与隧道两条链路共用同一份），
-         * 这里只留别名给既有单测，别再复制一份 hex。
-         */
-        internal val MIB3_COMMUNICATIONS_UPDATE_IDLE: ByteArray
-            get() = Iap2SubscriptionReplies.COMMUNICATIONS_UPDATE_IDLE
 
         private fun hex(s: String): ByteArray {
             val clean = s.replace(" ", "")

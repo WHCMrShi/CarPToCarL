@@ -415,13 +415,21 @@ class VirtualIap2LinkTest {
             VirtualIap2Link.MIB3_NOW_PLAYING_UPDATE_IDLE.toList(),
             h.lastRawFrameOf(0x5001)!!.toList(),
         )
-        assertEquals(
-            VirtualIap2Link.MIB3_COMMUNICATIONS_UPDATE_IDLE.toList(),
-            run {
-                h.carSends(0x4157)
-                h.lastRawFrameOf(0x4158)!!.toList()
-            },
-        )
+    }
+
+    @Test
+    fun communicationsReplyUsesEachRequestsFields() {
+        val h = Harness()
+        try {
+            h.readyForSubscriptions()
+            for (id in listOf(7, 17)) {
+                assertEquals(listOf(0x4158), h.carSends(0x4157, Iap2Csm.param(id, byteArrayOf())))
+                val frame = Iap2Csm.Parser().offer(h.lastRawFrameOf(0x4158)!!).single()
+                assertEquals(listOf(Iap2Csm.Param(id, byteArrayOf(0))), Iap2Csm.parseParams(frame.body))
+            }
+        } finally {
+            h.link.close()
+        }
     }
 
     /** 走完 MIB3 识别 + MFi，停在「车机即将订阅」之前。 */
