@@ -1,8 +1,13 @@
 package io.github.shaonialife.carptocar.airplay
 
+import io.github.shaonialife.carptocar.claimEndpointSetup
+import io.github.shaonialife.carptocar.hasLiveAirPlayStream
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
+import io.github.shaonialife.carptocar.util.WorkEpoch
+import io.github.shaonialife.carptocar.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
@@ -10,9 +15,47 @@ import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class AirPlayLifecycleTest {
+    @Test fun freezeRecoveryCanReplaceOnlyTheInterruptedStreamWithClosedControl() {
+        ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use { server ->
+            val client = client(server.localPort)
+            val sender = VideoSender("127.0.0.1", server.localPort, StreamFrameCipher.ChaCha(ByteArray(32)),
+                1412, 654, log = {}, uptimeMillis = { 1_000L })
+            val setups = WorkEpoch()
+            val starting = AtomicBoolean(false)
+            fun claim(interrupted: WorkEpoch.Ticket? = null) =
+                setups.replaceIf { claimEndpointSetup(starting, sender.isRunning, client, interrupted) }
+            val interrupted = requireNotNull(claim())
+            try {
+                assertTrue(connect(client))
+                server.accept().use {
+                    assertFalse(hasLiveAirPlayStream(sender, client))
+                    assertNull(claim(interrupted)) // The current SETUP already has a live control connection.
+                    assertTrue(sender.startPassthrough())
+                    starting.set(false) // SETUP finished, data stream is running.
+                    assertTrue(hasLiveAirPlayStream(sender, client))
+                    assertNull(claim(interrupted))
+
+                    client.close()
+                    assertTrue(sender.isRunning)
+                    assertFalse(hasLiveAirPlayStream(sender, client))
+                    assertNull(claim()) // Ordinary duplicate endpoint.
+                    val successor = requireNotNull(claim(interrupted))
+
+                    sender.stop() // Successor is negotiating and has no running video yet.
+                    assertNull(claim(interrupted))
+                    assertTrue(successor.isCurrent)
+                }
+            } finally {
+                sender.stop()
+                client.dispose()
+            }
+        }
+    }
+
     @Test fun ordinaryPairingClosePreservesFailureObserverUntilDisposal() {
         val client = client(1)
         val observer: () -> Unit = {}

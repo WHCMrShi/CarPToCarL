@@ -76,6 +76,23 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+/** 控制连接关闭后，发送器可能仍在重试视频端口。 */
+internal fun hasLiveAirPlayStream(sender: VideoSender?, client: AirPlayClient?): Boolean =
+    sender?.isRunning == true && client?.controlConnectionAlive == true
+
+/** 在 SETUP 轮次锁内调用。普通端点保留推流；停顿恢复只能接替当时的轮次。 */
+internal fun claimEndpointSetup(
+    starting: AtomicBoolean,
+    videoRunning: Boolean,
+    client: AirPlayClient?,
+    interruptedSetup: WorkEpoch.Ticket?,
+): Boolean {
+    val ownsInterruptedSetup = interruptedSetup?.isCurrent == true
+    val interruptedControlAlive = if (ownsInterruptedSetup) client?.controlConnectionAlive else null
+    if (videoRunning && interruptedControlAlive != false) return false
+    return starting.compareAndSet(false, true) || (ownsInterruptedSetup && interruptedControlAlive != true)
+}
+
 /**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
  *
@@ -1025,9 +1042,10 @@ object SessionController {
             return
         }
         val work = connectionWork.capture()
+        val interruptedSetup = setupWork.capture()
         Bg.run("freeze-recovery") {
             try {
-                recoverAfterFreeze(frozenMillis, work)
+                recoverAfterFreeze(frozenMillis, work, interruptedSetup)
             } catch (error: Exception) {
                 appendLog("PROC: 解冻恢复异常 - ${error.message ?: error.javaClass.simpleName}")
             } finally {
@@ -1042,15 +1060,19 @@ object SessionController {
      * 退避间隔逐轮翻倍（3/6/12/24 秒）：车机撤会话后要先关旧会话、再重新开放 AirPlay
      * 端口，这段时间里猛怼只会被 Connection refused 打回来，还多刷一堆失败日志。
      */
-    private fun recoverAfterFreeze(frozenMillis: Long, work: WorkEpoch.Ticket) {
+    private fun recoverAfterFreeze(frozenMillis: Long, work: WorkEpoch.Ticket, interruptedSetup: WorkEpoch.Ticket) {
         val cancelled = { connectCancelled || !work.isCurrent }
+        fun streamAlive(): Boolean {
+            val sender = videoSender
+            return hasLiveAirPlayStream(sender, currentClient) && videoSender === sender
+        }
         if (cancelled()) return
         val seconds = frozenMillis / 1_000
         // 解冻瞬间大量积压回调正在涌出，先让渲染/推流线程把这口气喘完再判定
         sleepQuietly(1_500)
         if (cancelled()) return
-        if (isStreaming()) {
-            appendLog("PROC: 解冻 ${seconds}s 后画面仍在推（CarLife 直通没断）——无需重建")
+        if (streamAlive()) {
+            appendLog("PROC: 心跳迟到 ${seconds}s 后，AirPlay 控制连接仍在，视频发送器运行中")
             return
         }
         val endpoint = lastGoodEndpoint
@@ -1065,7 +1087,7 @@ object SessionController {
                     airPlayAlive -> "端口仍可达"
                     else -> "不可达（多半已被车机撤掉会话）"
                 } +
-                "，推流=" + (if (isStreaming()) "在" else "已断"),
+                "，视频发送器运行=${isStreaming()}，控制连接存活=${currentClient?.controlConnectionAlive}",
         )
         if (endpoint == null) {
             // 还没有热点凭据：重连只能靠车机重新下发 0x4301，先把蓝牙监听拉起来等
@@ -1074,35 +1096,29 @@ object SessionController {
             return
         }
         recoveryBackoffMillis.forEachIndexed { index, delay ->
-            if (cancelled() || isStreaming()) return
+            if (cancelled() || streamAlive()) return
             sleepQuietly(delay)
-            if (cancelled() || isStreaming()) return
+            if (cancelled() || streamAlive()) return
             appendLog(
                 "PROC: 重建会话 第 ${index + 1}/${recoveryBackoffMillis.size} 次" +
                     "（退避 ${delay}ms · 端点 ${endpoint.ssid}）",
             )
-            // 上一轮可能卡在「会话处理中」：冻结后它已不可能再推进，强释放让本轮进场。
-            // 不清的话 onCarPlayEndpoint 会直接以「已有会话在处理中」把恢复请求丢掉。
-            if (sessionStarting.get()) {
-                appendLog("PROC: 上一轮仍占着「会话处理中」——强制释放后重走交接")
-                work.runIfCurrent { setupWork.end(); clearSessionStarting() }
-            }
             work.runIfCurrent { restartBluetoothForRecovery() }
-            onCarPlayEndpoint(endpoint, "解冻后自动恢复 #${index + 1}", work)
+            onCarPlayEndpoint(endpoint, "解冻后自动恢复 #${index + 1}", work, interruptedSetup = interruptedSetup)
             // 给这一轮交接起步的时间：配对 + SETUP + RECORD 正常在 3~6 秒内出首帧
             var waited = 0L
             while (waited < RECOVERY_SETTLE_MILLIS) {
                 sleepQuietly(500)
                 waited += 500
-                if (cancelled() || isStreaming()) break
+                if (cancelled() || streamAlive()) break
             }
             if (cancelled()) return
-            if (isStreaming()) {
+            if (streamAlive()) {
                 appendLog("PROC: ✓ 会话已自动恢复（第 ${index + 1} 次尝试）")
                 return
             }
         }
-        if (!cancelled() && !isStreaming()) {
+        if (!cancelled() && !streamAlive()) {
             appendLog(
                 "PROC: 自动恢复未成功（${recoveryBackoffMillis.size} 次退避都没起来）——" +
                     "请手动点「启动连接」；若反复如此，把日志发出来",
@@ -3854,6 +3870,7 @@ object SessionController {
         source: String,
         work: WorkEpoch.Ticket = connectionWork.capture(),
         sourceCurrent: () -> Boolean = { true },
+        interruptedSetup: WorkEpoch.Ticket? = null,
     ) {
         val context = appContext ?: return
         val inviteGeneration = pendingCtrlInvite.currentGeneration()
@@ -3863,20 +3880,14 @@ object SessionController {
             return
         }
         val endpoint = selectFixedEndpoint(context, incoming) ?: return
-        // 冗余端点防护：接收端控制器（DiPlay 实测）在我们配对推流后才完成既有的
-        // RFCOMM 重连并重发 0x4301。此时重启配对会 retireSession 掉健康会话
-        // （编码器 stop 竞态 = 「连上后自动断开」循环的根因）。推流中的端点一律忽略；
-        // 真断连时推流自行终止（isRunning=false），下一个端点自然接续重连。
-        if (videoSender?.isRunning == true) {
-            appendLog(">>> [$source] 会话推流中——忽略冗余端点（接收端周期重连的重复 0x4301）")
-            return
-        }
         var accepted: WorkEpoch.Ticket? = null
         work.runIfCurrent {
-            if (!compatSuppressed && sourceCurrent() && sessionStarting.compareAndSet(false, true)) {
+            if (!compatSuppressed && sourceCurrent()) {
+                accepted = setupWork.replaceIf {
+                    claimEndpointSetup(sessionStarting, isStreaming(), currentClient, interruptedSetup)
+                } ?: return@runIfCurrent
                 if (endpoint !== rememberedEndpoint && endpoint.ssid.isNotEmpty()) freshWifiThisStart =
                     Iap2SenderSession.WifiConfiguration(endpoint.ssid, endpoint.passphrase, endpoint.channel, endpoint.securityType)
-                accepted = setupWork.replace()
                 rememberedSetup = if (rememberedWifi?.wifi?.let {
                     it.ssid == endpoint.ssid && it.passphrase == endpoint.passphrase && it.securityType == endpoint.securityType
                 } == true) accepted else null
@@ -3885,7 +3896,11 @@ object SessionController {
         }
         val setup = accepted
         if (setup == null) {
-            appendLog(">>> [$source] 已有会话在处理中，忽略本次端点（等待上一轮结束）")
+            if (isStreaming()) {
+                appendLog(">>> [$source] 会话推流中——忽略冗余端点（接收端周期重连的重复 0x4301）")
+            } else {
+                appendLog(">>> [$source] 已有会话在处理中，忽略本次端点（等待上一轮结束）")
+            }
             return
         }
         notifyConnectionStatusChanged()

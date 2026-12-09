@@ -7,6 +7,7 @@ internal class WorkEpoch {
     fun capture(): Ticket = Ticket(identity)
     fun begin() = synchronized(lock) { if (identity == null) identity = Any() }
     fun replace(): Ticket = synchronized(lock) { identity = Any(); capture() }
+    fun replaceIf(accept: () -> Boolean): Ticket? = synchronized(lock) { if (accept()) replace() else null }
     fun end() = synchronized(lock) { identity = null }
 
     inner class Ticket internal constructor(private val value: Any?) {
