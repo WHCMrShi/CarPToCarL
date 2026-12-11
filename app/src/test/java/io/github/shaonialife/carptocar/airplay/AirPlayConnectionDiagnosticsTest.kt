@@ -10,7 +10,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 
 class AirPlayConnectionDiagnosticsTest {
-    @Test fun type130TunnelSilentlySkipsPhoneMessagesInFragmentedAndMixedPackages() {
+    @Test fun type130TunnelSilentlySkipsIgnoredMessagesInFragmentedAndMixedPackages() {
         val logs = mutableListOf<String>()
         val endpoint = CarPlayEndpoint("test", "", 0, 0, 7000, null, null, null, listOf("127.0.0.1"))
         val client = AirPlayClient(endpoint, logs::add)
@@ -30,9 +30,10 @@ class AirPlayConnectionDiagnosticsTest {
                 }
                 val phone = Iap2Csm.encode(0x4171, byteArrayOf(0x12, 0x34, 0x56))
                 repeat(24) { receive(phone) }
-                receive(phone.copyOfRange(0, 7))
+                val location = Iap2Csm.encode(0xFFFB, byteArrayOf(0x40, 0x40, 0x12))
+                receive(location.copyOfRange(0, 7))
                 assertTrue(logs.isEmpty())
-                receive(phone.copyOfRange(7, phone.size) + Iap2Csm.encode(0x6802, byteArrayOf(0x78)) + phone)
+                receive(location.copyOfRange(7, location.size) + Iap2Csm.encode(0x6802, byteArrayOf(0x78)) + Iap2Csm.encode(0xA101))
                 val line = logs.single()
                 assertTrue(line.contains("msg #1 id=0x6802"))
                 assertTrue(line.endsWith("hex=78"))

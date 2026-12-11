@@ -4,11 +4,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
-class CarLifePhoneStateTest {
+class CarLifeIgnoredCommandTest {
     @Test
     fun repeatedPhoneReportsAreSilentAndLeaveTheNextCommandAligned() {
         val next = command(0x1FFFF, byteArrayOf(7))
@@ -27,11 +28,22 @@ class CarLifePhoneStateTest {
     private fun command(id: Int, body: ByteArray = byteArrayOf()): ByteArray =
         ByteBuffer.allocate(8 + body.size).putShort(body.size.toShort()).putShort(0).putInt(id).put(body).array()
 
-    private fun readLog(input: InputStream): List<String> {
+    @Test
+    fun vehicleQueryAndSubscriptionControlsProduceNoReplyOrLog() {
+        val next = command(0x1FFFF, byteArrayOf(7))
+        val module = CarLifeProtocol.pbVarint(1, 1) + CarLifeProtocol.pbVarint(3, 5)
+        val ignored = command(0x10031) + command(0x10033, module) + command(0x10034, module)
+        val output = ByteArrayOutputStream()
+        assertEquals(readLog(next.inputStream()), readLog((ignored + next).inputStream(), output))
+        assertEquals(0, output.size())
+    }
+
+    private fun readLog(input: InputStream, output: ByteArrayOutputStream = ByteArrayOutputStream()): List<String> {
         val lines = mutableListOf<String>()
         val client = CarLifeHuClient(log = lines::add, onVideoFrame = { _, _, _ -> })
         val running = CarLifeHuClient::class.java.getDeclaredField("running").apply { isAccessible = true }
         (running.get(client) as AtomicBoolean).set(true)
+        CarLifeHuClient::class.java.getDeclaredField("cmdOut").apply { isAccessible = true }.set(client, output)
         CarLifeHuClient::class.java.getDeclaredMethod("cmdReader", InputStream::class.java)
             .apply { isAccessible = true }.invoke(client, input)
         return lines

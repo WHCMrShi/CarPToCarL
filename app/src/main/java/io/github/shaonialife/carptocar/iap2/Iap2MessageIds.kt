@@ -66,8 +66,14 @@ object Iap2MessageIds {
     const val STOP_ROUTE_GUIDANCE_UPDATES = 0x5203
     const val START_POWER_UPDATES = 0xAE00
 
-    /** Q4 忽略这两组电话和列表消息。链路层仍按序确认收包。 */
-    internal fun isTelephonyMessage(id: Int): Boolean = id in 0x4154..0x4161 || id in 0x4170..0x4172
+    /** Q4 应用层跳过的消息。链路层照常按序确认。 */
+    internal fun isIgnoredControlMessage(id: Int): Boolean =
+        when (id) {
+            in 0x4154..0x4161, in 0x4170..0x4172 -> true // 电话与通讯录
+            in 0xA100..0xA102 -> true // 车况订阅与更新
+            0xFFF0, in 0xFFFA..0xFFFC -> true // 定位状态、订阅与样本
+            else -> false
+        }
 
     // ---- 车机（配件）侧的其余启用模块，见 docs/mib3-firmware-3874.md 第 5 节 ----
     // 命名只求「日志里看得懂是哪一族的帧」，具体子类型用原始 ID 一并打印。
@@ -80,16 +86,6 @@ object Iap2MessageIds {
 
     /** MFi 证书序号（**仅控制会话版本 2** 使用，配件 → 手机）。 */
     const val MFI_AUTH_SERIAL_NUMBER = 0xAA06
-
-    /** 定位：0xFFFA 订阅 / 0xFFFB 样本（车机每秒推一次 GPS）/ 0xFFFC 停止 / 0xFFF0 GPRMC 状态。 */
-    const val START_LOCATION_INFORMATION = 0xFFFA
-    const val LOCATION_INFORMATION = 0xFFFB
-    const val STOP_LOCATION_INFORMATION = 0xFFFC
-    const val LOCATION_GPRMC_STATUS = 0xFFF0
-
-    /** 车况（MIB3 本车未启用，dataGeneratorEnabled=false）。 */
-    const val START_VEHICLE_STATUS_UPDATES = 0xA100
-    const val VEHICLE_STATUS_UPDATE = 0xA101
 
     fun nameOf(messageId: Int): String =
         when (messageId) {
@@ -114,12 +110,6 @@ object Iap2MessageIds {
             START_POWER_UPDATES -> "StartPowerUpdates"
             REQUEST_APP_LAUNCH -> "RequestAppLaunch"
             MFI_AUTH_SERIAL_NUMBER -> "AccessoryAuthenticationSerialNumber"
-            START_LOCATION_INFORMATION -> "StartLocationInformation"
-            LOCATION_INFORMATION -> "LocationInformation"
-            STOP_LOCATION_INFORMATION -> "StopLocationInformation"
-            LOCATION_GPRMC_STATUS -> "LocationGPRMCStatus"
-            START_VEHICLE_STATUS_UPDATES -> "StartVehicleStatusUpdates"
-            VEHICLE_STATUS_UPDATE -> "VehicleStatusUpdate"
             // 其余 144 条规范消息交给同一张目录（Apple 规格档案生成）。
             // 这里**不再写泛化区间**（如 0xAE00..0xAE03）：泛化名会盖掉
             // 目录里的精确名（0xAE02 是 StopPowerUpdates，不是「PowerUpdates」）。

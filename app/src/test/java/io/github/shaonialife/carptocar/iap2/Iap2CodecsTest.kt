@@ -99,7 +99,7 @@ class Iap2CodecsTest {
             Iap2Csm.encode(0x4170, embeddedFrame) + Iap2Csm.encode(0x4172) +
             Iap2Csm.encode(after.messageId, after.body)
         for (split in 0..stream.size) {
-            val parser = Iap2Csm.Parser(ignoreTelephony = true)
+            val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
             val frames = parser.offer(stream, 0, split) + parser.offer(stream, split)
             assertEquals("split=$split", listOf(before, after), frames)
         }
@@ -107,7 +107,7 @@ class Iap2CodecsTest {
 
     @Test
     fun maximumLengthIgnoredFrameAndInvalidHeaderLeaveNextMessageReadable() {
-        val parser = Iap2Csm.Parser(ignoreTelephony = true)
+        val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
         val ignored = Iap2Csm.encode(0x4171, ByteArray(Iap2Csm.MAX_FRAME_BYTES - Iap2Csm.HEADER_BYTES) { 0x40 })
         val invalid = byteArrayOf(0x40, 0x40, 0, 3)
         val next = Iap2Csm.encode(0x5200)

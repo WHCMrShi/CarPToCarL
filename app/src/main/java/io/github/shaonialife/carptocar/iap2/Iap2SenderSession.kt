@@ -92,7 +92,7 @@ class Iap2SenderSession(
      */
     private val deviceName: String = IAP2_DEVICE_NAME
 
-    private val parser = Iap2Csm.Parser(ignoreTelephony = true)
+    private val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
 
     /** 刚解析、尚未分类的帧（到达顺序）。 */
     private val receivedFrames = ArrayDeque<Iap2Csm.Frame>()
@@ -196,13 +196,6 @@ class Iap2SenderSession(
      * 仍无 0x57xx，宝马 iD9 形态）才跳过旧协议。
      */
     private var wifiGen: ReceiverProfile.WifiGen = ReceiverProfile.WifiGen.UNKNOWN
-
-    /**
-     * 「车机没声明能收」的处理已收口到 [AccessoryDeclaration.noteSend]：
-     * 绝大多数消息只记 WARN 照发（清单只能证明「有」不能证明「没有」），
-     * 只有 `0xA100` / `0xFFF0` 两条有真机重启证据的 MIB3 专用消息按声明裁掉。
-     * 判据与去重跨蓝牙/隧道两条链路共用，别在这里再写一份。
-     */
 
     internal companion object {
         /**
@@ -725,7 +718,7 @@ class Iap2SenderSession(
 
     /**
      * Phase 2 过渡：bring-up 完成后保持链路打开，持续记录配件发来的控制消息
-     * （如 0x4E0E 后重发的 0x5703、位置请求 0xFFFA 等），直到链路断开。
+     * （如 0x4E0E 后重发的 0x5703），直到链路断开。
      * 真实无线 CarPlay 中这条控制通道与 AirPlay 会话并存于整个连接生命周期。
      */
     fun pumpIncomingForever() {

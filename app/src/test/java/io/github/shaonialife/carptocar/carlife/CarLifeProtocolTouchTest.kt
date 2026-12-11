@@ -12,6 +12,14 @@ import org.junit.Test
  */
 class CarLifeProtocolTouchTest {
     @Test
+    fun voiceHardKeyUsesTheTouchCommandAndSdkKeycodes() {
+        assertEquals(0x00068008, CarLifeProtocol.TOUCH_CAR_HARD_KEY_CODE)
+        assertEquals(33, CarLifeProtocol.HardKey.VR_START)
+        assertEquals(34, CarLifeProtocol.HardKey.VR_STOP)
+        assertArrayEquals(byteArrayOf(0x08, 0x21), CarLifeProtocol.carHardKeyCode(CarLifeProtocol.HardKey.VR_START))
+    }
+
+    @Test
     fun `单点负载只有 x 和 y 两个字段`() {
         // x=100 → tag 0x08 / 0x64；y=200 → tag 0x10 / varint(200)=0xC8 0x01
         assertArrayEquals(

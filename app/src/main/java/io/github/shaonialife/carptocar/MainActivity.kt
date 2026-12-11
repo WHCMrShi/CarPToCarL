@@ -31,7 +31,6 @@ import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
-import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeHuClient
 import io.github.shaonialife.carptocar.input.CarInputClient
@@ -958,17 +957,6 @@ class MainActivity : AppCompatActivity() {
         navigationSwitch.isChecked = io.github.shaonialife.carptocar.media.NavigationNowPlaying.isNavigation()
         navigationSwitch.setOnCheckedChangeListener { _, enabled ->
             io.github.shaonialife.carptocar.media.NavigationNowPlaying.select(enabled)
-        }
-        val ctx = this
-
-        // 「使用车机 GPS」（默认关闭）：同时控制有效坐标与 PASCD 独立车速、挡位。
-        // 关掉即回到「完全用手机定位」，随时可来回切（下一条定位就按新值走）。
-        val gpsSwitch = findViewById<SwitchCompat>(R.id.switchCarGps)
-        gpsSwitch.isChecked = CarGpsOption.enabled
-        gpsSwitch.setOnCheckedChangeListener { _, checked ->
-            CarGpsOption.save(ctx, checked)
-            SessionController.onCarGpsOptionChanged()
-            snack(if (checked) "已启用：车机 GPS、车速与挡位" else "已关闭：停止转发车机定位、车速与挡位")
         }
 
         // 目标帧率没有设置项：车机 /info 报 maxFPS 就跟随，没报按 60（见 video/StreamFps.kt）。

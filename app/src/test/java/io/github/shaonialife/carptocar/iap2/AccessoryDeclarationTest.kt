@@ -8,13 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-/**
- * 车机 `0x1D01` 声明快照：跨链路合并、越权取证、只裁两条 MIB3 专用消息。
- *
- * 这些断言锁的是两条真机结论，别「顺手推广」：
- *  - 清单只能证明「有」不能证明「没有」→ 普通消息越权照发；
- *  - 0xA100 / 0xFFF0 是唯一有重启证据的例外 → 按声明硬裁，且不关整条隧道。
- */
+/** 验证车机能力声明的跨链路合并、发送过滤与诊断。 */
 class AccessoryDeclarationTest {
 
     private val lines = mutableListOf<String>()
@@ -39,11 +33,11 @@ class AccessoryDeclarationTest {
     ) = AccessoryDeclaration.onIdentification(sendIds, receiveIds, components, source)
 
     @Test
-    fun noIdentificationMeansUnknownAndEverythingPasses() {
-        assertNull(AccessoryDeclaration.declaresReceive(0xA100))
+    fun noIdentificationMeansUnknownForOrdinaryMessages() {
+        assertNull(AccessoryDeclaration.declaresReceive(0x4E0C))
         assertNull(AccessoryDeclaration.acceptsRouteGuidance())
-        assertTrue(note(0xA100))
-        assertTrue(note(0xFFF0, "tunnel"))
+        assertTrue(note(0x4E0C))
+        assertTrue(note(0x5201, "tunnel"))
         assertTrue(lines.isEmpty())
     }
 
@@ -57,25 +51,17 @@ class AccessoryDeclarationTest {
 
     @Test
     fun declaredMessagePassesWithoutAnyLog() {
-        identification(setOf(0x4300, 0xA100))
-        assertTrue(note(0xA100))
+        identification(setOf(0x4300, 0x5201))
+        assertTrue(note(0x5201))
         assertTrue(lines.isEmpty())
     }
 
     @Test
-    fun mib3OnlyMessagesAreDroppedWhenNotDeclared() {
-        identification(setOf(0x4300, 0x4E09, 0xFFFA))
-        assertFalse(note(AccessoryDeclaration.MIB3_AUX_STATUS))
-        assertFalse(note(AccessoryDeclaration.MIB3_GPRMC_STATUS, "tunnel"))
-        assertEquals(2, lines.size)
-        assertTrue(lines.all { it.contains("裁掉") })
-    }
-
-    @Test
-    fun mib3OnlyMessagesAreKeptWhenDeclared() {
-        identification(setOf(0xA100, 0xFFF0))
-        assertTrue(note(0xA100))
-        assertTrue(note(0xFFF0, "tunnel"))
+    fun vehicleAndLocationMessagesAreSilentEvenIfTheReceiverDeclaresThem() {
+        val ids = setOf(0xA100, 0xA101, 0xA102, 0xFFF0, 0xFFFA, 0xFFFB, 0xFFFC)
+        ids.forEach { assertFalse(note(it)) }
+        identification(ids)
+        ids.forEach { assertFalse(note(it, "tunnel")) }
         assertTrue(lines.isEmpty())
     }
 
@@ -83,15 +69,16 @@ class AccessoryDeclarationTest {
     fun emptyReceiveListIsDifferentFromMissingList() {
         identification(emptySet())
         assertFalse(AccessoryDeclaration.declaresReceive(0x4E09) ?: true)
-        assertFalse(note(0xA100))
+        assertTrue(note(0x4E09))
+        assertEquals(1, lines.size)
     }
 
     @Test
     fun twoLinksMergeTheirLists() {
         identification(setOf(0x4300), source = "bt")
-        identification(setOf(0xA100), source = "tunnel")
-        assertTrue(note(0x4300))
-        assertTrue(note(0xA100))
+        identification(setOf(0x5201), source = "tunnel")
+        assertEquals(true, AccessoryDeclaration.declaresReceive(0x4300))
+        assertEquals(true, AccessoryDeclaration.declaresReceive(0x5201))
         assertTrue(AccessoryDeclaration.describe().contains("来源=tunnel"))
     }
 
@@ -102,7 +89,7 @@ class AccessoryDeclarationTest {
         assertEquals(1, lines.size)
         AccessoryDeclaration.reset()
         assertNull(AccessoryDeclaration.declaresReceive(0x4300))
-        assertTrue(note(0xA100)) // 清单已清空：按未知放行，也不再被旧去重挡住
+        assertTrue(note(0x4E0D))
         assertEquals(1, lines.size)
     }
 

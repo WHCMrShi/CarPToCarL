@@ -42,7 +42,7 @@ object Iap2Csm {
     }
 
     /** 增量解析器：喂入任意分片的 CSM 字节流，弹出完整帧。 */
-    class Parser(private val ignoreTelephony: Boolean = false) {
+    class Parser(private val skipIgnoredMessages: Boolean = false) {
         private val header = StreamByteQueue(initialCapacity = HEADER_BYTES)
         private var remainingBodyBytes = 0
         private var pendingFrame: Frame? = null
@@ -72,7 +72,7 @@ object Iap2Csm {
                     val messageId = readU16(header.storage, header.start + 4)
                     header.discard(HEADER_BYTES)
                     remainingBodyBytes = frameLength - HEADER_BYTES
-                    if (!ignoreTelephony || !Iap2MessageIds.isTelephonyMessage(messageId)) {
+                    if (!skipIgnoredMessages || !Iap2MessageIds.isIgnoredControlMessage(messageId)) {
                         pendingFrame = Frame(messageId, ByteArray(remainingBodyBytes))
                     }
                 }

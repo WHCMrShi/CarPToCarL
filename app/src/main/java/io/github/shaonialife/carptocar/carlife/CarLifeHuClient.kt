@@ -2,8 +2,6 @@ package io.github.shaonialife.carptocar.carlife
 
 import io.github.shaonialife.carptocar.BuildConfig
 
-import io.github.shaonialife.carptocar.iap2.PascdMotion
-import io.github.shaonialife.carptocar.iap2.PascdGear
 
 import java.io.DataInputStream
 import java.io.IOException
@@ -203,18 +201,6 @@ class CarLifeHuClient(
 
     /** 命令帧写锁：HUD 定时处理、握手线程与视频看门狗会并发下发。 */
     private val writeLock = Any()
-
-    /** 车机 GPS 上次下发时刻（节流用；NMEA 本来就 ~1Hz，不必更密）。 */
-    private var lastCarGpsAt = 0L
-
-    /** 车机 GPS 已下发条数（首几条与周期性日志用）。 */
-    private var carGpsSent = 0
-
-    private val vehicleLock = Any()
-    private val stoppedVehicleModules = mutableSetOf<Int>()
-    private var vehicleSamplesSent = 0
-    private var lastVehicleGear: PascdGear? = null
-    private var vehicleGearsSent = 0
 
     @Volatile
     private var versionMatched = false
@@ -514,12 +500,6 @@ class CarLifeHuClient(
         controlEndReason.set(null)
         versionMatched = false
         this.connectionAttempts = connectionAttempts
-        synchronized(vehicleLock) {
-            stoppedVehicleModules.clear()
-            vehicleSamplesSent = 0
-            lastVehicleGear = null
-            vehicleGearsSent = 0
-        }
         for (port in PORTS) {
             if (!keepStarting()) { closeAll(); return false }
             val socket = Socket()
@@ -733,7 +713,7 @@ class CarLifeHuClient(
                 data.readFully(header)
                 val length = ((header[0].toInt() and 0xFF) shl 8) or (header[1].toInt() and 0xFF)
                 val serviceType = readU32(header, 4)
-                if (CarLifeProtocol.isIgnoredStatus(serviceType)) {
+                if (CarLifeProtocol.isIgnoredCommand(serviceType)) {
                     if (length > 0) {
                         val remaining = length - data.skipBytes(length)
                         if (remaining > 0) data.readFully(ByteArray(remaining))
@@ -756,27 +736,6 @@ class CarLifeHuClient(
 
     private fun handleMessage(serviceType: Int, payload: ByteArray) {
         when (serviceType) {
-            CarLifeVehicleData.SUBSCRIBE -> {
-                log("VEHICLE: 收到车辆能力查询 0x10031")
-                val modules = setOf(CarLifeVehicleData.VELOCITY, CarLifeVehicleData.GEAR_MODULE)
-                if (send(CarLifeVehicleData.SUBSCRIBE_DONE, CarLifeVehicleData.capabilities(modules))) {
-                    log("VEHICLE: 车辆能力答复 0x18032 modules=$modules")
-                }
-            }
-
-            CarLifeVehicleData.START, CarLifeVehicleData.STOP -> synchronized(vehicleLock) {
-                val control = CarLifeVehicleData.control(payload)
-                if (control == null) {
-                    log("VEHICLE: 忽略无效的车辆订阅控制 id=$serviceType")
-                } else {
-                    if (control.module == CarLifeVehicleData.VELOCITY || control.module == CarLifeVehicleData.GEAR_MODULE) {
-                        if (serviceType == CarLifeVehicleData.START) stoppedVehicleModules.remove(control.module)
-                        else stoppedVehicleModules.add(control.module)
-                        log("VEHICLE: module=${control.module} start=${serviceType == CarLifeVehicleData.START} requestedHz=${control.frequency}；按车辆来报转发，不补采样")
-                    }
-                }
-            }
-
             CarLifeProtocol.MD_VERSION_MATCH -> {
                 val status = readStatusField(payload)
                 when (status) {
@@ -1350,47 +1309,6 @@ class CarLifeHuClient(
             return
         }
         resendEncInit()
-    }
-
-    /**
-     * 把车机 GPS 下发给 CarLife+（0x18010 `CarlifeCarGps`）。
-     *
-     * 通道方向是**车机 → 手机**：我们冒充车机，把 AirPlay 侧 0xFFFB 收到的车机定位
-     * 原样转给 CarLife 引擎，手机端地图在「车机定位优先」时就会用车的坐标——车内
-     * 手机 GPS 差（贴膜/仪表台下）时这是唯一能改善导航定位的办法。
-     *
-     * 三条保守约束：
-     *  - 只在命令通道活着时发（[send] 自带判空，未握手前直接 false）；
-     *  - 900ms 节流：NMEA 是 1Hz，重复发只会让引擎反复重建 Location 对象；
-     *  - 由调用方保证 `fixQuality > 0`（无 fix 的样本发给引擎会让地图飘到 0,0）。
-     */
-    fun sendCarGps(
-        fix: CarGpsFix,
-        nowMillis: Long = System.currentTimeMillis(),
-    ): Boolean {
-        if (!running.get()) return false
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastCarGpsAt < CAR_GPS_MIN_INTERVAL_MS) return false
-        val ok = send(CarLifeProtocol.HU_CAR_GPS, CarLifeProtocol.carGps(fix, nowMillis))
-        if (!ok) return false
-        lastCarGpsAt = now
-        carGpsSent++
-        if (carGpsSent <= 3 || carGpsSent % 30 == 0) {
-            log(
-                "CARLIFE: 车机 GPS 已下发 #$carGpsSent " +
-                    "%.6f,%.6f 海拔=%.1fm 速度=%.1fkm/h 航向=%.0f° fix=%d 星=%d/%d".format(
-                        fix.latitude,
-                        fix.longitude,
-                        fix.altitudeMeters ?: 0.0,
-                        fix.speedKmh ?: 0.0,
-                        fix.headingDeg ?: 0.0,
-                        fix.fixQuality,
-                        fix.satellitesUsed,
-                        fix.satellitesVisible,
-                    ),
-            )
-        }
-        return true
     }
 
     /** 0x68008 由 9340 的触摸线程和手势串行写出。返回值表示是否入队。 */
@@ -2004,50 +1922,14 @@ class CarLifeHuClient(
         }
     }
 
-    /** Called on the command worker, never on the iAP2 receive thread. */
-    internal fun sendCarMotion(sample: PascdMotion, generation: Any, sourceCurrent: () -> Boolean) {
-        fun permitted(): Boolean = running.get() && versionMatched && CarGpsOption.enabled &&
-            CarGpsOption.generation === generation && sourceCurrent()
-        if (!permitted()) return
-        synchronized(vehicleLock) {
-            if (!permitted()) return
-            for (speedKmh in sample.speedsKmh) {
-                if (CarLifeVehicleData.VELOCITY !in stoppedVehicleModules &&
-                    sendChecked(CarLifeVehicleData.SPEED, CarLifeVehicleData.speed(speedKmh), ::permitted)) {
-                    vehicleSamplesSent++
-                    if (vehicleSamplesSent <= 3 || vehicleSamplesSent % 30 == 0) {
-                        log("VEHICLE: PASCD 车速 ${speedKmh}km/h → 0x1800F 本地写入 #$vehicleSamplesSent（不代表地图已采用）")
-                    }
-                }
-            }
-            sample.gear?.let { gear ->
-                val changed = gear != lastVehicleGear
-                if (CarLifeVehicleData.GEAR_MODULE !in stoppedVehicleModules &&
-                    sendChecked(CarLifeVehicleData.GEAR, CarLifeVehicleData.gear(gear), ::permitted)) {
-                    lastVehicleGear = gear
-                    vehicleGearsSent++
-                    if (changed || vehicleGearsSent <= 3 || vehicleGearsSent % 30 == 0) {
-                        log("VEHICLE: PASCD 挡位 $gear → 0x18029 本地写入 #$vehicleGearsSent（不代表上层已采用）")
-                    }
-                }
-            }
-        }
-    }
-
-    internal fun carGpsOptionChanged() = synchronized(vehicleLock) {
-        lastVehicleGear = null
-    }
-
     // ---- 底层写入 ----
 
-    private fun send(serviceType: Int, payload: ByteArray): Boolean = sendChecked(serviceType, payload) { true }
-
-    private fun sendChecked(serviceType: Int, payload: ByteArray, permitted: () -> Boolean): Boolean {
+    private fun send(serviceType: Int, payload: ByteArray): Boolean {
         if (!running.get()) return false
         val out = cmdOut ?: return false
         return try {
             synchronized(writeLock) {
-                if (!running.get() || cmdOut !== out || !permitted()) return false
+                if (!running.get() || cmdOut !== out) return false
                 out.write(CarLifeProtocol.packCommand(serviceType, payload))
                 out.flush()
             }
@@ -2150,9 +2032,6 @@ class CarLifeHuClient(
          * 自己的去重拦住、引擎永远不重建编码器。
          */
         private const val ENCODER_INIT_DEDUPE_MS = 5_000L
-
-        /** 车机 GPS 最小下发间隔：NMEA 是 1Hz，900ms 既不漏样本也不重复。 */
-        private const val CAR_GPS_MIN_INTERVAL_MS = 900L
 
         /** 配置发送后的本地间隔，沿用旧等待上限；不是协议完成凭据。 */
         private const val FEATURE_CONFIG_DISPATCH_DELAY_MS = 2_000L

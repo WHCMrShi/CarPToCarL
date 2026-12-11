@@ -13,7 +13,7 @@ package io.github.shaonialife.carptocar.iap2
  * **清单里有没有这一项，是「能不能复现」最直接的证据**——比抓包快，也比买固件便宜。
  *
  * 输出分三层，逐层收窄：
- *  1. 略过通讯消息后的 ID 清单，保留车机声明的顺序；
+ *  1. 略过通讯、车况和定位消息后的 ID 清单，保留车机声明的顺序；
  *  2. 按子系统分组：每类一行——单行几十个 ID 会被日志长度截断，分组后不会；
  *  3. 无目录名的 ID：iAP2 目录里没有名字的，就是完全陌生的新东西，只能靠报文体反推。
  *
@@ -32,7 +32,6 @@ object Iap2CapabilityReport {
         HID("HID/输入"),
         ACCESSIBILITY("辅助功能"),
         EA("EA 会话"),
-        VEHICLE("车辆状态"),
         UNKNOWN("其他/未知"),
     }
 
@@ -53,11 +52,9 @@ object Iap2CapabilityReport {
             in 0x0B00..0x0B0F -> Group.WIRELESS
             in 0xB100..0xB1FF -> Group.WIRELESS
             // 0x52xx = Route Guidance；0x10DA~0x10DD = 目的地；0x0D00~0x0D02 = 道路物体检测；
-            // 0xFFF0~0xFFFC = 定位（GPRMC 状态 / 定位样本）
             in 0x5200..0x52FF -> Group.NAVIGATION
             in 0x10DA..0x10DF -> Group.NAVIGATION
             in 0x0D00..0x0D0F -> Group.NAVIGATION
-            in 0xFFF0..0xFFFF -> Group.NAVIGATION
             // 0x4Cxx = 媒体库；0x50xx = NowPlaying
             in 0x4C00..0x4CFF -> Group.MEDIA
             in 0x5000..0x50FF -> Group.MEDIA
@@ -67,7 +64,6 @@ object Iap2CapabilityReport {
             in 0x5400..0x54FF -> Group.ACCESSIBILITY
             in 0x5600..0x56FF -> Group.ACCESSIBILITY
             in 0xEA00..0xEAFF -> Group.EA
-            in 0xA100..0xA1FF -> Group.VEHICLE
             else -> Group.UNKNOWN
         }
 
@@ -102,7 +98,7 @@ object Iap2CapabilityReport {
             log("${linePrefix}车机${kind}=空（车机未声明任何 ID）")
             return
         }
-        val visibleIds = ids.filterNot(Iap2MessageIds::isTelephonyMessage)
+        val visibleIds = ids.filterNot(Iap2MessageIds::isIgnoredControlMessage)
         if (visibleIds.isEmpty()) return
         log("${linePrefix}车机${kind}(${visibleIds.size})=" + visibleIds.joinToString(" ") { "0x%04x".format(it) })
 

@@ -387,9 +387,9 @@ class VirtualIap2LinkTest {
                 .let { Iap2Csm.parseParams(it).first() }
         assertEquals(20, challengeBody.value.size)
 
-        // 0xAA03（签名应答）→ 0xAA05 + 突发（0x4E0C/0xA100/0x4E0A/0x4E0B/0x4E09/0xFFFA/0xFFF0）
+        // 签名应答后只发送认证成功、会话标识、语言、时间和设备信息。
         assertEquals(
-            listOf(0xAA05, 0x4E0C, 0xA100, 0x4E0A, 0x4E0B, 0x4E09, 0xFFFA, 0xFFF0),
+            listOf(0xAA05, 0x4E0C, 0x4E0A, 0x4E0B, 0x4E09),
             h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96))),
         )
 
@@ -414,7 +414,7 @@ class VirtualIap2LinkTest {
     }
 
     @Test
-    fun phoneSubscriptionsReceiveNoCsmReplyAndOtherSubscriptionsStillWork() {
+    fun ignoredPhoneVehicleAndLocationMessagesLeaveMediaAndNavigationWorking() {
         val logs = mutableListOf<String>()
         val h = Harness(log = logs::add)
         try {
@@ -425,6 +425,8 @@ class VirtualIap2LinkTest {
             val fields = Iap2Csm.param(0, byteArrayOf())
             val recentsAndFavorites = Iap2Csm.group(1, fields) + Iap2Csm.group(6, fields)
             assertTrue(h.carSends(0x4170, recentsAndFavorites).isEmpty())
+            assertTrue(h.carSends(0xA101, Iap2Csm.u8(6, 1)).isEmpty())
+            assertTrue(h.carSends(0xFFFB, Iap2Csm.string(0, "sample")).isEmpty())
             assertTrue("Unexpected logs: $logs", logs.isEmpty())
             assertEquals(listOf(0x5001), h.carSends(0x5000))
             assertEquals(listOf(0x5201), h.carSends(0x5200))
@@ -609,7 +611,7 @@ class VirtualIap2LinkTest {
                 .controlFrames()
                 .drop(after)
                 .map { it.second }
-                .containsAll(listOf(0xAA05, 0x4E0C, 0xFFFA)),
+                .containsAll(listOf(0xAA05, 0x4E0C, 0x4E09)),
         )
     }
 

@@ -124,8 +124,8 @@ class Iap2CapabilityReportTest {
     }
 
     @Test
-    fun telephonyOnlyDeclarationProducesNoDiagnostic() {
-        report("可收清单", listOf(0x4154, 0x4157, 0x4170), isReceiveList = true)
+    fun ignoredDeclarationsProduceNoDiagnostic() {
+        report("可收清单", listOf(0x4154, 0x4157, 0x4170, 0xA100, 0xA101, 0xFFF0, 0xFFFA, 0xFFFB), isReceiveList = true)
         assertTrue(lines.isEmpty())
     }
 }

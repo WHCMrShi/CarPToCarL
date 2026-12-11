@@ -23,7 +23,7 @@ class Iap2SenderSessionTest {
     }
 
     @Test
-    fun bluetoothIgnoresPhoneSubscriptionsAndAnswersTheNextNavigationRequest() {
+    fun bluetoothIgnoresPhoneVehicleAndLocationMessagesAndAnswersNavigation() {
         val pair = InMemoryStreamPair()
         Iap2LinkChannel(pair.sideA).use { phone ->
             Iap2LinkChannel(pair.sideB).use { car ->
@@ -34,6 +34,8 @@ class Iap2SenderSessionTest {
                     val requests = Iap2Csm.encode(0x4154) +
                         Iap2Csm.encode(0x4157, Iap2Csm.param(8, byteArrayOf())) +
                         Iap2Csm.encode(0x4170, Iap2Csm.group(1, Iap2Csm.param(0, byteArrayOf()))) +
+                        Iap2Csm.encode(0xA101, Iap2Csm.u8(6, 1)) +
+                        Iap2Csm.encode(0xFFFB, Iap2Csm.string(0, "sample")) +
                         Iap2Csm.encode(0x5200)
                     assertTrue(car.sendControl(requests))
                     val reply = Iap2Csm.Parser().offer(checkNotNull(car.recvControl(3_000))).single()

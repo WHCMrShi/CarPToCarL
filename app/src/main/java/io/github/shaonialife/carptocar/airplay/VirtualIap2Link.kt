@@ -11,7 +11,6 @@ import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
-import io.github.shaonialife.carptocar.iap2.NmeaLocation
 import io.github.shaonialife.carptocar.iap2.NowPlayingUpdates
 import io.github.shaonialife.carptocar.input.ConsumerKeys
 import io.github.shaonialife.carptocar.util.SessionTrace
@@ -68,7 +67,7 @@ class VirtualIap2Link(
     private val pacer: Thread
     private val lock = Any()
     private val engine = Iap2LinkEngine()
-    private val parser = Iap2Csm.Parser(ignoreTelephony = true)
+    private val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
     private var frameCount = 0
     private var started = false
     private val nowPlayingUpdates = NowPlayingUpdates()
@@ -512,7 +511,6 @@ class VirtualIap2Link(
         messageId: Int,
         body: ByteArray = ByteArray(0),
     ) {
-        // 与蓝牙侧同一把尺子：越权只记 WARN；0xA100/0xFFF0 按车机可收清单裁掉。
         if (!AccessoryDeclaration.noteSend(messageId, "tunnel", log)) return
         val frame = Iap2Csm.encode(messageId, body)
         val ok = engine.sendControl(frame, System.nanoTime() / 1_000_000L)
@@ -533,8 +531,6 @@ class VirtualIap2Link(
             } else {
                 -1
             }
-        // 必须在写进引擎 backlog **之前**判：MIB3 突发里的 0xFFF0 就是走这条出口，
-        // 车机没声明可收时要整帧丢掉，不能只丢日志。
         if (messageId >= 0 && !AccessoryDeclaration.noteSend(messageId, "tunnel", log)) return false
         val ok = engine.sendControl(frame, System.nanoTime() / 1_000_000L)
         if (!ok || messageId != Iap2MessageIds.NOW_PLAYING_UPDATE) log(
@@ -558,8 +554,6 @@ class VirtualIap2Link(
      *   0x1D01 → 0x1D02 + 0xAA00；0xAA06 → 再发 0xAA00；
      *   0xAA01 → 0xAA02 挑战（MIB3 20B / DiPlay 32B）；0xAA03 → 0xAA05（MIB3 随发突发）。
      * MIB3 收到 0x5000 后通过 0x5001 更新正在播放的信息。
-     * 0xEA02（requestAppLaunch）/0xA101（VehicleStatus）/0xFFFB（PASCD 定位样本 ~1Hz）
-     * 只链路 ACK（引擎自动）——**0xFFFB 漏 ACK 车机同样 ~10s 后关控制通道**（Frida 结论）。
      */
     private fun maybeRespondControlCsmLocked(frame: Iap2Csm.Frame) {
         val onTunnel = tunnelWriter() != null
@@ -768,24 +762,6 @@ class VirtualIap2Link(
                 fireHidKeysLocked(usages)
             }
 
-            ids.LOCATION_INFORMATION -> {
-                // 车机定位样本（~1Hz）。以前这条落进「未处理的 CSM」分支，日志里只有
-                // 一行 hex，既看不出是不是坐标、也白白刷满 20 条上限。
-                //
-                // 注意：**必须继续让引擎回链路 ACK**（漏 ACK 车机 ~10s 后关控制通道），
-                // 这条分支只做观测量解析，不改变应答行为。
-                val sentences = NmeaLocation.splitSentences(frame.body)
-                locationFrames++
-                if (locationFrames <= 3 || locationFrames % 60 == 0) {
-                    log(
-                        "IAPLINK: 车机定位样本 #$locationFrames " +
-                            (sentences.joinToString(" | ").ifEmpty { "（报文体里没有 ASCII 句子）" }) +
-                            " 原始=" + frame.body.joinToString(" ") { "%02x".format(it) }.take(80),
-                    )
-                }
-                if (sentences.isNotEmpty()) onLocationSamples?.invoke(sentences)
-            }
-
             else -> {
                 // 未处理的消息也留痕：车机若用非常规 ID 下发媒体键/按键，这里能第一时间
                 // 在日志里看到对应消息号（切歌按键排查的关键观测点）。
@@ -862,8 +838,6 @@ class VirtualIap2Link(
 
     /**
      * 0xAA05 后的突发（Frida：真机在认证成功后立即发这一批，先于车机的订阅请求）。
-     * 0xFFFA/0xFFF0/0x5001 用逐字节常量——字段布局只存在于真机抓包里，
-     * 重新编码极易走样（对照 AADisplay WifiIap2Link 的 Frida 常量）。
      */
     private fun sendMib3BurstLocked() {
         val sessionId =
@@ -874,7 +848,6 @@ class VirtualIap2Link(
             WIRELESS_SESSION_ID,
             Iap2Csm.param(0, sessionId.toByteArray(Charsets.UTF_8)),
         )
-        sendCsmLocked(AUX_STATUS_NOTIFICATION, Iap2Csm.param(0x0006, ByteArray(0)))
         sendCsmLocked(
             DEVICE_LANGUAGE,
             Iap2Csm.param(0, "zh".toByteArray(Charsets.UTF_8)),
@@ -884,8 +857,6 @@ class VirtualIap2Link(
             DEVICE_INFORMATION_UPDATE,
             Iap2Csm.param(0, "iPhone".toByteArray(Charsets.UTF_8)),
         )
-        sendRawCsmLocked(MIB3_START_LOCATION_INFORMATION)
-        sendRawCsmLocked(MIB3_GPRMC_DATA_STATUS)
         log(
             "IAPLINK: MIB3 突发已发（会话标识 $sessionId）——等待车机订阅；" +
                 AccessoryDeclaration.describe(),
@@ -966,18 +937,6 @@ class VirtualIap2Link(
      */
     var onHidKeysReleased: ((Set<Int>) -> Unit)? = null
 
-    /**
-     * 引擎回调：车机定位样本（0xFFFB LocationInformation）里的 NMEA 句子。
-     *
-     * 车机每秒推一条，报文体是 `[len][id=0][ASCII]`，可能是 `$PASCD`（奥迪，无经纬度）
-     * 也可能是标准 `$GPGGA/$GPRMC/$GPGSA`（有经纬度）。解析在 [NmeaLocation]，
-     * 这里只负责「把句子捞出来交出去」并做低频日志，不猜任何语义。
-     */
-    var onLocationSamples: ((List<String>) -> Unit)? = null
-
-    /** 已收到的定位报文数（日志抽样用）。 */
-    private var locationFrames = 0
-
     /** 车机在 0x6800 StartHID 里给出的 HID 描述符（解析报告用；null = 未提供）。 */
     private var hidDescriptor: ByteArray? = null
 
@@ -1030,21 +989,9 @@ class VirtualIap2Link(
         const val DEVICE_TIME = 0x4E0B
         const val DEVICE_LANGUAGE = 0x4E0A
         const val DEVICE_INFORMATION_UPDATE = 0x4E09
-        const val AUX_STATUS_NOTIFICATION = 0xA100
 
         /** ---- 以下为 Frida 抓包的逐字节常量（MIB3 真机 iPhone → Audi MMI）---- */
         private val HEX_DIGITS = "0123456789abcdef"
-
-        /** 0xFFFA StartLocationInformation。 */
-        internal val MIB3_START_LOCATION_INFORMATION: ByteArray =
-            hex(
-                "40400032fffa00080000000000140004000100088001000000fa" +
-                    "0004000200088002000000fa000400040008800400000014",
-            )
-
-        /** 0xFFF0 GPRMCDataStatusValuesNotification。 */
-        internal val MIB3_GPRMC_DATA_STATUS: ByteArray =
-            hex("4040000efff00004000000040001")
 
         /** 0x5001 NowPlayingUpdate 空态（无媒体/无播放）。 */
         internal val MIB3_NOW_PLAYING_UPDATE_IDLE: ByteArray =
