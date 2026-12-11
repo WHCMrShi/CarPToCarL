@@ -10,7 +10,6 @@ import io.github.shaonialife.carptocar.airplay.AirPlayClient
 import io.github.shaonialife.carptocar.airplay.PairVerifyClient
 import io.github.shaonialife.carptocar.airplay.PairingGate
 import io.github.shaonialife.carptocar.airplay.PairingMemory
-import io.github.shaonialife.carptocar.airplay.VirtualIap2Link
 import io.github.shaonialife.carptocar.audio.AudioProfile
 import io.github.shaonialife.carptocar.audio.AudioProfileMemory
 import io.github.shaonialife.carptocar.audio.AudioSender
@@ -3239,20 +3238,6 @@ object SessionController {
         return true
     }
 
-    /** 根据 Android 音频模式应答车机的 iAP2 通话状态查询。 */
-    private fun callStateOf(): Int {
-        val manager =
-            appContext?.applicationContext?.getSystemService(Context.AUDIO_SERVICE)
-                as? android.media.AudioManager ?: return VirtualIap2Link.IAP2_CALL_STATE_NONE
-        return when (manager.mode) {
-            android.media.AudioManager.MODE_RINGTONE -> VirtualIap2Link.IAP2_CALL_STATE_INCOMING
-            android.media.AudioManager.MODE_IN_CALL,
-            android.media.AudioManager.MODE_IN_COMMUNICATION,
-            -> VirtualIap2Link.IAP2_CALL_STATE_ACTIVE
-            else -> VirtualIap2Link.IAP2_CALL_STATE_NONE
-        }
-    }
-
     /** 仅记录媒体会话期间 Android 音频模式的变化。 */
     private fun startCallWatcher() {
         val owner = currentClient ?: return
@@ -4200,9 +4185,6 @@ object SessionController {
                             // 0x5001 NowPlayingUpdate 的数据源：优先系统媒体会话，兜底 CarLife
                             // 0x10035。读不到（null）时虚拟链路自动退化为空态。
                             created.nowPlayingSource = { buildNowPlaying() }
-                            // 0x4155 CallStateUpdate 的数据源：车机订阅通话状态时按真实值应答，
-                            // 否则它认定这台手机永远不打电话，通话时不切音频通路。
-                            created.callStateSource = { callStateOf() }
                         }
                     if (!mutate { retireSession() }) return@run
                     // 会话静默降噪（2026-10-10）：从交接点起暂停其它接收端的出站连接探测

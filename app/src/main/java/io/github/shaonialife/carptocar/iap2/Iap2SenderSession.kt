@@ -42,9 +42,7 @@ class Iap2SenderSession(
      * 用户看到的就是「连上之后自动断开」。收到就必须交给主控热更新端点/重试配对。
      */
     private val onEndpointUpdate: ((CarPlayEndpoint) -> Unit)? = null,
-    /**
-     * 读取 Android 通信状态及按车机持久化 MFi 挑战长度（[MfiLengthMemory]）。
-     */
+    /** 按车机记忆 MFi 挑战长度与 CarPlay 可用性报文形态。 */
     private val context: android.content.Context? = null,
     /**
      * 「正在播放」信息提供者（歌名/歌手/专辑）。保活阶段收到 0x5000（NowPlaying
@@ -714,46 +712,14 @@ class Iap2SenderSession(
         return endpoint
     }
 
-    /**
-     * 车机在**蓝牙链路**上发起的 `Start…Updates` 订阅，就地回一条对应状态。
-     *
-     * 此前这四条应答只存在于 WiFi 隧道的 MIB3 形态，蓝牙 bring-up 阶段收到同样订阅
-     * 只会被丢进「非预期帧暂存区」不回状态；按 SPEC §2.8 发起方约 10 秒后会关掉
-     * 控制通道。`0x4158` 与隧道侧共用 [CommunicationsUpdate]。
-     *
-     * `0x5200` 特判：车机可收清单里**明确没有** 0x52xx 时不回 `0x5201`，
-     * 避免给不接受导航数据的车机塞越权消息；清单未到（null）则照回空态。
-     * 没有 maneuver 数据源，所以只回空体——不编造导航报文。
-     *
-     * @return true = 本帧已作为订阅处理，调用方不必再暂存/记 keep-alive
-     */
-    private fun answerSubscription(frame: Iap2Csm.Frame): Boolean {
-        val replyId = Iap2SubscriptionReplies.replyIdFor(frame.messageId) ?: return false
-        if (replyId == Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE &&
-            AccessoryDeclaration.acceptsRouteGuidance() == false
-        ) {
+    private fun answerRouteGuidanceSubscription(messageId: Int): Boolean {
+        if (messageId != Iap2MessageIds.START_ROUTE_GUIDANCE_UPDATES) return false
+        if (AccessoryDeclaration.acceptsRouteGuidance() == false) {
             log("iap2 0x5200 订阅但车机可收清单未声明导航引导——不回 0x5201（按声明裁剪）")
-            return true
+        } else {
+            send(Iap2MessageIds.ROUTE_GUIDANCE_UPDATE)
+            log("iap2 订阅应答 0x5200 → 0x5201（空态；无 maneuver 数据源，暂不主动推导航报文）")
         }
-        if (replyId == Iap2SubscriptionReplies.COMMUNICATIONS_UPDATE) {
-            send(replyId, CommunicationsUpdate.reply(context, frame.body))
-            log("iap2 订阅应答 0x4157 → 0x4158")
-            return true
-        }
-        val body = Iap2SubscriptionReplies.idleBodyFor(replyId) ?: return false
-        send(replyId, body)
-        val detail =
-            if (replyId == Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE) {
-                "空态；无 maneuver 数据源，暂不主动推导航报文"
-            } else if (replyId == Iap2SubscriptionReplies.CALL_STATE_UPDATE) {
-                "空态；蓝牙链路无通话状态源，隧道侧订阅会给真实值"
-            } else {
-                "空态"
-            }
-        log(
-            "iap2 订阅应答 0x${frame.messageId.toString(16).padStart(4, '0')} → " +
-                "0x${replyId.toString(16).padStart(4, '0')}（$detail）",
-        )
         return true
     }
 
@@ -800,7 +766,7 @@ class Iap2SenderSession(
             if (frame.messageId == Iap2MessageIds.CARPLAY_START_SESSION) {
                 handleLateStartSession(frame)
             }
-            if (answerSubscription(frame)) continue
+            if (answerRouteGuidanceSubscription(frame.messageId)) continue
             if (frame.messageId == lastLoggedId) {
                 repeatCount++
                 if (repeatCount % 100 != 0) continue
@@ -1337,9 +1303,7 @@ class Iap2SenderSession(
                 )
                 continue
             }
-            // 等待目标帧期间到达的订阅：先回状态（否则车机 ~10s 后关控制通道），
-            // 再继续等目标帧；不要塞进暂存区，催问会把它越堆越多。
-            if (answerSubscription(frame)) continue
+            if (answerRouteGuidanceSubscription(frame.messageId)) continue
             log(
                 "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
                     "(${Iap2MessageIds.nameOf(frame.messageId)})，非预期，暂存待后续消费",
@@ -1418,21 +1382,17 @@ class Iap2SenderSession(
 
     /** 只取新帧（先已解析队列、再读 socket）；绝不返回暂存区的帧。 */
     private fun recvNewFrame(timeoutMillis: Long): Iap2Csm.Frame? {
-        receivedFrames.firstOrNull()?.let {
-            receivedFrames.removeFirst()
-            return it
-        }
+        receivedFrames.removeFirstOrNull()?.let { return it }
         if (timeoutMillis <= 0) return null
         val bytes = channel.recvControl(timeoutMillis) ?: return null
-        val frames = parser.offer(bytes)
-        if (frames.isEmpty()) return null
-        // 完整会话录制：原始报文（含 0x1D01 能力清单这类大包）进 session_trace.log，
-        // 与 main_debug.log 的摘要行按时间戳对齐，用于事后离线分析拆链/超时。
-        frames.forEach { SessionTrace.csm(SessionTrace.Dir.RX, "bt", it.messageId, it.body) }
-        frames.forEach { evidence.message("RX_PARSED", it.messageId) }
-        frames.forEach { recordNowPlayingSubscription(it) }
-        frames.forEachIndexed { index, frame -> if (index > 0) receivedFrames += frame }
-        return frames.first()
+        for (frame in parser.offer(bytes)) {
+            if (Iap2MessageIds.isTelephonyMessage(frame.messageId)) continue
+            SessionTrace.csm(SessionTrace.Dir.RX, "bt", frame.messageId, frame.body)
+            evidence.message("RX_PARSED", frame.messageId)
+            recordNowPlayingSubscription(frame)
+            receivedFrames.addLast(frame)
+        }
+        return receivedFrames.removeFirstOrNull()
     }
 
     // ---- 解析 ----

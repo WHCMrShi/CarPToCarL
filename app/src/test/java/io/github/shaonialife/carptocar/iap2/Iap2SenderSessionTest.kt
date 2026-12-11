@@ -5,6 +5,7 @@ import io.github.shaonialife.carptocar.transport.InMemoryStreamPair
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -16,8 +17,13 @@ import java.util.concurrent.atomic.AtomicReference
  * 验证 Phase 1 全序列（识别→MFi 跳过→HID→WiFi 配置→CarPlay 启动→通知）。
  */
 class Iap2SenderSessionTest {
+    @Before
+    fun resetAccessoryDeclaration() {
+        AccessoryDeclaration.reset()
+    }
+
     @Test
-    fun bluetoothCommunicationsReplyUsesRequestedFields() {
+    fun bluetoothIgnoresPhoneSubscriptionsAndAnswersTheNextNavigationRequest() {
         val pair = InMemoryStreamPair()
         Iap2LinkChannel(pair.sideA).use { phone ->
             Iap2LinkChannel(pair.sideB).use { car ->
@@ -25,10 +31,13 @@ class Iap2SenderSessionTest {
                 val session = Iap2SenderSession(phone, {})
                 val pump = Thread { session.pumpIncomingForever() }.apply { isDaemon = true; start() }
                 try {
-                    val request = Iap2Csm.param(8, byteArrayOf())
-                    assertTrue(car.sendControl(Iap2Csm.encode(0x4157, request)))
+                    val requests = Iap2Csm.encode(0x4154) +
+                        Iap2Csm.encode(0x4157, Iap2Csm.param(8, byteArrayOf())) +
+                        Iap2Csm.encode(0x4170, Iap2Csm.group(1, Iap2Csm.param(0, byteArrayOf()))) +
+                        Iap2Csm.encode(0x5200)
+                    assertTrue(car.sendControl(requests))
                     val reply = Iap2Csm.Parser().offer(checkNotNull(car.recvControl(3_000))).single()
-                    assertEquals(Iap2Csm.Frame(0x4158, Iap2Csm.u8(8, 0)), reply)
+                    assertEquals(Iap2Csm.Frame(0x5201, byteArrayOf()), reply)
                 } finally {
                     phone.close()
                     pump.join(3_000)

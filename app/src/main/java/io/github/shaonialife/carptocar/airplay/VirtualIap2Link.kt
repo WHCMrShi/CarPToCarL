@@ -3,7 +3,6 @@ package io.github.shaonialife.carptocar.airplay
 import android.content.Context
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
-import io.github.shaonialife.carptocar.iap2.CommunicationsUpdate
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSender
 import io.github.shaonialife.carptocar.iap2.Iap2CapabilityReport
 import io.github.shaonialife.carptocar.iap2.Iap2Csm
@@ -11,12 +10,9 @@ import io.github.shaonialife.carptocar.iap2.Iap2LinkEngine
 import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
-import io.github.shaonialife.carptocar.iap2.Iap2SubscriptionReplies
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
 import io.github.shaonialife.carptocar.iap2.NmeaLocation
 import io.github.shaonialife.carptocar.iap2.NowPlayingUpdates
-import io.github.shaonialife.carptocar.iap2.AndroidPhoneLists
-import io.github.shaonialife.carptocar.iap2.PhoneListUpdate
 import io.github.shaonialife.carptocar.input.ConsumerKeys
 import io.github.shaonialife.carptocar.util.SessionTrace
 import java.security.SecureRandom
@@ -64,21 +60,9 @@ class VirtualIap2Link(
      * 注入（数据源 = CarLife 内置播放器经 0x10035 推来的歌名，见 CarLifeHijack）。
      */
     private val nowPlayingProvider: (() -> CarPlayNowPlaying?)? = null,
-    /**
-     * 当前通话状态提供者（iAP2 `CallState`：0=无通话、1=来电、2=拨出、3=通话中）。
-     *
-     * 0x4154（StartCallStateUpdates）订阅到达时用它回**真实值**。恒回 0 的后果不是
-     * 「少一个功能」而是「车机认定这台手机永远不打电话」——通话时它不会切通话 UI，
-     * 也不会把音频通路让给 telephony 档（2026-10-29 通话适配）。
-     *
-     * 由 SessionController 注入（数据源 = `AudioManager.mode`，见 `callStateOf`）。
-     */
-    private val callStateProvider: (() -> Int)? = null,
     /** Must only enqueue owner-scoped recovery; invoked under the link lock, at most once. */
     private val onAuthenticationFailure: (() -> Unit)? = null,
     private val onAuthenticationComplete: (() -> Unit)? = null,
-    private val deviceContext: Context? = null,
-    private val startPhoneListWorker: ((() -> Unit) -> Unit)? = null,
 ) : AutoCloseable {
     @Volatile private var closed = false
     private val pacer: Thread
@@ -88,7 +72,6 @@ class VirtualIap2Link(
     private var frameCount = 0
     private var started = false
     private val nowPlayingUpdates = NowPlayingUpdates()
-    private var pendingPhoneListRequest: PhoneListUpdate.Request? = null
     private val nowPlayingLog = io.github.shaonialife.carptocar.util.LogThrottle(10_000, nowMillis)
 
     private fun noteNowPlayingAttempt(value: CarPlayNowPlaying, accepted: Boolean) {
@@ -274,44 +257,6 @@ class VirtualIap2Link(
             sendRawCsmLocked(buildNowPlayingUpdate(current)).also { accepted ->
                 noteNowPlayingAttempt(current, accepted)
                 if (accepted) artworkSender.metadataSent(current.artworkTransferId)
-            }
-        }
-    }
-
-    /** 当前通话状态（provider 缺省或越界一律回「无通话」，绝不发未知值给车机）。 */
-    private fun currentCallState(): Int =
-        (callStateProvider?.invoke() ?: IAP2_CALL_STATE_NONE)
-            .coerceIn(IAP2_CALL_STATE_NONE, IAP2_CALL_STATE_ACTIVE)
-
-    /** 应答车机的通话状态订阅。 */
-    private fun sendCallStateLocked(state: Int) {
-        sendCsmLocked(CALL_STATE_UPDATE, Iap2Csm.param(CALL_STATE_PARAM, byteArrayOf(state.toByte())))
-    }
-
-    private fun answerPhoneListLocked(body: ByteArray) {
-        val context = deviceContext
-        val start = startPhoneListWorker
-        val request = PhoneListUpdate.Request.parse(body)
-        val empty = Iap2SubscriptionReplies.idleBodyFor(LIST_UPDATE)!!
-        if (context == null || start == null || !AndroidPhoneLists.enabled ||
-            (request.recents == null && request.favorites == null)
-        ) {
-            pendingPhoneListRequest = null
-            sendCsmLocked(LIST_UPDATE, empty)
-            return
-        }
-        if (pendingPhoneListRequest == request) return
-        pendingPhoneListRequest = request
-        val budget = engine.controlPayloadLimit - Iap2Csm.HEADER_BYTES
-        start {
-            val result = PhoneListUpdate.encode(AndroidPhoneLists.read(context, request), budget)
-            synchronized(lock) {
-                if (pendingPhoneListRequest === request) {
-                    pendingPhoneListRequest = null
-                    if (!closed && alive()) {
-                        sendCsmLocked(LIST_UPDATE, if (AndroidPhoneLists.enabled) result else empty)
-                    }
-                }
             }
         }
     }
@@ -575,9 +520,7 @@ class VirtualIap2Link(
             "IAPLINK: 隧道 tx 0x${messageId.toString(16)} " +
                 "(${Iap2MessageIds.nameOf(messageId)}) ${frame.size}B ok=$ok",
         )
-        if (messageId != LIST_UPDATE) {
-            SessionTrace.csm(SessionTrace.Dir.TX, "tunnel", messageId, body, if (ok) "" else "send-failed")
-        }
+        SessionTrace.csm(SessionTrace.Dir.TX, "tunnel", messageId, body, if (ok) "" else "send-failed")
     }
 
     /** 直接投递完整 CSM 帧（Frida 抓的逐字节常量，勿重新编码）。 */
@@ -614,7 +557,7 @@ class VirtualIap2Link(
      * 控制会话应答（隧道与 MIB3 共用识别/MFi 骨架，MIB3 另有突发与订阅应答）：
      *   0x1D01 → 0x1D02 + 0xAA00；0xAA06 → 再发 0xAA00；
      *   0xAA01 → 0xAA02 挑战（MIB3 20B / DiPlay 32B）；0xAA03 → 0xAA05（MIB3 随发突发）。
-     * 订阅（仅 MIB3）：0x4157→0x4158、0x4154→0x4155、0x4170→0x4171、0x5000→0x5001 空态。
+     * MIB3 收到 0x5000 后通过 0x5001 更新正在播放的信息。
      * 0xEA02（requestAppLaunch）/0xA101（VehicleStatus）/0xFFFB（PASCD 定位样本 ~1Hz）
      * 只链路 ACK（引擎自动）——**0xFFFB 漏 ACK 车机同样 ~10s 后关控制通道**（Frida 结论）。
      */
@@ -735,12 +678,6 @@ class VirtualIap2Link(
                 }
             }
 
-            START_COMMUNICATIONS_UPDATES -> {
-                if (!mib3) return
-                sendCsmLocked(Iap2SubscriptionReplies.COMMUNICATIONS_UPDATE, CommunicationsUpdate.reply(deviceContext, frame.body))
-                log("IAPLINK: MIB3 0x4157 → 0x4158")
-            }
-
             // 车机点名要 CarPlay 导航引导数据（MIB3 4398/CL3B 投仪表/HUD 的入口）。
             // 没有 maneuver 数据源，所以只回 0x5201 空态保住控制通道，不编造报文体；
             // 车机可收清单里明确没有 0x52xx 时不回，避免越权。
@@ -749,32 +686,13 @@ class VirtualIap2Link(
                     log("IAPLINK: 0x5200 订阅但可收清单未声明导航引导 → 不回 0x5201（按声明裁剪）")
                     return
                 }
-                val body = Iap2SubscriptionReplies.idleBodyFor(Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE)
-                if (body != null) sendCsmLocked(Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE, body)
+                sendCsmLocked(ids.ROUTE_GUIDANCE_UPDATE)
                 log("IAPLINK: 0x5200 → 0x5201（空态；无 maneuver 数据源，暂不主动推导航报文）")
             }
 
-            Iap2SubscriptionReplies.STOP_ROUTE_GUIDANCE_UPDATES -> {
+            ids.STOP_ROUTE_GUIDANCE_UPDATES -> {
                 log("IAPLINK: 0x5203 车机停止导航引导订阅")
             }
-
-            START_CALL_STATE_UPDATES -> {
-                if (!mib3) return
-                // 车机会一直把订阅时的答案当「当前状态」，之后靠主动补推更新。
-                val state = currentCallState()
-                sendCallStateLocked(state)
-                log(
-                    "IAPLINK: MIB3 0x4154 → 0x4155（通话状态=$state" +
-                        (if (state == IAP2_CALL_STATE_NONE) " 无通话" else "") + "）",
-                )
-            }
-
-            START_LIST_UPDATES -> {
-                if (!mib3) return
-                answerPhoneListLocked(frame.body)
-            }
-
-            Iap2MessageIds.STOP_LIST_UPDATES -> pendingPhoneListRequest = null
 
             Iap2MessageIds.START_NOW_PLAYING_UPDATES -> {
                 if (!mib3) return
@@ -1019,6 +937,7 @@ class VirtualIap2Link(
         frameCount++
         val frames = parser.offer(bytes)
         for (frame in frames) {
+            if (Iap2MessageIds.isTelephonyMessage(frame.messageId)) continue
             val hex = frame.body.joinToString(" ") { "%02x".format(it) }
             if (frameCount <= 30 || frameCount % 100 == 0) {
                 log(
@@ -1118,26 +1037,6 @@ class VirtualIap2Link(
         const val DEVICE_LANGUAGE = 0x4E0A
         const val DEVICE_INFORMATION_UPDATE = 0x4E09
         const val AUX_STATUS_NOTIFICATION = 0xA100
-        const val START_COMMUNICATIONS_UPDATES = 0x4157
-        const val CALL_STATE_UPDATE = 0x4155
-        const val START_CALL_STATE_UPDATES = 0x4154
-
-        /** 0x4155 里承载通话状态的参数号（MIB3 空态实测就是这个号，值 1 字节）。 */
-        const val CALL_STATE_PARAM = 0x0002
-
-        /** iAP2 CallState：无通话。 */
-        const val IAP2_CALL_STATE_NONE = 0
-
-        /** iAP2 CallState：来电（车机据此显示来电界面）。 */
-        const val IAP2_CALL_STATE_INCOMING = 1
-
-        /** iAP2 CallState：拨出。 */
-        const val IAP2_CALL_STATE_OUTGOING = 2
-
-        /** iAP2 CallState：通话已建立。 */
-        const val IAP2_CALL_STATE_ACTIVE = 3
-        const val START_LIST_UPDATES = 0x4170
-        const val LIST_UPDATE = 0x4171
 
         /** ---- 以下为 Frida 抓包的逐字节常量（MIB3 真机 iPhone → Audi MMI）---- */
         private val HEX_DIGITS = "0123456789abcdef"

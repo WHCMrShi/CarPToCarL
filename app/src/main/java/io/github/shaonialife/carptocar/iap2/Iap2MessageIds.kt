@@ -57,17 +57,17 @@ object Iap2MessageIds {
     const val MFI_AUTHENTICATION_FAILED = 0xAA04 // 手机 → 配件
     const val MFI_AUTHENTICATION_SUCCEEDED = 0xAA05 // 手机 → 配件（自报结果）
 
-    // ---- 配件 bring-up 期间发来的订阅请求（接收并忽略即可）----
+    // ---- 配件订阅的状态更新 ----
     const val START_NOW_PLAYING_UPDATES = 0x5000
     const val NOW_PLAYING_UPDATE = 0x5001
     const val STOP_NOW_PLAYING_UPDATES = 0x5002
     const val START_ROUTE_GUIDANCE_UPDATES = 0x5200
+    const val ROUTE_GUIDANCE_UPDATE = 0x5201
+    const val STOP_ROUTE_GUIDANCE_UPDATES = 0x5203
     const val START_POWER_UPDATES = 0xAE00
-    const val START_COMMUNICATIONS_UPDATES = 0x4157
-    const val START_CALL_STATE_UPDATES = 0x4154
-    const val STOP_CALL_STATE_UPDATES = 0x4156
-    const val START_LIST_UPDATES = 0x4170
-    const val STOP_LIST_UPDATES = 0x4172
+
+    /** Q4 忽略这两组电话和列表消息。链路层仍按序确认收包。 */
+    internal fun isTelephonyMessage(id: Int): Boolean = id in 0x4154..0x4161 || id in 0x4170..0x4172
 
     // ---- 车机（配件）侧的其余启用模块，见 docs/mib3-firmware-3874.md 第 5 节 ----
     // 命名只求「日志里看得懂是哪一族的帧」，具体子类型用原始 ID 一并打印。
@@ -112,11 +112,6 @@ object Iap2MessageIds {
             STOP_NOW_PLAYING_UPDATES -> "StopNowPlayingUpdates"
             START_ROUTE_GUIDANCE_UPDATES -> "StartRouteGuidanceUpdates"
             START_POWER_UPDATES -> "StartPowerUpdates"
-            START_COMMUNICATIONS_UPDATES -> "StartCommunicationsUpdates"
-            START_CALL_STATE_UPDATES -> "StartCallStateUpdates"
-            STOP_CALL_STATE_UPDATES -> "StopCallStateUpdates"
-            START_LIST_UPDATES -> "StartListUpdates"
-            STOP_LIST_UPDATES -> "StopListUpdates"
             REQUEST_APP_LAUNCH -> "RequestAppLaunch"
             MFI_AUTH_SERIAL_NUMBER -> "AccessoryAuthenticationSerialNumber"
             START_LOCATION_INFORMATION -> "StartLocationInformation"

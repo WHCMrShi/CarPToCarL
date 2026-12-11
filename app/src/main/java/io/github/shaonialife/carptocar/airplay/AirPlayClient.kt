@@ -10,7 +10,6 @@ import io.github.shaonialife.carptocar.audio.AudioTuning
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.iap2.Iap2LinkPacket
-import io.github.shaonialife.carptocar.iap2.Iap2SubscriptionReplies
 import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.net.EndpointHosts
@@ -1912,15 +1911,6 @@ class AirPlayClient(
      */
     var nowPlayingSource: (() -> CarPlayNowPlaying?)? = null
 
-    /**
-     * 通话状态提供者（iAP2 `CallState`：0=无通话、1=来电、2=拨出、3=通话中），
-     * 供虚拟 iAP2 链路的 0x4155 CallStateUpdate 使用。
-     *
-     * 由 SessionController 在会话建立时注入，数据源是 `AudioManager.mode`
-     * （`IN_CALL`/`IN_COMMUNICATION` → 通话中，`RINGTONE` → 来电）。null = 恒报无通话。
-     */
-    var callStateSource: (() -> Int)? = null
-
     @Volatile internal var authenticationFailed = false
         private set
     @Volatile internal var onAuthenticationFailure: (() -> Unit)? = null
@@ -1961,11 +1951,6 @@ class AirPlayClient(
                     tunnelWriter = { iapTunnel },
                     alive = { resources === scope && !scope.isClosed && socket?.isClosed == false },
                     nowPlayingProvider = { nowPlayingSource?.invoke() },
-                    callStateProvider = { callStateSource?.invoke() ?: 0 },
-                    deviceContext = context?.applicationContext,
-                    startPhoneListWorker = if (context != null && receiverIdentity() == "DELPHI AUDI 3162") {
-                        { task -> scope.start("airplay-phone-lists", body = task) }
-                    } else null,
                     onAuthenticationFailure = {
                         scope.start("airplay-mfi-failure") {
                             if (owner != null) failMfiIfCurrent(owner, scope, generation)
@@ -2052,14 +2037,6 @@ class AirPlayClient(
         }
     private var controlIapCount = 0
 
-    private fun isPhoneListFrame(frame: ByteArray): Boolean {
-        val start = Iap2LinkPacket.HEADER_BYTES
-        return frame.size >= start + Iap2Csm.HEADER_BYTES &&
-            frame[start] == 0x40.toByte() && frame[start + 1] == 0x40.toByte() &&
-            ((frame[start + 4].toInt() and 0xff) shl 8 or (frame[start + 5].toInt() and 0xff)) ==
-            Iap2SubscriptionReplies.LIST_UPDATE
-    }
-
     fun postControlIap(frame: ByteArray) {
         val scope = resources
         if (disposed || cancelled || scope.isClosed) return
@@ -2081,7 +2058,6 @@ class AirPlayClient(
                             body,
                             contentType = "application/x-apple-binary-plist",
                             expectedScope = scope,
-                            traceBody = !isPhoneListFrame(frame),
                         )
                     controlIapCount++
                     // Q4 returns a nonempty plist even for ordinary ACKs; it must not bypass sampling.
@@ -3569,7 +3545,6 @@ class AirPlayClient(
         contentType: String = "application/octet-stream",
         extraHeaders: List<Pair<String, String>> = emptyList(),
         expectedScope: ConnectionResources? = null,
-        traceBody: Boolean = true,
         beforeWrite: (() -> Unit)? = null,
     ): Pair<String, ByteArray> {
         if (cancelled || disposed || closingConnection || Thread.currentThread().isInterrupted) throw IOException("连接已退役")
@@ -3596,13 +3571,12 @@ class AirPlayClient(
                         "Content-Length: ${body.size}\r\n" +
                         "\r\n"
                 val plaintext = head.toByteArray(Charsets.US_ASCII) + body
-                val diagnosticBody = if (traceBody) body else byteArrayOf()
-                io.github.shaonialife.carptocar.util.RtspDump.tx("$method $path", head, diagnosticBody)
+                io.github.shaonialife.carptocar.util.RtspDump.tx("$method $path", head, body)
                 val encryption = cipher
                 SessionTrace.rtsp(
                     SessionTrace.Dir.TX,
                     "airplay-ctrl",
-                    head + SessionTrace.binary(diagnosticBody),
+                    head + SessionTrace.binary(body),
                 )
                 val wire =
                     if (encryption != null) {

@@ -16,7 +16,7 @@ import org.junit.Test
  * 时序即 AADisplay 以 Frida 抓到的真机行为：手机 arm（发一次 detect）→ 车机 SYN →
  * 手机 SYN|ACK →（链路 NORMAL）手机 0x1D00 → 车机 0x1D01 → 手机 0x1D02+0xAA00 →
  * （0xAA06 → 0xAA00）→ 0xAA01 → 手机 0xAA02 挑战 **20B** → 车机 0xAA03 → 手机
- * 0xAA05 + 突发 → 车机订阅（0x5000/0x4157/0x4154/0x4170）→ 对应空态应答。
+ * 0xAA05 + 突发 → 车机订阅正在播放（0x5000）→ 手机更新（0x5001）。
  */
 
 /**
@@ -393,11 +393,7 @@ class VirtualIap2LinkTest {
             h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96))),
         )
 
-        // 订阅应答：0x5000 → 0x5001 空态；0x4157 → 0x4158；0x4154 → 0x4155；0x4170 → 0x4171
         assertEquals(listOf(0x5001), h.carSends(0x5000))
-        assertEquals(listOf(0x4158), h.carSends(0x4157))
-        assertEquals(listOf(0x4155), h.carSends(0x4154))
-        assertEquals(listOf(0x4171), h.carSends(0x4170))
     }
 
     @Test
@@ -418,15 +414,19 @@ class VirtualIap2LinkTest {
     }
 
     @Test
-    fun communicationsReplyUsesEachRequestsFields() {
+    fun phoneSubscriptionsReceiveNoCsmReplyAndOtherSubscriptionsStillWork() {
         val h = Harness()
         try {
             h.readyForSubscriptions()
-            for (id in listOf(7, 17)) {
-                assertEquals(listOf(0x4158), h.carSends(0x4157, Iap2Csm.param(id, byteArrayOf())))
-                val frame = Iap2Csm.Parser().offer(h.lastRawFrameOf(0x4158)!!).single()
-                assertEquals(listOf(Iap2Csm.Param(id, byteArrayOf(0))), Iap2Csm.parseParams(frame.body))
-            }
+            assertTrue(h.carSends(0x4154).isEmpty())
+            assertTrue(h.carSends(0x4157, Iap2Csm.param(8, byteArrayOf())).isEmpty())
+            val fields = Iap2Csm.param(0, byteArrayOf())
+            val recentsAndFavorites = Iap2Csm.group(1, fields) + Iap2Csm.group(6, fields)
+            assertTrue(h.carSends(0x4170, recentsAndFavorites).isEmpty())
+            assertEquals(listOf(0x5001), h.carSends(0x5000))
+            assertEquals(listOf(0x5201), h.carSends(0x5200))
+            val guidance = Iap2Csm.Parser().offer(checkNotNull(h.lastRawFrameOf(0x5201))).single()
+            assertTrue(guidance.body.isEmpty())
         } finally {
             h.link.close()
         }
