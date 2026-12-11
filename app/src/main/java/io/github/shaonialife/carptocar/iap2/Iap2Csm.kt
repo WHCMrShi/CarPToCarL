@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.iap2
 
+import io.github.shaonialife.carptocar.util.StreamByteQueue
 import java.io.ByteArrayOutputStream
 
 /**
@@ -15,6 +16,7 @@ object Iap2Csm {
     const val START = 0x4040
     const val HEADER_BYTES = 6
     const val MAX_FRAME_BYTES = 0xFFFF
+    private val startBytes = byteArrayOf(0x40, 0x40)
 
     data class Frame(
         val messageId: Int,
@@ -40,40 +42,56 @@ object Iap2Csm {
     }
 
     /** 增量解析器：喂入任意分片的 CSM 字节流，弹出完整帧。 */
-    class Parser {
-        private var buffer = ByteArray(0)
+    class Parser(private val ignoreTelephony: Boolean = false) {
+        private val header = StreamByteQueue(initialCapacity = HEADER_BYTES)
+        private var remainingBodyBytes = 0
+        private var pendingFrame: Frame? = null
 
-        fun offer(chunk: ByteArray): List<Frame> {
-            buffer += chunk
-            val frames = ArrayList<Frame>()
-            while (true) {
-                val start = indexOfStart(buffer)
-                if (start < 0) {
-                    // 没有帧头：保留最后 1 字节以防跨 chunk 的 0x40
-                    buffer = buffer.takeLast(1).toByteArray()
-                    break
+        fun offer(chunk: ByteArray, offset: Int = 0, length: Int = chunk.size - offset): List<Frame> {
+            require(offset >= 0 && length >= 0 && offset <= chunk.size - length)
+            var cursor = offset
+            val end = offset + length
+            var frames: MutableList<Frame>? = null
+            while (cursor < end) {
+                if (remainingBodyBytes == 0) {
+                    val count = minOf(HEADER_BYTES - header.size, end - cursor)
+                    header.append(chunk, cursor, count)
+                    cursor += count
+                    if (header.size < HEADER_BYTES) break
+                    val start = header.indexOf(startBytes)
+                    if (start != 0) {
+                        // 帧头可能跨分片；无完整标记时留下最后一个字节。
+                        header.discard(if (start < 0) HEADER_BYTES - 1 else start)
+                        continue
+                    }
+                    val frameLength = readU16(header.storage, header.start + 2)
+                    if (frameLength < HEADER_BYTES) {
+                        header.discard(1)
+                        continue
+                    }
+                    val messageId = readU16(header.storage, header.start + 4)
+                    header.discard(HEADER_BYTES)
+                    remainingBodyBytes = frameLength - HEADER_BYTES
+                    if (!ignoreTelephony || !Iap2MessageIds.isTelephonyMessage(messageId)) {
+                        pendingFrame = Frame(messageId, ByteArray(remainingBodyBytes))
+                    }
                 }
-                if (start > 0) buffer = buffer.copyOfRange(start, buffer.size)
-                if (buffer.size < HEADER_BYTES) break
-                val length = readU16(buffer, 2)
-                if (length < HEADER_BYTES || length > MAX_FRAME_BYTES) {
-                    buffer = buffer.copyOfRange(1, buffer.size)
-                    continue
-                }
-                if (buffer.size < length) break
-                val messageId = readU16(buffer, 4)
-                frames += Frame(messageId, buffer.copyOfRange(HEADER_BYTES, length))
-                buffer = buffer.copyOfRange(length, buffer.size)
-            }
-            return frames
-        }
 
-        private fun indexOfStart(bytes: ByteArray): Int {
-            if (bytes.size < 2) return -1
-            for (index in 0..bytes.size - 2) {
-                if (bytes[index] == 0x40.toByte() && bytes[index + 1] == 0x40.toByte()) return index
+                // 忽略的正文只推进游标，即使其中有 0x4040 或下一段数据要到下次才到。
+                val count = minOf(remainingBodyBytes, end - cursor)
+                val frame = pendingFrame
+                if (frame != null) {
+                    chunk.copyInto(frame.body, frame.body.size - remainingBodyBytes, cursor, cursor + count)
+                }
+                remainingBodyBytes -= count
+                cursor += count
+                if (remainingBodyBytes == 0 && frame != null) {
+                    if (frames == null) frames = ArrayList()
+                    frames.add(frame)
+                    pendingFrame = null
+                }
             }
-            return -1
+            return frames.orEmpty()
         }
     }
 

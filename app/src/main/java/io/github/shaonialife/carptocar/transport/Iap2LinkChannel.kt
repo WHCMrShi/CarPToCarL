@@ -185,8 +185,9 @@ class Iap2LinkChannel(
                 if (count == 0) continue
                 synchronized(lock) {
                     if (terminated) return
-                    dumpInbound(buffer.copyOf(count))
-                    engine.feed(buffer.copyOf(count), nowMillis())
+                    val bytes = buffer.copyOf(count)
+                    dumpInbound(bytes)
+                    engine.feed(bytes, nowMillis())
                     processEventsLocked()
                     drainOutputLocked()
                     signalReadyLocked()

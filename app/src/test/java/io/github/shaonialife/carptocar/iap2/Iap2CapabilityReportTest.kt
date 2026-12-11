@@ -38,7 +38,6 @@ class Iap2CapabilityReportTest {
         assertEquals(Iap2CapabilityReport.Group.WIRELESS, Iap2CapabilityReport.groupOf(0x4E0C))
         assertEquals(Iap2CapabilityReport.Group.WIRELESS, Iap2CapabilityReport.groupOf(0x5702))
         assertEquals(Iap2CapabilityReport.Group.IDENT, Iap2CapabilityReport.groupOf(0xAA00))
-        assertEquals(Iap2CapabilityReport.Group.TELEPHONY, Iap2CapabilityReport.groupOf(0x4157))
         assertEquals(Iap2CapabilityReport.Group.EA, Iap2CapabilityReport.groupOf(0xEA00))
         // 边界：0x51FF 不是导航，0x5300 也不是
         assertEquals(Iap2CapabilityReport.Group.UNKNOWN, Iap2CapabilityReport.groupOf(0x51FF))
@@ -115,11 +114,18 @@ class Iap2CapabilityReportTest {
     }
 
     @Test
-    fun everyGroupGetsItsOwnLine() {
+    fun reportsOtherGroupsWithoutLoggingTelephonyIds() {
         report("可收清单", listOf(0x1D01, 0x4E0C, 0x5200, 0x5000, 0x4157, 0xAE00, 0x6802, 0xEA00), isReceiveList = true)
 
-        // 8 个类各一行：单行几十个 ID 会被日志长度截断，分组就是为了避免这个
         val groupLines = lines.filter { it.contains("可收清单·") }
-        assertEquals(8, groupLines.size)
+        assertEquals(7, groupLines.size)
+        assertTrue(lines.any { it.contains("车机可收清单(7)=") })
+        assertFalse(lines.any { it.contains("0x4157") || it.contains("通话") })
+    }
+
+    @Test
+    fun telephonyOnlyDeclarationProducesNoDiagnostic() {
+        report("可收清单", listOf(0x4154, 0x4157, 0x4170), isReceiveList = true)
+        assertTrue(lines.isEmpty())
     }
 }

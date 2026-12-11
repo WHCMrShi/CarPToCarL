@@ -1006,7 +1006,6 @@ object CarLifeHijack {
     private fun onEngineAudioGate(active: Boolean) {
         if (!active) {
             io.github.shaonialife.carptocar.SessionController.audioSender?.beginIdleFill()
-            logSink?.invoke("CARLIFE: 引擎音频已停（来电 / 音频路由被切走）——车机侧这一段会静音")
             return
         }
         val audio = io.github.shaonialife.carptocar.SessionController.audioSender

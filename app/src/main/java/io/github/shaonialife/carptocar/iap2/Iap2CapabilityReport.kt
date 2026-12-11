@@ -13,7 +13,7 @@ package io.github.shaonialife.carptocar.iap2
  * **清单里有没有这一项，是「能不能复现」最直接的证据**——比抓包快，也比买固件便宜。
  *
  * 输出分三层，逐层收窄：
- *  1. 原始清单：ID 原样，可 grep，可与历史日志逐项对比；
+ *  1. 略过通讯消息后的 ID 清单，保留车机声明的顺序；
  *  2. 按子系统分组：每类一行——单行几十个 ID 会被日志长度截断，分组后不会；
  *  3. 无目录名的 ID：iAP2 目录里没有名字的，就是完全陌生的新东西，只能靠报文体反推。
  *
@@ -28,7 +28,6 @@ object Iap2CapabilityReport {
         WIRELESS("无线/WiFi"),
         NAVIGATION("导航引导"),
         MEDIA("媒体"),
-        TELEPHONY("通话/通讯录"),
         POWER("电源"),
         HID("HID/输入"),
         ACCESSIBILITY("辅助功能"),
@@ -62,7 +61,6 @@ object Iap2CapabilityReport {
             // 0x4Cxx = 媒体库；0x50xx = NowPlaying
             in 0x4C00..0x4CFF -> Group.MEDIA
             in 0x5000..0x50FF -> Group.MEDIA
-            in 0x4150..0x417F -> Group.TELEPHONY
             in 0xAE00..0xAEFF -> Group.POWER
             in 0x6800..0x68FF -> Group.HID
             // 0x54xx = AssistiveTouch；0x56xx = VoiceOver
@@ -104,11 +102,12 @@ object Iap2CapabilityReport {
             log("${linePrefix}车机${kind}=空（车机未声明任何 ID）")
             return
         }
-        // 第 1 层：原始清单。保持原格式（ID 空格分隔、小写四位），历史日志可直接对比
-        log("${linePrefix}车机${kind}(${ids.size})=" + ids.joinToString(" ") { "0x%04x".format(it) })
+        val visibleIds = ids.filterNot(Iap2MessageIds::isTelephonyMessage)
+        if (visibleIds.isEmpty()) return
+        log("${linePrefix}车机${kind}(${visibleIds.size})=" + visibleIds.joinToString(" ") { "0x%04x".format(it) })
 
         // 第 2 层：按子系统分组，每类一行
-        val grouped = ids.groupBy(::groupOf)
+        val grouped = visibleIds.groupBy(::groupOf)
         Group.values().forEach { group ->
             val members = grouped[group] ?: return@forEach
             log(
@@ -118,7 +117,7 @@ object Iap2CapabilityReport {
         }
 
         // 第 3 层：目录里没有的 ID——完全陌生的新东西
-        val unnamed = ids.filterNot(::hasName)
+        val unnamed = visibleIds.filterNot(::hasName)
         if (unnamed.isNotEmpty()) {
             log(
                 "${linePrefix}${kind}中的陌生 ID(${unnamed.size})=" +

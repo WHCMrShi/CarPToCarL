@@ -92,7 +92,7 @@ class Iap2SenderSession(
      */
     private val deviceName: String = IAP2_DEVICE_NAME
 
-    private val parser = Iap2Csm.Parser()
+    private val parser = Iap2Csm.Parser(ignoreTelephony = true)
 
     /** 刚解析、尚未分类的帧（到达顺序）。 */
     private val receivedFrames = ArrayDeque<Iap2Csm.Frame>()
@@ -1386,7 +1386,6 @@ class Iap2SenderSession(
         if (timeoutMillis <= 0) return null
         val bytes = channel.recvControl(timeoutMillis) ?: return null
         for (frame in parser.offer(bytes)) {
-            if (Iap2MessageIds.isTelephonyMessage(frame.messageId)) continue
             SessionTrace.csm(SessionTrace.Dir.RX, "bt", frame.messageId, frame.body)
             evidence.message("RX_PARSED", frame.messageId)
             recordNowPlayingSubscription(frame)

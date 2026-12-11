@@ -47,7 +47,7 @@ class VirtualIap2LinkTest {
         io.github.shaonialife.carptocar.iap2.AccessoryDeclaration.reset()
     }
 
-    private class Harness(private val legacyFileSession: Boolean = false) {
+    private class Harness(private val legacyFileSession: Boolean = false, log: (String) -> Unit = {}) {
         private var legacySynSent = false
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
@@ -58,7 +58,7 @@ class VirtualIap2LinkTest {
         var authenticationCompletions = 0
         val link =
             VirtualIap2Link(
-                log = { },
+                log = log,
                 sendEventIap = {
                     eventSent.add(it)
                     true
@@ -415,14 +415,17 @@ class VirtualIap2LinkTest {
 
     @Test
     fun phoneSubscriptionsReceiveNoCsmReplyAndOtherSubscriptionsStillWork() {
-        val h = Harness()
+        val logs = mutableListOf<String>()
+        val h = Harness(log = logs::add)
         try {
             h.readyForSubscriptions()
+            logs.clear()
             assertTrue(h.carSends(0x4154).isEmpty())
             assertTrue(h.carSends(0x4157, Iap2Csm.param(8, byteArrayOf())).isEmpty())
             val fields = Iap2Csm.param(0, byteArrayOf())
             val recentsAndFavorites = Iap2Csm.group(1, fields) + Iap2Csm.group(6, fields)
             assertTrue(h.carSends(0x4170, recentsAndFavorites).isEmpty())
+            assertTrue("Unexpected logs: $logs", logs.isEmpty())
             assertEquals(listOf(0x5001), h.carSends(0x5000))
             assertEquals(listOf(0x5201), h.carSends(0x5200))
             val guidance = Iap2Csm.Parser().offer(checkNotNull(h.lastRawFrameOf(0x5201))).single()

@@ -733,6 +733,13 @@ class CarLifeHuClient(
                 data.readFully(header)
                 val length = ((header[0].toInt() and 0xFF) shl 8) or (header[1].toInt() and 0xFF)
                 val serviceType = readU32(header, 4)
+                if (CarLifeProtocol.isIgnoredStatus(serviceType)) {
+                    if (length > 0) {
+                        val remaining = length - data.skipBytes(length)
+                        if (remaining > 0) data.readFully(ByteArray(remaining))
+                    }
+                    continue
+                }
                 val payload = ByteArray(length)
                 if (length > 0) data.readFully(payload)
                 handleMessage(serviceType, payload)
@@ -749,9 +756,6 @@ class CarLifeHuClient(
 
     private fun handleMessage(serviceType: Int, payload: ByteArray) {
         when (serviceType) {
-            in CarLifeProtocol.phoneStateNames -> {
-                log("CARLIFE: 引擎电话状态=${CarLifeProtocol.phoneStateNames.getValue(serviceType)} id=$serviceType")
-            }
             CarLifeVehicleData.SUBSCRIBE -> {
                 log("VEHICLE: 收到车辆能力查询 0x10031")
                 val modules = setOf(CarLifeVehicleData.VELOCITY, CarLifeVehicleData.GEAR_MODULE)
@@ -927,10 +931,6 @@ class CarLifeHuClient(
                 if (progressLog.allow("media-progress")) {
                     log("CARLIFE: 媒体进度 ${progress?.let { "${it}ms" } ?: "invalid protobuf (${payload.size}B)"}（同类提示 10 秒最多一行）")
                 }
-            }
-
-            in CarLifeProtocol.MD_IGNORED_IDS -> {
-                // 0 字节状态广播，无需回应也不必记录
             }
 
             CarLifeProtocol.VIDEO_ENC_DONE -> {

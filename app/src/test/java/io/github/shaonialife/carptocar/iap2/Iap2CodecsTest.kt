@@ -89,6 +89,33 @@ class Iap2CodecsTest {
         assertEquals(0x4300, frames[0].messageId)
     }
 
+    @Test
+    fun ignoredPhoneFramesRespectTheirLengthAcrossEveryChunkBoundary() {
+        val embeddedFrame = Iap2Csm.encode(0x5200)
+        val before = Iap2Csm.Frame(0x4162, byteArrayOf(1))
+        val after = Iap2Csm.Frame(0x4173, byteArrayOf(2))
+        val stream = Iap2Csm.encode(before.messageId, before.body) +
+            Iap2Csm.encode(0x4154) + Iap2Csm.encode(0x4161, embeddedFrame) +
+            Iap2Csm.encode(0x4170, embeddedFrame) + Iap2Csm.encode(0x4172) +
+            Iap2Csm.encode(after.messageId, after.body)
+        for (split in 0..stream.size) {
+            val parser = Iap2Csm.Parser(ignoreTelephony = true)
+            val frames = parser.offer(stream, 0, split) + parser.offer(stream, split)
+            assertEquals("split=$split", listOf(before, after), frames)
+        }
+    }
+
+    @Test
+    fun maximumLengthIgnoredFrameAndInvalidHeaderLeaveNextMessageReadable() {
+        val parser = Iap2Csm.Parser(ignoreTelephony = true)
+        val ignored = Iap2Csm.encode(0x4171, ByteArray(Iap2Csm.MAX_FRAME_BYTES - Iap2Csm.HEADER_BYTES) { 0x40 })
+        val invalid = byteArrayOf(0x40, 0x40, 0, 3)
+        val next = Iap2Csm.encode(0x5200)
+        assertTrue(parser.offer(invalid + ignored.copyOfRange(0, 19)).isEmpty())
+        assertTrue(parser.offer(ignored, 19, ignored.size - 20).isEmpty())
+        assertEquals(0x5200, parser.offer(ignored.takeLast(1).toByteArray() + next).single().messageId)
+    }
+
     // ---- TLV 参数体 ----
 
     @Test

@@ -29,7 +29,6 @@ import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.VoiceKeyRouter
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
-import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.iap2.NmeaAssembler
@@ -682,10 +681,6 @@ object SessionController {
             }
             field = value
         }
-
-    /** 通话状态看门狗线程（音频会话期间每秒看一次 AudioManager.mode）。 */
-    private var callWatcher: Thread? = null
-    private var callWatcherLease: SessionEpoch.Lease? = null
 
     @Volatile
     var currentHiddenSource: HiddenDisplaySource? = null
@@ -3184,12 +3179,12 @@ object SessionController {
                     // 接收端只能「按到达时刻猜」，严格的实现干脆不排播（2026-10-20 实测）。
                     controlPort = audio.controlPort,
                 )
-            if (!installAudio(lease, sender) {
+            installAudio(lease, sender) {
                 activeAudioProfile = profile
                 activeAudioHadInput = false
                 activeAudioReceiverKey = identity
                 activeAudioStartedAt = android.os.SystemClock.uptimeMillis()
-            }) false else { startCallWatcher(); true }
+            }
         } catch (error: Exception) {
             appendLog("AUDIO: 通道启动异常 - ${error.message}")
             false
@@ -3211,15 +3206,12 @@ object SessionController {
     private fun retireAudioOwner(owner: AirPlayClient? = null) {
         var previous: AudioSender? = null
         var previousNavigation: NavigationAudioSender? = null
-        var watcher: Thread? = null
         val detach = {
             activeAudioHadInput = activeAudioHadInput || audioSender?.hasRealInput == true
             previous = audioSender; audioSender = null
             previousNavigation = navigationAudioSender; navigationAudioSender = null
-            watcher = callWatcher; callWatcher = null; callWatcherLease = null
         }
         if (owner == null) audioEpoch.clear(detach) else audioEpoch.end(owner, detach)
-        watcher?.interrupt()
         previous?.stop()
         previousNavigation?.close()
     }
@@ -3237,47 +3229,6 @@ object SessionController {
         }
         return true
     }
-
-    /** 仅记录媒体会话期间 Android 音频模式的变化。 */
-    private fun startCallWatcher() {
-        val owner = currentClient ?: return
-        val lease = audioEpoch.capture(owner) ?: return
-        if (callWatcher?.isAlive == true && callWatcherLease == lease) return
-        val manager =
-            appContext?.applicationContext?.getSystemService(Context.AUDIO_SERVICE)
-                as? android.media.AudioManager ?: return
-        val watcher = Thread {
-                var lastMode = manager.mode
-                while (audioEpoch.isCurrent(lease)) {
-                    try {
-                        Thread.sleep(1_000)
-                    } catch (_: InterruptedException) {
-                        return@Thread
-                    }
-                    if (audioSender?.isRunning != true) return@Thread
-                    val mode = manager.mode
-                    if (mode != lastMode) {
-                        appendLog("AUDIO: 音频模式 ${audioModeName(lastMode)} → ${audioModeName(mode)}")
-                        lastMode = mode
-                    }
-                }
-            }.apply {
-                isDaemon = true
-                name = "audio-call-watch"
-            }
-        if (audioEpoch.commit(lease) {
-            callWatcher?.interrupt(); callWatcher = watcher; callWatcherLease = lease
-        }) watcher.start()
-    }
-
-    private fun audioModeName(mode: Int): String =
-        when (mode) {
-            android.media.AudioManager.MODE_NORMAL -> "NORMAL"
-            android.media.AudioManager.MODE_RINGTONE -> "RINGTONE"
-            android.media.AudioManager.MODE_IN_CALL -> "IN_CALL"
-            android.media.AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION"
-            else -> "mode=$mode"
-        }
 
     /**
      * 会话结束时的**音频拆链归因**（2026-10-19 Honda HFT / Alpine 实测新增）。
@@ -4552,7 +4503,6 @@ object SessionController {
                                         if (data == null) {
                                             appendLog("EVENT: iAPSendMessage 无 data（params=$params）")
                                         } else {
-                                            iapEventMessageCount++
                                             client.onIapEventBytes(data)
                                         }
                                     }
@@ -4682,20 +4632,7 @@ object SessionController {
                                 client.startFeedbackLoop()
                                 // iAP 隧道（type-130）：车机→手机的 iAP2 数据（触摸 HID 载体）。
                                 // 建立失败不阻塞会话（触摸不可用但视频照常）。
-                                val tunnel = client.runIapTunnel(sessionKey)
-                                tunnel?.onIapMessage = { frame ->
-                                    // 触摸证据采集：先全量记录，格式确认后接 TouchRouter
-                                    if (frame.messageId != 0x0000) {
-                                        val hex = frame.body.joinToString(" ") { "%02x".format(it) }
-                                        appendLog(
-                                            "TUNNEL: rx 0x${frame.messageId.toString(16)} " +
-                                                "(${Iap2MessageIds.nameOf(
-                                                    frame.messageId,
-                                                )}) ${frame.body.size}B" +
-                                                if (frame.body.isNotEmpty()) " hex=${hex.take(120)}" else "",
-                                        )
-                                    }
-                                }
+                                client.runIapTunnel(sessionKey)
                                 // 关键时序（2026-10-17 奥迪定谳）：屏幕 SETUP 后必须尽快连上
                                 // dataPort——车机有 ~2s 看门狗。音频 SETUP 实测要 ~2.1s，
                                 // 若排在前面，端口连接迟到即触发车机 reset 控制通道
@@ -5280,9 +5217,6 @@ object SessionController {
      */
     @Volatile
     private var lastConsumerUsage: Int? = null
-
-    @Volatile
-    private var iapEventMessageCount = 0
 
     /**
      * 车机事件通道收到的命令条数（任何 `type` 都算）。

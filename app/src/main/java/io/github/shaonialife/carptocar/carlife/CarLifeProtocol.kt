@@ -65,14 +65,6 @@ internal object CarLifeProtocol {
     const val MD_MODULE_STATUS = 65574
     const val HU_MODULE_CONTROL = 98344
 
-    // MD → HU：电话状态由命令号表示，消息无正文。
-    val phoneStateNames = mapOf(
-        0x10014 to "来电",
-        0x10015 to "去电",
-        0x10016 to "空闲",
-        0x10017 to "通话中",
-    )
-
     /** 手机通知车机开始语音唤醒录音（0x10022），不是 98386 的确认。 */
     const val MD_MIC_RECORD_WAKEUP_START = 65570
 
@@ -89,13 +81,8 @@ internal object CarLifeProtocol {
     /** 手机端媒体进度条（`MSG_CMD_MEDIA_PROGRESS_BAR = 0x00010036`，载荷 u32 progressBar）。 */
     const val MD_MEDIA_PROGRESS = 65590
 
-    /**
-     * 手机自发的状态广播，都是 0 字节、无需回应。
-     *
-     * 65563(0x1001B)/65560(0x10018) 在版本匹配前后就会到，属于引擎的常规状态上报。
-     * 留着不打日志，避免每次握手都刷三行「未处理」，把真正有用的行挤掉。
-     */
-    val MD_IGNORED_IDS = intArrayOf(65560, 65563)
+    /** 手机的电话状态（0x10014..0x10017）及握手期间的常规状态广播，均可静默跳过。 */
+    fun isIgnoredStatus(id: Int): Boolean = id in 0x10014..0x10018 || id == 0x1001B
 
     // ---- 触控（9340 / Touch 通道，**控制帧格式** 8B 头）----
     //

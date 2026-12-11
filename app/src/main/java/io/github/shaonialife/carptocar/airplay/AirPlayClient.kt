@@ -1000,7 +1000,8 @@ class AirPlayClient(
                 SessionTrace.rtsp(
                     SessionTrace.Dir.TX,
                     "airplay-event",
-                    head + SessionTrace.binary(body),
+                    head,
+                    body,
                 )
                 val bytes = cipher?.encrypt(plaintext) ?: plaintext
                 socket.getOutputStream().apply {
@@ -1237,35 +1238,12 @@ class AirPlayClient(
         // uuid → HID 描述符（媒体键记录需按下标取 Usage，触摸记录不需要但一并留存）
         val parsedHidDescriptors = HashMap<String, ByteArray>()
         infoRoot?.let { root ->
-            val skipped = setOf("displays")
+            val summarizedLists = setOf("displays", "audioFormats", "audioLatencies")
             val summary =
                 root.entries.joinToString("; ") { (key, value) ->
-                    if (key in skipped) "$key=[${(value as? List<*>)?.size ?: "?"}项]" else "$key=${value.toString().take(200)}"
+                    if (key in summarizedLists) "$key=[${(value as? List<*>)?.size ?: "?"}项]" else "$key=${value.toString().take(200)}"
                 }
             log("AIRPLAY: /info 字段: $summary")
-            // displays 已在 logInfoSummary 里逐条打印（含键值明细），此处不再重复
-            // 音频能力逐条打印（整行 /info 被 take(200) 截断，audioFormats 恰好断在中间）：
-            // 决定 audioType 只能靠这里——奥迪 type=100 到底声明了 compatibility 还是 media
-            (root["audioFormats"] as? List<*>)?.forEachIndexed { index, entry ->
-                val format = entry as? Map<*, *> ?: return@forEachIndexed
-                val output = (format["audioOutputFormats"] as? Number)?.toLong() ?: 0L
-                val input = (format["audioInputFormats"] as? Number)?.toLong() ?: 0L
-                log(
-                    "AIRPLAY: audioFormat[$index] type=${format["type"]} audioType=${format["audioType"]} " +
-                        "output=0x${output.toString(16)} input=0x${input.toString(16)}" +
-                        "（PCM44.1k/48k stereo=" +
-                        "${if ((output and (1L shl 11)) != 0L) "✓" else "✗"}" +
-                        "${if ((output and (1L shl 15)) != 0L) "✓" else "✗"}，" +
-                        "AAC-LC 44.1k=${if ((output and (1L shl 22)) != 0L) "✓" else "✗"}）",
-                )
-            }
-            (root["audioLatencies"] as? List<*>)?.forEachIndexed { index, entry ->
-                val latency = entry as? Map<*, *> ?: return@forEachIndexed
-                log(
-                    "AIRPLAY: audioLatency[$index] type=${latency["type"]} audioType=${latency["audioType"]} " +
-                        "in=${latency["inputLatencyMicros"]} out=${latency["outputLatencyMicros"]}",
-                )
-            }
             for (hidKey in listOf("hidDevices", "hids", "hid")) {
                 (root[hidKey] as? List<*>)?.forEachIndexed { index, h ->
                     log("AIRPLAY: /info $hidKey[$index]=$h")
@@ -1567,16 +1545,8 @@ class AirPlayClient(
         private val logPrefix: String = "TUNNEL",
         private val writeKey: ByteArray = readKey,
     ) {
-        @Volatile
-        var messageCount = 0
-            private set
-
-        /** 车机→手机 iAP2 消息回调（CSM 帧字节）。 */
-        var onIapMessage: ((Iap2Csm.Frame) -> Unit)? = null
-
-        private val parser =
-            Iap2Csm
-                .Parser()
+        private var messageCount = 0
+        private val parser = Iap2Csm.Parser(ignoreTelephony = true)
 
         private val writeLock = Any()
         private var writeCounter = 0L
@@ -1717,32 +1687,25 @@ class AirPlayClient(
                 if (size < 32 || buffer.size - offset < size) break
                 val messageType = String(buffer, offset + 16, 4, Charsets.US_ASCII)
                 if (messageType == "comm") {
-                    val body = buffer.copyOfRange(offset + 32, offset + size)
-                    onIapBytes(body)
+                    onIapBytes(buffer, offset + TUNNEL_PACKAGE_HEADER_BYTES, size - TUNNEL_PACKAGE_HEADER_BYTES)
                 }
                 offset += size
             }
             return buffer.copyOfRange(offset, buffer.size)
         }
 
-        private fun onIapBytes(bytes: ByteArray) {
-            messageCount++
-            val frames = parser.offer(bytes)
-            for (frame in frames) {
-                // hex 格式化有成本：只在真要打日志的分支里做（此前每条消息都先算一遍）
-                if (messageCount <= 20) {
-                    val hex = bytes.joinToString(" ") { "%02x".format(it) }
+        private fun onIapBytes(bytes: ByteArray, offset: Int, length: Int) {
+            for (frame in parser.offer(bytes, offset, length)) {
+                messageCount++
+                // 保留隧道里的 HID 等消息供诊断，每帧只格式化一次自己的正文前缀。
+                if (frame.messageId != 0 || messageCount <= 20 || messageCount % 100 == 0) {
                     log(
                         "$logPrefix: iAP2 msg #$messageCount id=0x${frame.messageId.toString(16)} " +
                             "(${Iap2MessageIds.nameOf(frame.messageId)}) body=${frame.body.size}B " +
-                            "hex=${hex.take(160)}",
+                            "hex=${hexPrefix(frame.body, 53)}",
                     )
-                } else if (messageCount % 100 == 0) {
-                    log("$logPrefix: iAP2 msg #$messageCount id=0x${frame.messageId.toString(16)} body=${frame.body.size}B")
                 }
-                // 摘要只留前 20 条，录制全量：车机的订阅/状态推送正是靠这里进来
                 SessionTrace.csm(SessionTrace.Dir.RX, "airplay-iap", frame.messageId, frame.body)
-                onIapMessage?.invoke(frame)
             }
         }
 
@@ -2199,24 +2162,7 @@ class AirPlayClient(
          */
         const val AUDIO_TYPE_MEDIA = "media"
 
-        /**
-         * **通话音频**档位的 audioType（真 iPhone 通话走这条，2026-10-29 适配）。
-         *
-         * 与 [AUDIO_TYPE_MEDIA] 是**两条不同的接收端设备**：车机收到 telephony 档的流会把
-         * 输出切到通话增益、并把麦克风纳入这条通路。媒体档与通话档不能互相顶替——
-         * 媒体流推进 telephony 档得到怪声（见 [audioCandidates] 注释），通话时继续用媒体档
-         * 则车机的通话通路永远不打开（挂断后还可能停在通话增益上）。
-         */
-        const val AUDIO_TYPE_TELEPHONY = "telephony"
-
-        /**
-         * 提示音/铃声档位的 audioType。目前**只用于诊断打印**：这一档是接收端自己播铃声用的，
-         * 发送端往里推媒体声音同样是怪声（车机位图里也有 PCM48k，容易被误当成可用通路）。
-         */
-        const val AUDIO_TYPE_ALERT = "alert"
-
-        /** 语音识别（Siri/语音助手）档位的 audioType，同样只用于诊断打印。 */
-        const val AUDIO_TYPE_SPEECH = "speechRecognition"
+        private const val AUDIO_TYPE_TELEPHONY = "telephony"
 
         /**
          * 音频延迟兜底值（ms）：车机 /info 的 audioLatencies 里没给 outputLatencyMicros 时用。
@@ -3576,7 +3522,8 @@ class AirPlayClient(
                 SessionTrace.rtsp(
                     SessionTrace.Dir.TX,
                     "airplay-ctrl",
-                    head + SessionTrace.binary(body),
+                    head,
+                    body,
                 )
                 val wire =
                     if (encryption != null) {
@@ -3966,39 +3913,21 @@ class AirPlayClient(
         // 各车机为 type=100 声明的 audioType 档位与位图差异很大，协商依赖这些明细
         (root["audioFormats"] as? List<*>)?.forEachIndexed { index, entry ->
             val format = entry as? Map<*, *> ?: return@forEachIndexed
+            if ((format["audioType"] as? String).equals(AUDIO_TYPE_TELEPHONY, ignoreCase = true)) return@forEachIndexed
             val output = (format["audioOutputFormats"] as? Number)?.toLong() ?: 0L
             val input = (format["audioInputFormats"] as? Number)?.toLong() ?: 0L
             log(
                 "AIRPLAY: audioFormat[$index] type=${format["type"]} audioType=${format["audioType"]} " +
                     "output=0x${output.toString(16)} input=0x${input.toString(16)}" +
-                    "（PCM48k立体声 bit15=${if ((output and (1L shl 15)) != 0L) "✓" else "✗"}）",
+                    "（PCM44.1k/48k stereo=" +
+                    "${if ((output and AUDIO_FORMAT_PCM_44K_STEREO) != 0L) "✓" else "✗"}" +
+                    "${if ((output and AUDIO_FORMAT_PCM_48K_STEREO) != 0L) "✓" else "✗"}，" +
+                    "AAC-LC 44.1k=${if ((output and AUDIO_FORMAT_AAC_LC_44K_STEREO) != 0L) "✓" else "✗"}）",
             )
-        }
-        // 通话/提示音/语音识别档汇总成一行：媒体协商用不到它们，但「这台车能不能承载
-        // 通话音频」只看这一行——排查通话适配（2026-10-29）时第一眼要看的就是它。
-        // 车机常常根本不声明 telephony（那就没有通话通路可切，任何代码都补不出来）。
-        val callTypes = listOf(AUDIO_TYPE_TELEPHONY, AUDIO_TYPE_ALERT, AUDIO_TYPE_SPEECH)
-        val callChannels =
-            (root["audioFormats"] as? List<*>)
-                ?.mapNotNull { it as? Map<*, *> }
-                ?.filter { ((it["audioType"] as? String)?.lowercase()) in callTypes }
-                .orEmpty()
-        if (callChannels.isEmpty()) {
-            log("AIRPLAY: 车机未声明任何通话/提示音/语音识别档（telephony/alert/speechRecognition）")
-        } else {
-            callChannels.forEach { entry ->
-                val output = (entry["audioOutputFormats"] as? Number)?.toLong() ?: 0L
-                val input = (entry["audioInputFormats"] as? Number)?.toLong() ?: 0L
-                log(
-                    "AIRPLAY: 通话类档 type=${entry["type"]} audioType=${entry["audioType"]} " +
-                        "output=0x${output.toString(16)} input=0x${input.toString(16)}" +
-                        "（PCM48k出=${if ((output and AUDIO_FORMAT_PCM_48K_STEREO) != 0L) "✓" else "✗"}" +
-                        " PCM48k入=${if ((input and AUDIO_FORMAT_PCM_48K_STEREO) != 0L) "✓" else "✗"}）",
-                )
-            }
         }
         (root["audioLatencies"] as? List<*>)?.forEachIndexed { index, entry ->
             val latency = entry as? Map<*, *> ?: return@forEachIndexed
+            if ((latency["audioType"] as? String).equals(AUDIO_TYPE_TELEPHONY, ignoreCase = true)) return@forEachIndexed
             log(
                 "AIRPLAY: audioLatency[$index] type=${latency["type"]} audioType=${latency["audioType"]} " +
                     "in=${latency["inputLatencyMicros"]} out=${latency["outputLatencyMicros"]}",
