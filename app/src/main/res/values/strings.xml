@@ -9,10 +9,10 @@
     <string name="connection_status_connecting">连接中</string>
     <string name="connection_status_connected">已连接</string>
     <string name="widget_connect">连接车机</string>
-    <string name="widget_waiting">等待 CarLife</string>
-    <string name="widget_source_hint">请开启无线连接</string>
+    <string name="widget_cancel">取消连接</string>
+    <string name="widget_disconnect">断开连接</string>
+    <string name="widget_waiting">等待 CarLife 无线连接</string>
     <string name="widget_sending">正在送帧</string>
-    <string name="widget_disconnect_hint">可从通知栏断开</string>
     <string name="widget_setup">打开应用</string>
     <string name="widget_checking">检查连接条件</string>
     <string name="widget_permissions_hint">需要连接权限</string>

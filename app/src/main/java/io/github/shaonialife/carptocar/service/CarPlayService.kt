@@ -180,9 +180,6 @@ class CarPlayService : Service() {
         uiHandler.postDelayed(freezeTick, FreezeWatch.DEFAULT_TICK_MS)
     }
 
-    private fun connectionActive() = SessionController.connectionRequested ||
-        SessionController.sessionStarting.get() || SessionController.isSessionRunning()
-
     private fun connectFromWidget() {
         if (connectionActive()) {
             startMonitoring()
@@ -276,6 +273,10 @@ class CarPlayService : Service() {
         internal const val ACTION_WIDGET_CONNECT = "io.github.shaonialife.carptocar.widget.CONNECT"
         @Volatile private var pendingWidgetStart: Any? = null
         internal val checkingWidgetStart: Boolean get() = pendingWidgetStart != null
+
+        internal fun connectionActive() = SessionController.connectionRequested ||
+            SessionController.sessionStarting.get() || SessionController.isSessionRunning()
+
         /**
          * 通道 id 与 1.2.2 之前**不同**：旧通道 `carplay_connection` 建成了 IMPORTANCE_LOW，
          * 在 MagicOS 上会被折叠进「静默通知」——用户面前等于没有通知。

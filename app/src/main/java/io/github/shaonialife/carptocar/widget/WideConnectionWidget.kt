@@ -8,15 +8,41 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.util.SizeF
+import android.view.View
 import android.widget.RemoteViews
 import androidx.core.os.BundleCompat
 import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.bt.CarIdleGuard
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.service.CarPlayService
 
 class WideConnectionWidget : AppWidgetProvider() {
+    internal enum class Action(val title: Int, val label: Int) {
+        CONNECT(R.string.connection_status_idle, R.string.widget_connect),
+        CANCEL(R.string.connection_status_connecting, R.string.widget_cancel),
+        DISCONNECT(R.string.connection_status_connected, R.string.widget_disconnect),
+        SETUP(R.string.connection_status_idle, R.string.widget_setup),
+    }
+
+    internal data class State(val action: Action, val detail: String? = null)
+
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != ACTION_STOP) {
+            super.onReceive(context, intent)
+            return
+        }
+        when {
+            CarPlayService.connectionActive() -> CarIdleGuard.shutdown(
+                context, "用户从桌面小组件停止连接", killProcess = false, suppressAutoStart = true,
+            )
+            // Invalidate the pending check before its result can start a session.
+            CarPlayService.checkingWidgetStart -> CarPlayService.stop(context)
+        }
+        refresh(context)
+    }
+
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         installed = true
         published = null
@@ -34,8 +60,9 @@ class WideConnectionWidget : AppWidgetProvider() {
 
     companion object {
         internal const val ACTION_SETUP = "io.github.shaonialife.carptocar.widget.SETUP"
+        private const val ACTION_STOP = "io.github.shaonialife.carptocar.widget.STOP"
         private const val WIDE_DP = 220
-        private data class State(val title: Int, val detail: String)
+
         // All widget publications run on the main thread. A process restart starts from live session state.
         private var setupHint: Int? = null
         private var published: State? = null
@@ -65,32 +92,44 @@ class WideConnectionWidget : AppWidgetProvider() {
 
         private fun state(context: Context): State {
             if (SessionController.isStreaming()) {
-                return if (CarLifeHijack.hasDeliveredVideo) {
-                    State(R.string.widget_sending, context.getString(R.string.widget_disconnect_hint))
-                } else {
-                    State(R.string.widget_waiting, context.getString(R.string.widget_source_hint))
-                }
+                val detail = if (CarLifeHijack.hasDeliveredVideo) R.string.widget_sending else R.string.widget_waiting
+                return State(Action.DISCONNECT, context.getString(detail))
             }
-            if (SessionController.connectionRequested || SessionController.sessionStarting.get() || SessionController.isSessionRunning()) {
-                return State(R.string.connection_status_connecting, SessionController.phaseHint ?: context.getString(R.string.app_name))
+            if (CarPlayService.connectionActive()) {
+                return State(Action.CANCEL, SessionController.connectingSubtitle())
             }
-            if (CarPlayService.checkingWidgetStart) return State(R.string.connection_status_connecting, context.getString(R.string.widget_checking))
-            setupHint?.let { return State(R.string.widget_setup, context.getString(it)) }
-            return State(R.string.widget_connect, context.getString(R.string.app_name))
+            if (CarPlayService.checkingWidgetStart) {
+                return State(Action.CANCEL, context.getString(R.string.widget_checking))
+            }
+            setupHint?.let { return State(Action.SETUP, context.getString(it)) }
+            return State(Action.CONNECT)
         }
 
-        private fun publish(context: Context, manager: AppWidgetManager, ids: IntArray, state: State) {
+        internal fun publish(context: Context, manager: AppWidgetManager, ids: IntArray, state: State) {
             val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            val click = if (state.title == R.string.widget_setup) {
-                PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java).setAction(ACTION_SETUP), flags)
-            } else {
-                PendingIntent.getForegroundService(context, 0, Intent(context, CarPlayService::class.java)
-                    .setAction(CarPlayService.ACTION_WIDGET_CONNECT), flags)
+            val click = when (state.action) {
+                Action.CONNECT -> PendingIntent.getForegroundService(
+                    context, 0, Intent(context, CarPlayService::class.java).setAction(CarPlayService.ACTION_WIDGET_CONNECT), flags,
+                )
+                Action.CANCEL, Action.DISCONNECT -> PendingIntent.getBroadcast(
+                    context, 0, Intent(context, WideConnectionWidget::class.java).setAction(ACTION_STOP), flags,
+                )
+                Action.SETUP -> PendingIntent.getActivity(
+                    context, 0, Intent(context, MainActivity::class.java).setAction(ACTION_SETUP), flags,
+                )
             }
+            val title = context.getString(state.action.title)
+            val action = context.getString(state.action.label)
+            val description = listOfNotNull(title, state.detail, action).joinToString("，")
+            val disconnect = state.action == Action.DISCONNECT
             fun layout(resource: Int) = RemoteViews(context.packageName, resource).apply {
-                setTextViewText(R.id.widget_title, context.getString(state.title))
+                setTextViewText(R.id.widget_title, title)
                 setTextViewText(R.id.widget_detail, state.detail)
-                setContentDescription(android.R.id.background, "${context.getString(state.title)}，${state.detail}")
+                setViewVisibility(R.id.widget_detail, if (state.detail == null) View.GONE else View.VISIBLE)
+                setTextViewText(R.id.widget_action, action)
+                setInt(R.id.widget_action, "setBackgroundResource", if (disconnect) R.drawable.bg_cta_disconnect else R.drawable.bg_cta_fill)
+                setColor(R.id.widget_action, "setTextColor", if (disconnect) android.R.color.white else R.color.m3_on_primary)
+                setContentDescription(android.R.id.background, description)
                 setOnClickPendingIntent(android.R.id.background, click)
             }
             val compact = layout(R.layout.widget_connection_compact)

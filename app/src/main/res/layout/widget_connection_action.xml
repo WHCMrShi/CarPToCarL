@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_action"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_cta_fill"
+    android:minHeight="34dp"
+    android:paddingHorizontal="12dp"
+    android:gravity="center"
+    android:fontFamily="sans-serif-medium"
+    android:includeFontPadding="false"
+    android:maxLines="1"
+    android:ellipsize="end"
+    android:text="@string/widget_connect"
+    android:textColor="@color/m3_on_primary"
+    android:textSize="13sp"
+    android:importantForAccessibility="no" />

@@ -3,25 +3,28 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
+    android:gravity="center_vertical"
     android:importantForAccessibility="noHideDescendants">
     <TextView
         android:id="@+id/widget_title"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="@string/widget_connect"
+        android:text="@string/connection_status_idle"
         android:textColor="@color/m3_on_surface"
-        android:textSize="18sp"
-        android:textStyle="bold"
+        android:textSize="23sp"
+        android:fontFamily="sans-serif-medium"
+        android:includeFontPadding="false"
         android:maxLines="1"
         android:ellipsize="end" />
     <TextView
         android:id="@+id/widget_detail"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:text="@string/app_name"
+        android:layout_marginTop="3dp"
+        android:visibility="gone"
         android:textColor="@color/m3_on_var"
-        android:textSize="13sp"
-        android:maxLines="2"
+        android:textSize="12sp"
+        android:includeFontPadding="false"
+        android:maxLines="1"
         android:ellipsize="end" />
 </LinearLayout>

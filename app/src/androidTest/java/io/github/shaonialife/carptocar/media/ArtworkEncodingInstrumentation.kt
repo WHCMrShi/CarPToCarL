@@ -12,10 +12,12 @@ import java.io.ByteArrayOutputStream
 /** 直接测试 Android Bitmap 编解码，不用其他 JVM 编码器冒充设备结果。 */
 class ArtworkEncodingInstrumentation : Instrumentation() {
     private var fixture: String? = null
+    private var captureWidgetPreviews = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         fixture = arguments?.getString("fixture")
+        captureWidgetPreviews = arguments?.getString("widgetPreviews") == "true"
         start()
     }
 
@@ -23,8 +25,8 @@ class ArtworkEncodingInstrumentation : Instrumentation() {
         val results = Bundle()
         try {
             if (fixture == "connection-widget") {
-                ConnectionWidgetFixture(this).run()
-                results.putString("result", "2x2/4x2, resize, headless start, duplicate click and disconnect passed")
+                ConnectionWidgetFixture(this, captureWidgetPreviews).run()
+                results.putString("result", "2x2/4x2, resize, headless start/cancel, restart, connected-card disconnect action and repeated clicks passed")
                 finish(Activity.RESULT_OK, results)
                 return
             }

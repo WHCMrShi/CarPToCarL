@@ -2,7 +2,7 @@
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:initialLayout="@layout/widget_connection_wide"
     android:previewLayout="@layout/widget_connection_preview"
-    android:previewImage="@mipmap/ic_launcher"
+    android:previewImage="@drawable/bg_widget_connection"
     android:targetCellWidth="4"
     android:targetCellHeight="2"
     android:minWidth="250dp"

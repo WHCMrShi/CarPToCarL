@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="160dp"
+    android:height="112dp"
+    android:viewportWidth="160"
+    android:viewportHeight="112"
+    android:autoMirrored="true">
+    <!-- A static crop of the elliptical linework on the in-app connection button. -->
+    <path
+        android:strokeWidth="1.25"
+        android:pathData="M164,79 A26,20 0,0 0,164 119
+            M164,65 A43,34 0,0 0,164 133
+            M164,52 A60,47 0,0 0,164 146
+            M164,39 A77,60 0,0 0,164 159
+            M164,26 A94,73 0,0 0,164 172
+            M164,12 A111,87 0,0 0,164 186
+            M164,-1 A128,100 0,0 0,164 199
+            M164,-14 A145,113 0,0 0,164 212
+            M164,-27 A162,126 0,0 0,164 225">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="148"
+                android:endY="0"
+                android:startColor="@android:color/transparent"
+                android:endColor="@color/m3_ripple" />
+        </aapt:attr>
+    </path>
+</vector>

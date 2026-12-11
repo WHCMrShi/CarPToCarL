@@ -4,20 +4,20 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:gravity="center_vertical"
-    android:padding="12dp"
+    android:paddingHorizontal="14dp"
+    android:paddingVertical="12dp"
     android:background="@drawable/bg_widget_connection"
     android:clipToOutline="true"
     android:foreground="?android:attr/selectableItemBackground"
     android:focusable="true">
-    <ImageView
-        android:layout_width="30dp"
-        android:layout_height="30dp"
-        android:src="@mipmap/ic_launcher"
-        android:importantForAccessibility="no" />
     <include
         layout="@layout/widget_connection_labels"
         android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+    <include
+        layout="@layout/widget_connection_action"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp" />
+        android:layout_marginTop="4dp" />
 </LinearLayout>
