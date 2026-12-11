@@ -9,7 +9,6 @@
     <string name="connection_status_connecting">连接中</string>
     <string name="connection_status_connected">已连接</string>
     <string name="widget_connect">连接车机</string>
-    <string name="widget_description">从桌面开始连接并查看投屏状态</string>
     <string name="widget_waiting">等待 CarLife</string>
     <string name="widget_source_hint">请开启无线连接</string>
     <string name="widget_sending">正在送帧</string>

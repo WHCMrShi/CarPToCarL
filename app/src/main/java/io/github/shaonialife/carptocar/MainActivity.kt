@@ -37,7 +37,7 @@ import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.VirtualLauncher
 import io.github.shaonialife.carptocar.launcher.settings.AppOrientationCompat
 import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
-import io.github.shaonialife.carptocar.widget.ConnectionWidget
+import io.github.shaonialife.carptocar.widget.WideConnectionWidget
 import io.github.shaonialife.carptocar.ui.ConnectionButtonTexture
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
 import io.github.shaonialife.carptocar.ui.PanelWindow
@@ -1822,7 +1822,7 @@ class MainActivity : AppCompatActivity() {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                 .cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
         }
-        val fromWidget = intent.action == ConnectionWidget.ACTION_SETUP
+        val fromWidget = intent.action == WideConnectionWidget.ACTION_SETUP
         if (!fromWidget && !intent.getBooleanExtra(EXTRA_CAR_APPROACH, false)) return
         intent.removeExtra(EXTRA_CAR_APPROACH)
         if (isFinishing || isDestroyed) return
@@ -1839,7 +1839,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        ConnectionWidget.clearSetupHint(this)
+        WideConnectionWidget.clearSetupHint(this)
         if (::ctaTexture.isInitialized) ctaTexture.resume()
         // 界面在前台 = 用户正看着：车机远离 30 秒后的收摊要让路（别把正在看的界面掐掉）
         AppUiPresence.markResumed()

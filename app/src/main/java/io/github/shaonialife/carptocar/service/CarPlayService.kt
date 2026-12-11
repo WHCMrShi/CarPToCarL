@@ -21,7 +21,7 @@ import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
 import io.github.shaonialife.carptocar.util.DeviceIdentity
-import io.github.shaonialife.carptocar.widget.ConnectionWidget
+import io.github.shaonialife.carptocar.widget.WideConnectionWidget
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -53,7 +53,7 @@ class CarPlayService : Service() {
     private val notificationUpdate = Runnable {
         notificationUpdateQueued.set(false)
         refreshNotification()
-        ConnectionWidget.refresh(this)
+        WideConnectionWidget.refresh(this)
     }
 
     private fun queueNotificationUpdate() {
@@ -166,7 +166,7 @@ class CarPlayService : Service() {
             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
         publishedNotificationState = state
-        ConnectionWidget.refresh(this)
+        WideConnectionWidget.refresh(this)
     }
 
     private fun startMonitoring() {
@@ -191,7 +191,7 @@ class CarPlayService : Service() {
         if (pendingWidgetStart != null) return
         val request = Any()
         pendingWidgetStart = request
-        ConnectionWidget.refresh(this)
+        WideConnectionWidget.refresh(this)
         // Automatic identity discovery can block on some phones. Never do it in a launcher update or on the main thread.
         Bg.run("widget-connect") {
             val hint = try {
@@ -209,14 +209,14 @@ class CarPlayService : Service() {
                     return@post
                 }
                 if (hint != null) {
-                    ConnectionWidget.requireSetup(this, hint)
+                    WideConnectionWidget.requireSetup(this, hint)
                     stopSelf()
                     return@post
                 }
                 if (CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
                 SessionController.ensure(applicationContext)
                 SessionController.startConnection(applicationContext, foregroundServiceRunning = true)
-                ConnectionWidget.clearSetupHint(this)
+                WideConnectionWidget.clearSetupHint(this)
                 startMonitoring()
             }
         }
@@ -261,7 +261,7 @@ class CarPlayService : Service() {
         uiHandler.removeCallbacks(freezeTick)
         freezeWatch.reset()
         releaseLocks()
-        ConnectionWidget.refresh(this)
+        WideConnectionWidget.refresh(this)
         super.onDestroy()
     }
 

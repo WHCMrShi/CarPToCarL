@@ -31,34 +31,33 @@ internal class ConnectionWidgetFixture(private val instrumentation: Instrumentat
         val mainActivity = instrumentation.addMonitor(MainActivity::class.java.name, null, false)
         try {
             host.startListening()
-            val compact = bind(ConnectionWidget::class.java, 2)
-            val wide = bind(WideConnectionWidget::class.java, 4)
+            val widget = bind()
             await("2×2, 4×2 and resize") {
-                layoutMatches(compact, 300, LinearLayout.HORIZONTAL) && layoutMatches(compact, 140, LinearLayout.VERTICAL) &&
-                    layoutMatches(wide, 300, LinearLayout.HORIZONTAL)
+                layoutMatches(widget, 300, LinearLayout.HORIZONTAL) && layoutMatches(widget, 140, LinearLayout.VERTICAL)
             }
-            main { ConnectionWidget.requireSetup(context, R.string.widget_permissions_hint) }
-            await("missing permissions are actionable in both layouts") {
-                listOf(compact, wide).all { it.findViewById<TextView>(R.id.widget_title).text == context.getString(R.string.widget_setup) }
+            main { WideConnectionWidget.requireSetup(context, R.string.widget_permissions_hint) }
+            await("missing permissions are actionable") {
+                widget.findViewById<TextView>(R.id.widget_title).text == context.getString(R.string.widget_setup)
             }
-            main { ConnectionWidget.clearSetupHint(context) }
+            main { WideConnectionWidget.clearSetupHint(context) }
             await("setup can be retried") {
-                compact.findViewById<TextView>(R.id.widget_title).text == context.getString(R.string.widget_connect)
+                widget.findViewById<TextView>(R.id.widget_title).text == context.getString(R.string.widget_connect)
             }
             SessionController.logEnabled = true
-            main { root(compact).performClick() }
+            main { root(widget).performClick() }
             await("widget starts a connection without MainActivity") { SessionController.connectionRequested }
-            await("both widgets show the active session") {
-                listOf(compact, wide).all { it.findViewById<TextView>(R.id.widget_title).text != context.getString(R.string.widget_connect) }
+            await("expanding retains the active session") {
+                layoutMatches(widget, 300, LinearLayout.HORIZONTAL) &&
+                    widget.findViewById<TextView>(R.id.widget_title).text != context.getString(R.string.widget_connect)
             }
-            main { root(wide).performClick() }
+            main { root(widget).performClick() }
             instrumentation.waitForIdleSync()
             SystemClock.sleep(400)
             check(SessionController.logText().lineSequence().count { "CONNECT-DIAG: start requested" in it } == 1)
             check(mainActivity.hits == 0) { "A widget click opened MainActivity" }
             main { CarIdleGuard.shutdown(context, "结束桌面组件连接测试", killProcess = false, suppressAutoStart = false) }
-            await("both widgets return to idle") {
-                listOf(compact, wide).all { it.findViewById<TextView>(R.id.widget_title).text == context.getString(R.string.widget_connect) }
+            await("widget returns to idle") {
+                widget.findViewById<TextView>(R.id.widget_title).text == context.getString(R.string.widget_connect)
             }
         } finally {
             if (SessionController.connectionRequested) main {
@@ -71,10 +70,11 @@ internal class ConnectionWidgetFixture(private val instrumentation: Instrumentat
         }
     }
 
-    private fun bind(provider: Class<*>, columns: Int): AppWidgetHostView {
-        val component = ComponentName(context, provider)
-        val info = manager.installedProviders.single { it.provider == component }
-        check(info.targetCellWidth == columns && info.targetCellHeight == 2 && info.updatePeriodMillis == 0)
+    private fun bind(): AppWidgetHostView {
+        val component = ComponentName(context, WideConnectionWidget::class.java)
+        val info = manager.getInstalledProvidersForPackage(context.packageName, android.os.Process.myUserHandle()).single()
+        check(info.provider == component && info.targetCellWidth == 4 && info.targetCellHeight == 2 && info.updatePeriodMillis == 0)
+        check(info.loadDescription(context).isNullOrEmpty() && info.previewLayout == R.layout.widget_connection_preview)
         val id = host.allocateAppWidgetId()
         val options = Bundle().apply {
             putParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES, arrayListOf(SizeF(140f, 130f), SizeF(300f, 130f)))

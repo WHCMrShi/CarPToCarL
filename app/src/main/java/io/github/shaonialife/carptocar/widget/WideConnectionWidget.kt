@@ -16,16 +16,15 @@ import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.service.CarPlayService
 
-/** Both picker entries share the same user action, session and responsive layouts. */
-open class ConnectionWidget : AppWidgetProvider() {
+class WideConnectionWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         installed = true
         published = null
-        publish(context, manager, ids, javaClass, state(context))
+        publish(context, manager, ids, state(context))
     }
 
     override fun onDisabled(context: Context) {
-        installed = null // The other picker entry may still have instances.
+        installed = false
         published = null
     }
 
@@ -36,7 +35,6 @@ open class ConnectionWidget : AppWidgetProvider() {
     companion object {
         internal const val ACTION_SETUP = "io.github.shaonialife.carptocar.widget.SETUP"
         private const val WIDE_DP = 220
-        private val providers = listOf(ConnectionWidget::class.java, WideConnectionWidget::class.java)
         private data class State(val title: Int, val detail: String)
         // All widget publications run on the main thread. A process restart starts from live session state.
         private var setupHint: Int? = null
@@ -60,15 +58,9 @@ open class ConnectionWidget : AppWidgetProvider() {
             if (current == published) return
             published = current
             val manager = context.getSystemService(AppWidgetManager::class.java) ?: return
-            var anyInstalled = false
-            for (provider in providers) {
-                val ids = manager.getAppWidgetIds(ComponentName(context, provider))
-                if (ids.isNotEmpty()) {
-                    anyInstalled = true
-                    publish(context, manager, ids, provider, current)
-                }
-            }
-            installed = anyInstalled
+            val ids = manager.getAppWidgetIds(ComponentName(context, WideConnectionWidget::class.java))
+            installed = ids.isNotEmpty()
+            if (ids.isNotEmpty()) publish(context, manager, ids, current)
         }
 
         private fun state(context: Context): State {
@@ -87,7 +79,7 @@ open class ConnectionWidget : AppWidgetProvider() {
             return State(R.string.widget_connect, context.getString(R.string.app_name))
         }
 
-        private fun publish(context: Context, manager: AppWidgetManager, ids: IntArray, provider: Class<*>, state: State) {
+        private fun publish(context: Context, manager: AppWidgetManager, ids: IntArray, state: State) {
             val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             val click = if (state.title == R.string.widget_setup) {
                 PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java).setAction(ACTION_SETUP), flags)
@@ -110,14 +102,11 @@ open class ConnectionWidget : AppWidgetProvider() {
                 val minWidth = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH)
                 val views = when {
                     !sizes.isNullOrEmpty() -> responsive
-                    minWidth > 0 -> if (minWidth >= WIDE_DP) wide else compact
-                    provider == WideConnectionWidget::class.java -> wide
-                    else -> compact
+                    minWidth in 1 until WIDE_DP -> compact
+                    else -> wide
                 }
                 manager.updateAppWidget(id, views)
             }
         }
     }
 }
-
-class WideConnectionWidget : ConnectionWidget()
