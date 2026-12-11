@@ -266,7 +266,7 @@ object SessionController {
     private var streamingInviteCount = 0
     private var lastStreamingInviteAt = 0L
 
-    /** Activity onCreate 时调用：登记 applicationContext 并创建会话对象（幂等）。 */
+    /** 界面和桌面组件入口共用：登记 applicationContext 并创建会话对象（幂等）。 */
     fun ensure(context: Context) {
         appContext = context.applicationContext
         ensureSessionObjects(context.applicationContext)
@@ -773,7 +773,7 @@ object SessionController {
     @Volatile
     internal var onNotificationStateChanged: (() -> Unit)? = null
 
-    private fun notifyConnectionStatusChanged() {
+    internal fun notifyConnectionStatusChanged() {
         onNotificationStateChanged?.invoke()
     }
 
@@ -1735,10 +1735,10 @@ object SessionController {
     )
 
     /**
-     * 「启动连接」主体（权限检查由 Activity 完成后调用）：前台保活服务 + 双向蓝牙。
+     * 界面或桌面组件完成前置检查后，启动前台服务及双向蓝牙。
      * 幂等：已有会话时 BT 组件的 start() 自行短路，不会双开。
      */
-    fun startConnection(context: Context) {
+    fun startConnection(context: Context, foregroundServiceRunning: Boolean = false) {
         connectionTimeline.begin()
         connectionWork.begin()
         wifiConnector?.clearReceiverEvidence()
@@ -1783,8 +1783,7 @@ object SessionController {
         pendingWaitBudgetStartedAt = 0L
         pendingWaitGaveUp = false
         phaseHint = "正在连接车机蓝牙"
-        CarPlayService
-            .start(context)
+        if (!foregroundServiceRunning) CarPlayService.start(context)
         // 能力发布先于连接（catplay 的做法：CarPlayCtrlServer 在会话一开始就常驻广播
         // `_carplay-ctrl._tcp`，之后每 1s force_announce，收到车机邀请才建 AirPlay）。
         // 我们此前要等 0x5703 才注册，导致「车机发现手机」这一步总落在热点绑定之后，

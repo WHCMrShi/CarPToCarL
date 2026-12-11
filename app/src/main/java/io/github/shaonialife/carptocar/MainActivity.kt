@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -37,6 +36,8 @@ import io.github.shaonialife.carptocar.input.CarInputClient
 import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.VirtualLauncher
 import io.github.shaonialife.carptocar.launcher.settings.AppOrientationCompat
+import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
+import io.github.shaonialife.carptocar.widget.ConnectionWidget
 import io.github.shaonialife.carptocar.ui.ConnectionButtonTexture
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
 import io.github.shaonialife.carptocar.ui.PanelWindow
@@ -217,32 +218,6 @@ class MainActivity : AppCompatActivity() {
         report = { log(it) },
     )
 
-    private fun isGranted(permission: String): Boolean =
-        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
-
-    /**
-     * 连接前必须拿到的权限（缺哪个列哪个）。
-     *
-     * - 蓝牙连接权限用于 iAP2；13+ 还申请附近 WiFi 权限。
-     * - 所有支持版本申请精确位置权限，用于读取 SSID 核对目标网络身份。
-     */
-    private fun requiredConnectionPermissions(): List<String> {
-        val missing = mutableListOf<String>()
-        if (!isGranted(Manifest.permission.BLUETOOTH_CONNECT)) {
-            missing += Manifest.permission.BLUETOOTH_CONNECT
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (!isGranted(Manifest.permission.NEARBY_WIFI_DEVICES)) {
-                missing += Manifest.permission.NEARBY_WIFI_DEVICES
-            }
-        }
-        if (!isGranted(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            missing += Manifest.permission.ACCESS_COARSE_LOCATION
-            missing += Manifest.permission.ACCESS_FINE_LOCATION
-        }
-        return missing
-    }
-
     private var cancelHold: io.github.shaonialife.carptocar.ui.HoldToCancel? = null
 
     private fun cancelConnectingFromButton() {
@@ -277,13 +252,13 @@ class MainActivity : AppCompatActivity() {
 
     /** 引导不再自动重试拒绝项；连接前仍核实必需权限和系统开关。 */
     private fun ensureBluetoothReady(onReady: () -> Unit) {
-        val missing = requiredConnectionPermissions()
         if (permissionGuide.active) return
-        if (missing.isNotEmpty()) {
+        val missing = ConnectionRequirement.missing(this)
+        if (missing == ConnectionRequirement.PERMISSIONS) {
             snack("连接需要附近设备和精确位置权限，请在系统设置中补充", 3_600L)
             return
         }
-        if (!locationServiceEnabled()) {
+        if (missing == ConnectionRequirement.LOCATION) {
             DarkMessageDialog.show(
                 activity = this,
                 title = "需要开启位置服务",
@@ -304,15 +279,7 @@ class MainActivity : AppCompatActivity() {
             log("WIFI: 位置服务未开启——无法核对当前热点名称，本次连接未发起")
             return
         }
-        val on =
-            try {
-                (getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager)
-                    .adapter
-                    ?.isEnabled == true
-            } catch (_: SecurityException) {
-                true
-            }
-        if (!on) {
+        if (missing == ConnectionRequirement.BLUETOOTH) {
             DarkMessageDialog.show(
                 activity = this,
                 title = "蓝牙未开启",
@@ -334,15 +301,6 @@ class MainActivity : AppCompatActivity() {
         }
         onReady()
     }
-
-    /** 位置服务是否开启（仅 Android 12/12L 的应用专属网络需要）。 */
-    private fun locationServiceEnabled(): Boolean =
-        try {
-            androidx.core.location.LocationManagerCompat
-                .isLocationEnabled(getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager)
-        } catch (_: Exception) {
-            true
-        }
 
     /** 长按确认后沿用原断开行为，抑制停车期间自动重连。 */
     private fun disconnectFromButton() {
@@ -1864,10 +1822,15 @@ class MainActivity : AppCompatActivity() {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                 .cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
         }
-        if (!intent.getBooleanExtra(EXTRA_CAR_APPROACH, false)) return
+        val fromWidget = intent.action == ConnectionWidget.ACTION_SETUP
+        if (!fromWidget && !intent.getBooleanExtra(EXTRA_CAR_APPROACH, false)) return
         intent.removeExtra(EXTRA_CAR_APPROACH)
         if (isFinishing || isDestroyed) return
-        log("APPROACH: 检测到目标车机蓝牙靠近（App 已在运行）——由前台重新发起连接")
+        if (fromWidget) {
+            if (CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
+        } else {
+            log("APPROACH: 检测到目标车机蓝牙靠近（App 已在运行）——由前台重新发起连接")
+        }
         autoConnectRequested = true
         // App 已在后台运行过：启动自检那一轮早就跑完，不必再为它让路。
         // 只留一个极短延迟，让 onResume 先把窗口恢复到前台（权限弹窗需要已恢复的 Activity）。
@@ -1876,6 +1839,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        ConnectionWidget.clearSetupHint(this)
         if (::ctaTexture.isInitialized) ctaTexture.resume()
         // 界面在前台 = 用户正看着：车机远离 30 秒后的收摊要让路（别把正在看的界面掐掉）
         AppUiPresence.markResumed()

@@ -80,6 +80,19 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <receiver android:name=".widget.ConnectionWidget" android:label="@string/widget_connect" android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_connection_compact" />
+        </receiver>
+        <receiver android:name=".widget.WideConnectionWidget" android:label="@string/widget_connect" android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_connection_wide" />
+        </receiver>
+
         <!-- 通知栏「断开」：后台自动连接时界面上没有窗口，断开的入口必须独立于
              界面存活，所以走广播。exported=false 即可——PendingIntent 由本应用创建，
              投递时沿用本应用身份。 -->

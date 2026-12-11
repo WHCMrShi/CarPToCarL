@@ -406,7 +406,12 @@ object CarLifeHijack {
     var framesDelivered: Long = 0
         private set
 
-    private var firstDeliverLogged = false
+    @Volatile internal var hasDeliveredVideo = false
+        private set(value) {
+            if (field == value) return
+            field = value
+            io.github.shaonialife.carptocar.SessionController.notifyConnectionStatusChanged()
+        }
     private var deliverWindowStart = 0L
     private var deliverWindowFrames = 0
     private var deliverWindowBytes = 0
@@ -718,7 +723,7 @@ object CarLifeHijack {
         touchState.newSession()
         sender = null
         projectionOwner.clear()
-        firstDeliverLogged = false
+        hasDeliveredVideo = false
         deliverWindowFrames = 0
     }
 
@@ -763,6 +768,7 @@ object CarLifeHijack {
         worker = null
         logSink = null
         hasVideo = false
+        hasDeliveredVideo = false
         lastSourceFrameAt = 0L
         stallSince = 0L
         synchronized(gopLock) {
@@ -948,7 +954,10 @@ object CarLifeHijack {
             if (audioSink === sink) audioSink = null
             naviSink.stop()
             if (ttsSink === naviSink) ttsSink = null
-            if (warmScope === scope) hasVideo = false
+            if (warmScope === scope) {
+                hasVideo = false
+                hasDeliveredVideo = false
+            }
             if (running.get() && !scope.isClosed) sleep(1500)
         }
     }
@@ -1160,8 +1169,8 @@ object CarLifeHijack {
         deliverWindowFrames++
         deliverWindowBytes += bytes
         val now = android.os.SystemClock.uptimeMillis()
-        if (!firstDeliverLogged) {
-            firstDeliverLogged = true
+        if (!hasDeliveredVideo) {
+            hasDeliveredVideo = true
             deliverWindowStart = now
             deliverWindowFrames = 0
             deliverWindowBytes = 0

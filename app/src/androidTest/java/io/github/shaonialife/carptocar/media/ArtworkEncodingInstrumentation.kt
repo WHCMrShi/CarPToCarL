@@ -6,22 +6,29 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import io.github.shaonialife.carptocar.service.ConnectionNotificationFixture
+import io.github.shaonialife.carptocar.widget.ConnectionWidgetFixture
 import java.io.ByteArrayOutputStream
 
 /** 直接测试 Android Bitmap 编解码，不用其他 JVM 编码器冒充设备结果。 */
 class ArtworkEncodingInstrumentation : Instrumentation() {
-    private var runConnectionNotificationFixture = false
+    private var fixture: String? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
-        runConnectionNotificationFixture = arguments?.getString("fixture") == "connection-notification"
+        fixture = arguments?.getString("fixture")
         start()
     }
 
     override fun onStart() {
         val results = Bundle()
         try {
-            if (runConnectionNotificationFixture) {
+            if (fixture == "connection-widget") {
+                ConnectionWidgetFixture(this).run()
+                results.putString("result", "2x2/4x2, resize, headless start, duplicate click and disconnect passed")
+                finish(Activity.RESULT_OK, results)
+                return
+            }
+            if (fixture == "connection-notification") {
                 ConnectionNotificationFixture(this).run()
                 results.putString("result", "Ordinary and Live notification fixtures passed")
                 finish(Activity.RESULT_OK, results)

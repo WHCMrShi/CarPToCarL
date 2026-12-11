@@ -15,14 +15,19 @@ import androidx.core.app.NotificationCompat
 import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
+import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
+import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
+import io.github.shaonialife.carptocar.util.DeviceIdentity
+import io.github.shaonialife.carptocar.widget.ConnectionWidget
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 前台保活服务：连接建立期间以 connectedDevice 类型常驻，
  * 防止 app 退到后台后被系统/MagicOS 省电策略杀死导致断连。
- * 连接逻辑仍运行在 MainActivity 派生的线程里——本服务负责保住进程。
+ * 连接由进程级 SessionController 持有。桌面小组件可直接从本服务启动同一轮连接流程。
  *
  * ## 通知栏是这个服务的第二个职责：唯一「看得见、关得掉」的界面（2026-10-30）
  *
@@ -48,6 +53,7 @@ class CarPlayService : Service() {
     private val notificationUpdate = Runnable {
         notificationUpdateQueued.set(false)
         refreshNotification()
+        ConnectionWidget.refresh(this)
     }
 
     private fun queueNotificationUpdate() {
@@ -122,6 +128,7 @@ class CarPlayService : Service() {
     }
 
     private fun releaseLocks() {
+        if (wakeLock == null && wifiLock == null) return
         runCatching { wakeLock?.release() }
         val wakeHeld = wakeLock?.isHeld == true
         wakeLock = null
@@ -136,6 +143,20 @@ class CarPlayService : Service() {
         flags: Int,
         startId: Int,
     ): Int {
+        if (publishedNotificationState == null) enterForeground()
+        if (intent?.action == ACTION_WIDGET_CONNECT) {
+            connectFromWidget()
+        } else if (intent == null && !connectionActive()) {
+            // A sticky restart restores neither the CarPlay sockets nor the user's click.
+            stopSelf(startId)
+            return START_NOT_STICKY
+        } else {
+            startMonitoring()
+        }
+        return START_STICKY
+    }
+
+    private fun enterForeground() {
         SessionController.onNotificationStateChanged = ::queueNotificationUpdate
         val state = notificationState()
         androidx.core.app.ServiceCompat.startForeground(
@@ -145,6 +166,11 @@ class CarPlayService : Service() {
             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
         publishedNotificationState = state
+        ConnectionWidget.refresh(this)
+    }
+
+    private fun startMonitoring() {
+        if (wakeLock?.isHeld == true) return
         acquireLocks()
         uiHandler.removeCallbacks(idleTick)
         uiHandler.post(idleTick)
@@ -152,7 +178,59 @@ class CarPlayService : Service() {
         uiHandler.removeCallbacks(freezeTick)
         freezeWatch.reset()
         uiHandler.postDelayed(freezeTick, FreezeWatch.DEFAULT_TICK_MS)
-        return START_STICKY
+    }
+
+    private fun connectionActive() = SessionController.connectionRequested ||
+        SessionController.sessionStarting.get() || SessionController.isSessionRunning()
+
+    private fun connectFromWidget() {
+        if (connectionActive()) {
+            startMonitoring()
+            return
+        }
+        if (pendingWidgetStart != null) return
+        val request = Any()
+        pendingWidgetStart = request
+        ConnectionWidget.refresh(this)
+        // Automatic identity discovery can block on some phones. Never do it in a launcher update or on the main thread.
+        Bg.run("widget-connect") {
+            val hint = try {
+                widgetSetupHint()
+            } catch (_: SecurityException) {
+                R.string.widget_permissions_hint
+            } catch (_: RuntimeException) {
+                R.string.widget_checking
+            }
+            uiHandler.post {
+                if (pendingWidgetStart !== request) return@post
+                pendingWidgetStart = null
+                if (connectionActive()) {
+                    startMonitoring()
+                    return@post
+                }
+                if (hint != null) {
+                    ConnectionWidget.requireSetup(this, hint)
+                    stopSelf()
+                    return@post
+                }
+                if (CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
+                SessionController.ensure(applicationContext)
+                SessionController.startConnection(applicationContext, foregroundServiceRunning = true)
+                ConnectionWidget.clearSetupHint(this)
+                startMonitoring()
+            }
+        }
+    }
+
+    private fun widgetSetupHint(): Int? = when (ConnectionRequirement.missing(this)) {
+        ConnectionRequirement.PERMISSIONS -> R.string.widget_permissions_hint
+        ConnectionRequirement.LOCATION -> R.string.widget_location_hint
+        ConnectionRequirement.BLUETOOTH -> R.string.widget_bluetooth_hint
+        null -> when {
+            applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled != true -> R.string.widget_wifi_hint
+            DeviceIdentity.bluetoothMac(this) == DeviceIdentity.PLACEHOLDER_MAC -> R.string.widget_identity_hint
+            else -> null
+        }
     }
 
     /**
@@ -175,6 +253,7 @@ class CarPlayService : Service() {
     }
 
     override fun onDestroy() {
+        pendingWidgetStart = null
         SessionController.onNotificationStateChanged = null
         publishedNotificationState = null
         uiHandler.removeCallbacks(notificationUpdate)
@@ -182,6 +261,7 @@ class CarPlayService : Service() {
         uiHandler.removeCallbacks(freezeTick)
         freezeWatch.reset()
         releaseLocks()
+        ConnectionWidget.refresh(this)
         super.onDestroy()
     }
 
@@ -193,6 +273,9 @@ class CarPlayService : Service() {
     }
 
     companion object {
+        internal const val ACTION_WIDGET_CONNECT = "io.github.shaonialife.carptocar.widget.CONNECT"
+        @Volatile private var pendingWidgetStart: Any? = null
+        internal val checkingWidgetStart: Boolean get() = pendingWidgetStart != null
         /**
          * 通道 id 与 1.2.2 之前**不同**：旧通道 `carplay_connection` 建成了 IMPORTANCE_LOW，
          * 在 MagicOS 上会被折叠进「静默通知」——用户面前等于没有通知。
@@ -210,10 +293,12 @@ class CarPlayService : Service() {
         const val ACTION_DISCONNECT = "io.github.shaonialife.carptocar.action.NOTIFICATION_DISCONNECT"
 
         fun start(context: Context) {
+            pendingWidgetStart = null
             context.startForegroundService(Intent(context, CarPlayService::class.java))
         }
 
         fun stop(context: Context) {
+            pendingWidgetStart = null
             context.stopService(Intent(context, CarPlayService::class.java))
         }
     }
