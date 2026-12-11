@@ -6,7 +6,7 @@
     android:orientation="vertical"
     android:gravity="center_vertical"
     android:padding="12dp"
-    android:background="@drawable/bg_hero"
+    android:background="@drawable/bg_widget_connection"
     android:clipToOutline="true"
     android:foreground="?android:attr/selectableItemBackground"
     android:focusable="true">
