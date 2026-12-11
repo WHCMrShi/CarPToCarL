@@ -37,7 +37,6 @@ import io.github.shaonialife.carptocar.input.CarInputClient
 import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.VirtualLauncher
 import io.github.shaonialife.carptocar.launcher.settings.AppOrientationCompat
-import io.github.shaonialife.carptocar.launcher.settings.AutoConnectPrefs
 import io.github.shaonialife.carptocar.ui.ConnectionButtonTexture
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
 import io.github.shaonialife.carptocar.ui.PanelWindow
@@ -255,7 +254,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 启动后自动连接（默认开启，开关在「连接准备」卡里）。
+     * 启动自检完成后自动发起连接。
      *
      * 满足全部前置条件才发起，任一不满足就**原地返回、保留请求**，由对应时机再调一次：
      * - 启动残留扫描进行中 / 有残留待确认 → 等 [detectResidualDisplays] 收尾续上
@@ -267,17 +266,12 @@ class MainActivity : AppCompatActivity() {
      */
     private fun maybeAutoConnect() {
         if (!autoConnectRequested || isFinishing || isDestroyed || permissionGuide.active) return
-        if (!AutoConnectPrefs.enabled(this)) {
-            autoConnectRequested = false
-            log("AUTOCONNECT: 已关闭——等待手动点「启动连接」")
-            return
-        }
         if (startupCheckRunning || pendingResidualDisplays != null) return
         if (SessionController.isSessionRunning() || SessionController.sessionStarting.get()) return
         if (heroState != HeroState.IDLE) return
 
         autoConnectRequested = false
-        log("AUTOCONNECT: 打开 App 即自动发起连接（可在「连接准备」里关闭）")
+        log("AUTOCONNECT: 启动后自动发起连接")
         proceedToConnect { ensureBluetoothReady { startConnectionNow() } }
     }
 
@@ -636,15 +630,6 @@ class MainActivity : AppCompatActivity() {
         )
 
         // ---- 连接准备 ----
-        // 启动后自动连接：默认开启。打开 App 即发起连接，不必每次点英雄卡；
-        // 需要手动控制连接启动时关掉它。
-        val switchAutoConnect = findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.switchAutoConnect)
-        switchAutoConnect.isChecked = AutoConnectPrefs.enabled(this)
-        switchAutoConnect.setOnCheckedChangeListener { _, checked ->
-            AutoConnectPrefs.setEnabled(this, checked)
-            log("AUTOCONNECT: 启动后自动连接已${if (checked) "开启" else "关闭"}")
-        }
-
         // 靠近车机自动启动：后台静默检测（只听系统蓝牙 ACL 事件，不扫描不轮询）。
         // 前提是「目标车机」已指定——否则一律不动作，避免误连测试台/其它已配对设备。
         val switchCarApproach =

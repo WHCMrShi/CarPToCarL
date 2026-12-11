@@ -5,9 +5,7 @@ import android.content.Context
 /**
  * 「靠近车机自动启动」的偏好与运行时状态（2026-10-30）。
  *
- * 存在 `settings` 里与 [io.github.shaonialife.carptocar.launcher.settings.AutoConnectPrefs]
- * 同一份文件——两者是同一件事的两层：本类管「怎么被唤醒」（后台静默检测），
- * AutoConnectPrefs 管「唤醒后要不要连」。
+ * 此开关控制后台收到目标车机蓝牙连接事件时是否拉起应用。
  */
 object CarApproachPrefs {
     /**
