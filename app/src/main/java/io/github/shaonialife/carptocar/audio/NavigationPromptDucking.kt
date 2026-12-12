@@ -4,7 +4,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-/** Serializes the experiment's control commands off the RTP worker. */
+/** Serializes navigation volume commands off the RTP worker. */
 internal class NavigationPromptDucking(
     private val latencyMs: Long,
     private val send: (duck: Boolean) -> Boolean?,

@@ -1,8 +1,5 @@
 package io.github.shaonialife.carptocar.carlife
 
-import io.github.shaonialife.carptocar.BuildConfig
-
-
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -1583,10 +1580,8 @@ class CarLifeHuClient(
                         if (type == CarLifeProtocol.TTS_PKG_INIT) {
                             val parsed = CarLifeProtobuf.parse(payload)
                             if (channel.generation == generation) channel.declaredFormat = declaredAudioFormat(parsed)
-                            if (BuildConfig.Q4_ALT_AUDIO_SETUP_PROBE) {
-                                ttsInit = parsed.takeIf { it.error == null }
-                                log("ALT-AUDIO-PROBE: 9241 INIT rate=${parsed.int(1)} channels=${parsed.int(2)} bits=${parsed.int(3)} error=${parsed.error}")
-                            }
+                            ttsInit = parsed.takeIf { it.error == null }
+                            log("ALT-AUDIO-PROBE: 9241 INIT rate=${parsed.int(1)} channels=${parsed.int(2)} bits=${parsed.int(3)} error=${parsed.error}")
                             val format = parseAudioInit(payload)
                             if (format != null) {
                                 channel.expectation.format(android.os.SystemClock.uptimeMillis())

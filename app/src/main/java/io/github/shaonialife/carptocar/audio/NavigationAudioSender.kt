@@ -11,7 +11,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Independent, experimental type 101 PCM sender with separate packetization and RTP pacing. */
+/** Type 101 PCM sender with separate packetization and RTP pacing. */
 internal class NavigationAudioSender(
     private val host: String,
     private val stream: AirPlayClient.AudioStreamInfo,

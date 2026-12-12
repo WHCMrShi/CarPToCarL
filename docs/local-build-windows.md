@@ -5,6 +5,9 @@
 Android SDK Platform 34、Build Tools 34.0.0、Platform Tools 37.0.1；
 工程使用 AGP 8.7.3 + Kotlin 2.0.21。
 
+当前 Debug 和 Release 均使用 NDK `27.0.12077973` 与 CMake `3.22.1`
+编译 Oboe 1.11.0 导航语音重采样模块。已有旧工具链的工程也请重新执行一次准备脚本。
+
 ## 一键准备
 
 ```powershell
@@ -15,13 +18,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-local.ps1 -A
 
 1. 已有组件：逐个校验，缺什么补什么。
 2. 共享工具链：自动探测同级 `../CarPToCarL/.tools`，用 Windows 目录 junction 链接
-   `jdk17`、`gradle-8.10.2`、`android-sdk`，不复制大文件。也可用 `-SharedToolsPath` 指定。
-3. 下载安装（全部固定 SHA-256 校验）：
+   `jdk17`、`gradle-8.10.2` 和组件齐全的 `android-sdk`。也可用 `-SharedToolsPath` 指定。
+3. 下载安装。脚本校验 JDK、Gradle 和 Android 命令行工具压缩包的 SHA-256。
    - JDK 17：清华 TUNA 的 Adoptium 镜像，失败回退 GitHub Release；
    - Gradle 8.10.2：`mirrors.cloud.tencent.com`；
-   - Android SDK：腾讯云 `AndroidSDK` 镜像，通过 `SDK_TEST_BASE_URL` 让 `sdkmanager` 走镜像。
+   - Android SDK 通过 `sdkmanager` 从腾讯云 `AndroidSDK` 镜像安装缺少的组件，包括
+     `ndk;27.0.12077973` 和 `cmake;3.22.1`。
 
-其它参数：`-Offline` 只用本地已有工具链；`-NoSharedTools` 忽略自动探测的共享目录。
+如果 `.tools/android-sdk` 已经是指向共享 SDK 的目录链接且缺少组件，脚本会列出缺失项并停止。
+请在共享 SDK 所在工程补齐相同版本的组件，然后重试。`-Offline` 只使用已有工具链，
+`-NoSharedTools` 忽略自动探测的共享目录。
 
 准备完成后会写入两处**本机配置**（都不入库）：
 
@@ -35,9 +41,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-local.ps1
 ```
 
 默认依次执行 `:app:testDebugUnitTest`、`:app:lintDebug`、`:app:assembleDebug`。
-启用 `-Pq4AltAudioSetupProbe=true` 的 Q4 实验包还需要 NDK `27.0.12077973`
-与 CMake `3.22.1`，可在同一个 SDK 中通过 SDK Manager 安装。该开关编译
-Oboe 1.11.0 的独立重采样模块，普通构建仍使用上面的工具链。
+Q4 独立导航流和播报时压低音乐已纳入默认构建，无需额外 Gradle 参数。
+实际建流取决于车机能力、控制会话和音频格式协商。
 
 只编译 APK：
 

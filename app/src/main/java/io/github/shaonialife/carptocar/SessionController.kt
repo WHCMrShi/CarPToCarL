@@ -4889,14 +4889,12 @@ object SessionController {
                                 }
                                 val audioStarted = startAudioChannel(context, client, sessionKey, host)
                                 if (audioStarted) {
-                                    val q4NavigationExperiment = BuildConfig.Q4_ALT_AUDIO_SETUP_PROBE &&
-                                        currentClient === client && client.receiverIdentity() == "DELPHI AUDI 3162"
-                                    val probeAlternate = q4NavigationExperiment && controlReady &&
-                                        activeAudioProfile?.key == "100|media|32768|PCM"
-                                    if (q4NavigationExperiment && !probeAlternate) {
+                                    val q4 = currentClient === client && client.receiverIdentity() == "DELPHI AUDI 3162"
+                                    val useNavigation = q4 && controlReady && activeAudioProfile?.key == "100|media|32768|PCM"
+                                    if (q4 && !useNavigation) {
                                         appendLog("ALT-AUDIO-PROBE: 101 skipped, controlReady=$controlReady media=${activeAudioProfile?.key}")
                                     }
-                                    val navigationLease = if (probeAlternate) audioEpoch.capture(client) else null
+                                    val navigationLease = if (useNavigation) audioEpoch.capture(client) else null
                                     val alternate = if (navigationLease != null && sessionKey != null) {
                                         client.setupQ4AlternateAudio(sessionKey)
                                     } else {
@@ -4908,16 +4906,12 @@ object SessionController {
                                     // 音频包持续发送、采集内容非零，车机无声）。
                                     appendLog("AUDIO: 音频流已加入——补发 RECORD 激活（流后加入会话）")
                                     val recorded = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) { client.record() }
-                                    if (probeAlternate) {
+                                    if (useNavigation) {
                                         appendLog("ALT-AUDIO-PROBE: SETUP accepted=${alternate != null}, RECORD accepted=$recorded")
                                     }
                                     if (recorded && alternate != null && navigationLease != null && host != null) {
                                         audioEpoch.commit(navigationLease) {
-                                            val ducking = if (BuildConfig.Q4_NAVIGATION_DUCKING_PROBE) {
-                                                client.navigationPromptDucking(alternate.latencyMs)
-                                            } else {
-                                                null
-                                            }
+                                            val ducking = client.navigationPromptDucking(alternate.latencyMs)
                                             navigationAudioSender = NavigationAudioSender(host, alternate, ::appendLog, ducking).also { it.start() }
                                         }
                                     }

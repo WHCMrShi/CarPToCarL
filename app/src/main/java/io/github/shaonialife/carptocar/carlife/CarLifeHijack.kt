@@ -1,8 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
-import io.github.shaonialife.carptocar.BuildConfig
-
-
+import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.util.ConnectionResources
 
 import android.content.Context
@@ -828,15 +826,14 @@ object CarLifeHijack {
                 onStreamSize = { w, h -> if (!scope.isClosed) onActualStreamSize?.invoke(w, h) },
                 onAudioFormat = { rate, channels -> if (!scope.isClosed) sink.configure(rate, channels) },
                 onAudioPcm = { pcm, size -> if (!scope.isClosed) routeAudio(sink, pcm, size) },
-                // The Q4 experiment takes 9241 directly. Ordinary sessions use the existing sink.
+                // Q4 routes 9241 exclusively to type 101. Other receivers use the media sink.
                 onTtsFormat = { rate, channels -> if (!scope.isClosed) naviSink.configure(rate, channels) },
                 onTtsPcm = { pcm, size, rate, channels, bits, generation, type ->
                     if (!scope.isClosed) {
-                        val separate = BuildConfig.Q4_ALT_AUDIO_SETUP_PROBE &&
-                            io.github.shaonialife.carptocar.SessionController.routeQ4NavigationAudio(
-                                pcm, size, rate, channels, bits, sourceIdentity, generation, type,
-                            )
-                        if (!separate) routeAudio(naviSink, pcm, size)
+                        val handled = SessionController.routeQ4NavigationAudio(
+                            pcm, size, rate, channels, bits, sourceIdentity, generation, type,
+                        )
+                        if (!handled) routeAudio(naviSink, pcm, size)
                     }
                 },
                 onAudioGate = { active -> if (!scope.isClosed && nowPlayingState === mediaState) {

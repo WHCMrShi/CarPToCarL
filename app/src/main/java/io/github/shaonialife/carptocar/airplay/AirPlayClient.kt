@@ -2777,7 +2777,7 @@ class AirPlayClient(
         }
     }
 
-    /** Negotiate the Q4 experiment's independently advertised Alternate Audio stream. */
+    /** Negotiate the Q4's independently advertised Alternate Audio stream. */
     internal fun setupQ4AlternateAudio(sharedSecret: ByteArray): AudioStreamInfo? {
         val streamType = 101L
         val pcm48kMono = 1L shl 14

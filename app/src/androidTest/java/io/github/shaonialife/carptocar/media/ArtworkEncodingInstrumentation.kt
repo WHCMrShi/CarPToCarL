@@ -5,6 +5,7 @@ import android.app.Instrumentation
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import io.github.shaonialife.carptocar.audio.NavigationAudioFixture
 import io.github.shaonialife.carptocar.service.ConnectionNotificationFixture
 import io.github.shaonialife.carptocar.widget.ConnectionWidgetFixture
 import java.io.ByteArrayOutputStream
@@ -24,6 +25,12 @@ class ArtworkEncodingInstrumentation : Instrumentation() {
     override fun onStart() {
         val results = Bundle()
         try {
+            if (fixture == "navigation-audio") {
+                NavigationAudioFixture().run()
+                results.putString("result", "Oboe 16 to 48 kHz, 3 encrypted type 101 loopback packets and simulated duck/unduck passed")
+                finish(Activity.RESULT_OK, results)
+                return
+            }
             if (fixture == "connection-widget") {
                 ConnectionWidgetFixture(this, captureWidgetPreviews).run()
                 results.putString("result", "2x2/4x2, resize, headless start/cancel, restart, connected-card disconnect action and repeated clicks passed")

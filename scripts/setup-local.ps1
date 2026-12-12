@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    准备 CarPToCarL 的 Windows 本地构建工具链：JDK 17、Gradle 8.10.2、Android SDK 34。
+    准备 CarPToCarL 的 Windows 本地构建工具链，含 Android SDK 34、NDK 和 CMake。
 
 .DESCRIPTION
     三种来源，按顺序尝试：
@@ -64,10 +64,25 @@ function Test-Gradle([string]$Path) {
     return (Test-Path -LiteralPath (Join-Path $Path 'bin/gradle.bat'))
 }
 
-function Test-Sdk([string]$Path) {
-    return ((Test-Path -LiteralPath (Join-Path $Path 'platforms/android-34/android.jar')) -and
-        (Test-Path -LiteralPath (Join-Path $Path 'build-tools/34.0.0/aapt2.exe')) -and
-        (Test-Path -LiteralPath (Join-Path $Path 'platform-tools/adb.exe')))
+# SDK Manager 包名也对应 SDK 内的安装目录。Debug 和 Release 均编译 Oboe。
+$sdkPackages = [ordered]@{
+    'platforms;android-34' = 'android.jar'
+    'build-tools;34.0.0' = 'aapt2.exe'
+    'platform-tools' = 'adb.exe'
+    'ndk;27.0.12077973' = @('source.properties', 'build/cmake/android.toolchain.cmake', 'toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe')
+    'cmake;3.22.1' = @('bin/cmake.exe', 'bin/ninja.exe')
+}
+
+function Get-MissingSdkPackages([string]$Path) {
+    foreach ($package in $sdkPackages.Keys) {
+        $component = Join-Path $Path ($package.Replace(';', '/'))
+        foreach ($file in $sdkPackages[$package]) {
+            if (-not (Test-Path -LiteralPath (Join-Path $component $file) -PathType Leaf)) {
+                $package
+                break
+            }
+        }
+    }
 }
 
 function New-ToolLink([string]$LinkPath, [string]$TargetPath) {
@@ -148,8 +163,9 @@ if (-not $NoSharedTools) {
         if (-not (Test-Gradle $gradleTarget) -and (Test-Gradle (Join-Path $shared 'gradle-8.10.2'))) {
             New-ToolLink $gradleTarget (Join-Path $shared 'gradle-8.10.2')
         }
-        if (-not (Test-Sdk $sdkTarget) -and (Test-Sdk (Join-Path $shared 'android-sdk'))) {
-            New-ToolLink $sdkTarget (Join-Path $shared 'android-sdk')
+        $sharedSdk = Join-Path $shared 'android-sdk'
+        if (-not (Test-Path -LiteralPath $sdkTarget) -and @(Get-MissingSdkPackages $sharedSdk).Count -eq 0) {
+            New-ToolLink $sdkTarget $sharedSdk
         }
     }
 }
@@ -196,8 +212,16 @@ if (-not (Test-Gradle $gradleTarget)) {
     Write-Host "Gradle 8.10.2 已安装：$gradleTarget"
 }
 
-# ---- 4. Android SDK 34 ----
-if (-not (Test-Sdk $sdkTarget)) {
+# ---- 4. Android SDK 34、NDK 和 CMake ----
+$missingSdkPackages = @(Get-MissingSdkPackages $sdkTarget)
+if ($missingSdkPackages.Count -gt 0) {
+    $missingList = $missingSdkPackages -join ', '
+    if ((Test-Path -LiteralPath $sdkTarget) -and
+        ((Get-Item -LiteralPath $sdkTarget).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "共享 Android SDK 缺少 $missingList。请在共享 SDK 所在工程补齐组件后重试。"
+    }
+    if ($Offline) { throw "Android SDK 缺少 $missingList（Offline 模式不下载）。" }
+    Write-Host "安装 Android SDK 组件 $missingList"
     $sdkManager = Join-Path $sdkTarget 'cmdline-tools/latest/bin/sdkmanager.bat'
     if (-not (Test-Path -LiteralPath $sdkManager)) {
         $archive = Join-Path $downloads 'commandlinetools-win-11076708_latest.zip'
@@ -225,7 +249,7 @@ if (-not (Test-Sdk $sdkTarget)) {
             1..100 | ForEach-Object { 'y' } | & $sdkManager "--sdk_root=$sdkTarget" --licenses 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Android SDK 许可接受失败。" }
         }
-        & $sdkManager "--sdk_root=$sdkTarget" 'platforms;android-34' 'build-tools;34.0.0' 'platform-tools' 2>&1 | Out-Null
+        & $sdkManager "--sdk_root=$sdkTarget" @missingSdkPackages 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Android SDK 安装失败。可加 -AcceptAndroidLicenses 重新运行。"
         }
@@ -233,7 +257,8 @@ if (-not (Test-Sdk $sdkTarget)) {
         $env:JAVA_HOME = $previousJava
         $env:SDK_TEST_BASE_URL = $previousBaseUrl
     }
-    if (-not (Test-Sdk $sdkTarget)) { throw "Android SDK 安装后校验失败：$sdkTarget" }
+    $remaining = @(Get-MissingSdkPackages $sdkTarget)
+    if ($remaining.Count -gt 0) { throw "Android SDK 安装后仍缺少 $($remaining -join ', ')" }
     Write-Host "Android SDK 34 已安装：$sdkTarget"
 }
 
