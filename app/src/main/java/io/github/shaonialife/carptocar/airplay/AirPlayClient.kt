@@ -671,20 +671,29 @@ class AirPlayClient(
         }
     }
 
-    /**
-     * RTSP /feedback 心跳（对照 catplay FEEDBACK_INTERVAL=1000ms）：每秒 POST 空体
-     * /feedback——接收端的活动看门狗。RTSP 事务由 [rtspLock] 串行化。
-     */
+    /** 仅由发起请求的线程记录阶段，失败时无需从异常文案推断超时或写失败。 */
+    private class RequestProgress {
+        var stage = "PREPARE"
+    }
+
+    /** 每轮应答后等待一秒。只串行写入，不在写锁内等应答。 */
     fun startFeedbackLoop() {
         val owner = socket ?: return
         val scope = scopeFor(owner) ?: return
+        val generation = synchronized(connectionLock) {
+            if (!owns(owner, scope)) return
+            lifecycleGeneration
+        }
         scope.start("airplay-feedback", unique = true) {
+            val progress = RequestProgress()
             var sent = 0
             while (owns(owner, scope)) {
                 // Late source/control readiness uses this existing heartbeat, not a new poller.
                 evaluateBluetoothDisable()
+                val startedAt = requestClock()
+                progress.stage = "PREPARE"
                 try {
-                    val (status, body) = request("POST", "/feedback", ByteArray(0), expectedScope = scope)
+                    val (status, body) = request("POST", "/feedback", ByteArray(0), expectedScope = scope, progress = progress)
                     sent++
                     if (sent <= 6 || sent % 30 == 0) {
                         log("AIRPLAY: feedback #$sent [$status]${if (body.isNotEmpty()) " body=${body.size}B" else ""}")
@@ -704,8 +713,14 @@ class AirPlayClient(
                             if (sent <= 8 || sent % 30 == 0) logFeedbackBody(root)
                         }
                     }
-                } catch (_: IOException) {
-                    break // 连接已断（会话结束）
+                } catch (error: IOException) {
+                    // 取消和退役不报故障。读线程已单独记录 EOF 或读取异常，按同一 socket 关联。
+                    if (owns(owner, scope) && !cancelled && !disposed && !closingConnection && !Thread.currentThread().isInterrupted) {
+                        log("CONNECT-DIAG: feedback ended stage=${progress.stage} error=${error.javaClass.simpleName} " +
+                            "elapsedMs=${requestClock() - startedAt} client=${System.identityHashCode(this)} " +
+                            "generation=$generation owner=${System.identityHashCode(owner)}")
+                    }
+                    break
                 }
                 try {
                     Thread.sleep(1_000)
@@ -3484,6 +3499,7 @@ class AirPlayClient(
         contentType: String = "application/octet-stream",
         extraHeaders: List<Pair<String, String>> = emptyList(),
         expectedScope: ConnectionResources? = null,
+        progress: RequestProgress? = null,
         beforeWrite: (() -> Unit)? = null,
     ): RtspMessage {
         if (cancelled || disposed || closingConnection || Thread.currentThread().isInterrupted) throw IOException("连接已退役")
@@ -3524,6 +3540,7 @@ class AirPlayClient(
                     } else {
                         plaintext
                     }
+                progress?.stage = "WRITE"
                 val output = client.getOutputStream()
                 output.write(wire)
                 output.flush()
@@ -3532,10 +3549,14 @@ class AirPlayClient(
                 throw error
             }
         }
+        progress?.stage = "WAIT_REPLY"
         val response =
             try {
                 queue.poll(timeoutMillis.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
-                    ?: throw IOException("RTSP 超时（${timeoutMillis}ms，CSeq=$cseq $method $path）")
+                    ?: run {
+                        progress?.stage = "WAIT_TIMEOUT"
+                        throw IOException("RTSP 超时（${timeoutMillis}ms，CSeq=$cseq $method $path）")
+                    }
             } catch (error: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw IOException("RTSP 被中断（CSeq=$cseq $method $path）")
@@ -3587,7 +3608,7 @@ class AirPlayClient(
             while (socket === client && generation == readerGeneration && !client.isClosed) {
                 val count = input.read(chunk)
                 if (count < 0 && socket === client && generation == readerGeneration) {
-                    log("CONNECT-DIAG: control-reader ended reason=EOF generation=$generation pending=${pendingResponses.size}")
+                    log("CONNECT-DIAG: control-reader ended reason=EOF generation=$generation pending=${pendingResponses.size} owner=${System.identityHashCode(client)}")
                 }
                 if (count < 0 || socket !== client || generation != readerGeneration) break
                 val encryption = cipher
@@ -3615,7 +3636,7 @@ class AirPlayClient(
             }
         } catch (error: IOException) {
             if (socket === client && readerGeneration == generation) {
-                log("CONNECT-DIAG: control-reader ended reason=${error.javaClass.simpleName} generation=$generation pending=${pendingResponses.size}")
+                log("CONNECT-DIAG: control-reader ended reason=${error.javaClass.simpleName} generation=$generation pending=${pendingResponses.size} owner=${System.identityHashCode(client)}")
             }
         } finally {
             // 只由「当前」读线程清账：重连会换 socket 与新读线程，旧线程不得误伤新会话
