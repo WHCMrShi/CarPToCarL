@@ -9,7 +9,7 @@
 | 最近通话、星标号码 | iAP2 解析并尝试交给界面，界面的两个列表回调直接返回。仪表列表使用原生电话和地址簿 | 三轮有四次非空列表入队，后续共享链路序号获确认 | 即使列表完整到达，在本版固件里也没有找到通向这两张仪表列表的路径。建议保留 12 月 11 日的列表回退 |
 | 完整联系人 | 这里的列表请求只有最近通话和收藏两组。仪表另查焦点电话所关联的地址簿 | 只取通话记录缓存姓名和星标号码 | 这套实现从未上传整本通讯录 |
 | 当前通话的号码、姓名、来电与接通状态 | 有独立的手机互联通话界面 | 只发状态，缺少有效通话标识，且枚举错位 | 有明确的手机端问题。修复这一项只影响实时通话 |
-| 运营商、注册状态、信号强度 | 有状态转换和统一电话设备对象 | 12 月 10 日有六次状态应答 | 有数据消费依据，未证明仪表在当前配置下显示每个字段 |
+| 蜂窝信号 | P3873 将 CarPlay 的 1–5 档换成 20–100，按电话设备向仪表发布 | 早期包固定发 1，12 月 10 日的包只在订阅时取值 | [一格信号的成因与证据边界](#仪表信号为何可能一直只有一格) |
 
 [Apple 在 WWDC19 对仪表集成的说明](https://developer.apple.com/videos/play/wwdc2019/252/)提到，原生界面负责呈现 iAP2 元数据，Communications 提供正在进行的通话信息。以下私有字段、枚举和页面选择均以实测与这份固件为依据，不能从公开说明推导出仪表一定显示通话历史。
 
@@ -50,6 +50,34 @@
 
 **蜂窝状态。** `0x4158` 经 `dio_manager` 的 `0x1efeb8` 调用 `updateTelephonyState`。Java 层 `TransformDsiCarplayToBl.telephonyState`、`RudiTelephonyStateImpl` 和 `TransformAsiToUnified.device` 均有实际处理。未发现仪表列表受 `InitiateCallAvailable` 控制的依据。不建议为显示历史而虚报拨号能力。
 
+## 仪表信号为何可能一直只有一格
+
+**用户观察**　旧版在仪表上一直显示一格。尚未把每次观察对应到具体安装版本。早期版本可以直接从源码解释这个现象，12 月 10 日的包需要另看。
+
+| 手机版本 | 实际发送行为 | 能解释什么 |
+| --- | --- | --- |
+| 初始版 `622311e` 至 `5b1ee771acd9`，包括 [12 月 9 日早晨的 `bea277d`](vehicle-tests/2026-12-09-q4-background/analysis.md) | 按 TLV 拆解 100 B 的 `COMMUNICATIONS_UPDATE_IDLE`，信号恒为 1，注册状态为 6（仅紧急呼叫），运营商文本为“无SIM卡”。基线 `bcef70f` 的 `VirtualIap2Link.kt` 第 659–662、1072–1077 行可复核 | 如显示的是该 CarPlay 电话，车机收到的始终是第一档。与[11 月 5 日](vehicle-tests/2026-11-05-q4/CarPToCarL-log-20261105-172752.redacted.txt#L363)和[11 月 9 日](vehicle-tests/2026-11-09-q4-003324/events.sanitized.log#L555)共 12 次 100 B 发送记录相符。字段值来自代码常量 |
+| [12 月 10 日 `df2bbe393512`](vehicle-tests/2026-12-10-q4-reconnect/analysis.md#12-月-12-日补查电话消息) | Wi-Fi 每收到一次 `0x4157`，才读一次默认订阅的 `SignalStrength.level`。六次请求的可见字段均含 0、1，六次应答均为 98 B。第 7 轮的两次应答在 16:43:57.989 和 16:43:58.467（原导出第 10239、10302 行），直至 17:19 未见再次发送 | 初值可能停留整轮。导出没有应答正文，无法从长度确定当时发了几格 |
+| 12 月 11 日回退至 `603969943366` | 不发 `0x4158` | 此时即使仪表仍显示一格，也不能归因于本应用持续发送 1 |
+| 12 月 12 日 `9549afa2221f` | `Q4CellularMonitor` 监听[信号变化](https://developer.android.com/reference/android/telephony/TelephonyCallback.SignalStrengthsListener)，`Q4PhoneSession` 在订阅期间按编码值变化更新 | 已解决只采一次的问题。尚无实车显示结果 |
+
+**P3873 的换算。** 直接读取目录 11 镜像的两张查表数据，结合指令分支和 Java 枚举得到下表。最后一行是车机向仪表接口提交的数值，不能直接当作仪表画出的格数。
+
+| 环节 | 无服务 | 第 1 档 | 第 2 档 | 第 3 档 | 第 4 档 | 第 5 档 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0x4158` 参数 0（单字节） | 0 | 1 | 2 | 3 | 4 | 5 |
+| 两次转换后的 DSI 值 | 0 | 1 | 2 | 3 | 4 | 5 |
+| 统一电话设备和 BAP 信号值 | 0 | 20 | 40 | 60 | 80 | 100 |
+
+1. **解码。** `libesoiap2.so` 的 `0x5af38–0x5af40`、`0x5aff8` 分派给 `0x59690`。`0x59d38–0x59d50` 取参数 0 的第一个字节，另存存在标志。参数 1 在 `0x59d18–0x59d30` 独立解析。
+2. **两次转换。** `dio_manager` 的 `0x270e64–0x270e90`、`0x271038` 查 `0x3581e0`，`0x1efd28–0x1efd54` 查 `0x344850`。两表均为 1、2、3、4、5，越界归零。缺参数 0 时跳过该字段写入，保留本次会话已有值。注册状态经 `0x3581f8` 和 `0x344910` 独立映射，1–6 原样保留。`0x1efeb8` 发布电话状态。直接向参数 0 写 20 或 100 都会落到零。
+3. **统一电话设备。** `product-all.jar` 的 `TransformDsiCarplayToBl.telephonyState` 字节码 31–37 读取信号，`BlTelephonyState.SignalStrength` 将 0–5 对应到无服务和五档信号。`TransformAsiToUnified` 静态初始化 54–104 依次映射成 0–100，`device` 58–64 写入设备。`UnifiedPhoneDevicesResourceRudiService` 合并活动 CarPlay 设备、电话状态和匹配的连接对象。缺任一项就不创建该设备。`ImmutableUnifiedPhoneDeviceObject.equalTo` 183–193 会比较信号，设备 ID 相同并不阻止更新。
+4. **仪表输出。** `native_bl` 的 `0x2e3fda0–0x2e3fdc0` 解析 `signalStrength` 到设备偏移 `+0x194`。`0xc4c350–0xc4c368` 标识 CarPlay 设备，`0xc49164–0xc4919c` 记录其所在电话槽。`0xc41df0` 在 `0xc41e50`、`0xc41ea4`、`0xc41ef8` 逐槽读取，将数值原样写入三个 SignalQuality 状态事件（`0xc7b`、`0xc2b`、`0xc2e`），无设备或字段时为零。三个 BAP 编码器在 `0x1a4cd64`、`0x1a34284` 和 `0x1a44ca0` 取状态对象偏移 +9 的值，按 8 位输出。
+5. **显示来源。** 活动电话由另一个事件 `0xbe8` 发布。`0xc418f4–0xc41930` 有 CarPlay 时先选其槽，`0xc41968–0xc4197c` 匹配到原生焦点电话后可以覆盖。槽位按连接 ID 找首个匹配的统一电话记录（`0xc48d1c`、`0xc49b90`）。如果原生和 CarPlay 两条记录共用 ID，排在前面的记录可以决定该槽取值。未证实实车存在这种重叠。
+6. **中控图标。** 中控状态栏的 `main-main` 模块 `initPhoneState` 取原生 `/phone` 的通话设备或焦点电话（`main` +2874275）。原生蓝牙免提的 `telephone` 在 `0x165ddc–0x165df4` 对 0–5 乘以 20。`mapFieldStrengthToIcon` 按 20 一档显示，不能据此断言独立仪表的绘制规则。
+
+**当前版本的限制。** [Android 的 SignalStrength.getLevel()](https://developer.android.com/reference/android/telephony/SignalStrength#getLevel()) 定义 0–4。当前本网或漫游时原值发送，因此 4 到达仪表接口时为 80，0 会被车机当成无服务。没有依据把所有档位统一加一。若新包仍固定一格，最有区分力的是同一时刻的 Android 等级、实际发送的参数 0、仪表当前电话和图标。当前日志仅有发送长度，未来取证只需额外记录等级、注册枚举和实际发出的档位，无需电话正文。
+
 ## 新包实现与验证边界
 
 **实车请求。** 复查[12 月 10 日手机导出](vehicle-tests/2026-12-10-q4-reconnect/analysis.md#12-月-12-日补查电话消息)，三轮共六次 Wi-Fi iAP2 `0x4154`，正文均为 36 B，每次都点名参数 0、1、2、3、4、8、9、10、12。与 `dio_manager` 的 `0x270520–0x27056c` 和 `libesoiap2.so` 的 `0x55f50` 请求构造函数相符。两种启动顺序都能看到订阅。新包只在该隧道按订阅回复，收到 `0x4156` 或 `0x4159` 分别停止对应更新。蓝牙不另发副本。
@@ -74,8 +102,10 @@
 | --- | --- | ---: |
 | [opt_ivi_C5.img.swup](q4-architecture-transport-review-20261212.md) | `/smartphone_integration/etc/dio_manager.json` | 1150152832 |
 | 同上 | `/iap2/lib/libesoiap2.so` | 973660288 |
+| 同上 | `/connectivity/bin/telephone` | 1002512512 |
 | 同上 | `/smartphone_integration/bin/dio_manager` | 1141272704 |
 | 同上 | `/hmi/bl/lib/product-all.jar`，由 `/hmi/bl/bin/product` 引用 | 833278080 |
+| 同上 | `/hmi/ui/app/main-main-module-ngfactory.80a67ab7f2d946c05ac7.js`，直接读取镜像 | 584663168 |
 | 同上 | `/hmi/ui/app/fpk-fpk-module-ngfactory.d0c9158e69f220ffcaac.js` | 589799552 |
 | 同上 | `/hmi/ui/app/main.fc36ab1783e4eb0e86d8.js` | 590151808 |
 | 同上 | `/hmi/ui/app/phone-fpk-fpk-phone-module-ngfactory.4430884484d5728755ff.js` | 604987520 |
