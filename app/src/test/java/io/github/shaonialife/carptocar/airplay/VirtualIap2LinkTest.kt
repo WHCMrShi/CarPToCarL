@@ -56,7 +56,6 @@ class VirtualIap2LinkTest {
 
     private class Harness(
         private val legacyFileSession: Boolean = false,
-        respondToFirstMarker: Boolean = false,
         log: (String) -> Unit = {},
     ) {
         private var legacySynSent = false
@@ -82,7 +81,6 @@ class VirtualIap2LinkTest {
                 alive = { false },
                 nowMillis = { clock },
                 nowPlayingProvider = { nowPlaying },
-                respondToFirstMarker = respondToFirstMarker,
                 onAuthenticationFailure = { authenticationFailures++ },
                 onAuthenticationComplete = { authenticationCompletions++ },
             )
@@ -424,7 +422,7 @@ class VirtualIap2LinkTest {
 
     @Test
     fun q4FirstCompleteMarkerAfterDetectStartsOneControlRound() {
-        val h = Harness(respondToFirstMarker = true)
+        val h = Harness()
         val marker = Iap2LinkEngine.MARKER
         h.link.begin()
         h.link.onCarBytes(marker)
@@ -439,6 +437,8 @@ class VirtualIap2LinkTest {
         assertEquals(2, h.controlSent.size)
         val round = h.controlSent.last()
         assertTrue(round.copyOfRange(0, marker.size).contentEquals(marker))
+        assertEquals(0xff, round[marker.size].toInt() and 0xff)
+        assertEquals(0x5a, round[marker.size + 1].toInt() and 0xff)
         assertEquals(0x80, round[marker.size + 4].toInt() and 0xc0)
         h.link.onCarBytes(marker)
         assertEquals(2, h.controlSent.size)
@@ -454,7 +454,7 @@ class VirtualIap2LinkTest {
 
     @Test
     fun q4MarkerDoesNotRestartAnAlreadySynchronizedLink() {
-        val h = Harness(respondToFirstMarker = true)
+        val h = Harness()
         h.link.armMib3()
         h.car.start(0) // marker 与 SYN 同块到达，直接走原来的响应方路径。
         h.exchangeUntilNormal()
@@ -470,7 +470,7 @@ class VirtualIap2LinkTest {
 
     @Test
     fun q4LateMarkerWhileAwaitingFinalAckDoesNotRestartNegotiation() {
-        val h = Harness(respondToFirstMarker = true)
+        val h = Harness()
         h.link.armMib3()
         h.link.onCarBytes(Iap2LinkEngine.MARKER)
         h.car.start(0)
@@ -485,7 +485,7 @@ class VirtualIap2LinkTest {
 
     @Test
     fun q4FirstMarkerUsesExistingRetryIntervalAndRoundLimit() {
-        val h = Harness(respondToFirstMarker = true)
+        val h = Harness()
         h.link.armMib3()
         repeat(VirtualIap2Link.MAX_CONTROL_SYN_ROUNDS) { round ->
             h.link.onCarBytes(Iap2LinkEngine.MARKER)
@@ -499,39 +499,6 @@ class VirtualIap2LinkTest {
             h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS
         }
         assertEquals(1 + VirtualIap2Link.MAX_CONTROL_SYN_ROUNDS, h.controlSent.size)
-    }
-
-    /**
-     * Honda HFT（2026-10-20 实测）：车机在事件通道上 1Hz 反复发 marker，说明它卡在
-     * 探测态、在等**我们**的会话表。连着第 2 个 marker 起必须升级为「marker + 本表
-     * 同步包」，且**只能走控制通道**——出站写在事件通道上车机不读（r6 踩过的坑）。
-     */
-    @Test
-    fun repeatedMarkersUpgradeToControlChannelHandshake() {
-        val h = Harness()
-        h.link.armMib3()
-        val detect = h.controlSent.size
-        // 第 1 个：还不判定（MIB3 会再发一次探测重发）
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
-        assertEquals("首个 marker 不应额外发字节", detect, h.controlSent.size)
-        // 第 2 个：升级为 marker + 同步包
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
-        val sent = h.controlSent.drop(detect)
-        assertTrue("重复 marker 后必须补发协商字节", sent.isNotEmpty())
-        val payload = sent.fold(ByteArray(0)) { acc, bytes -> acc + bytes }
-        assertTrue(
-            "补发的第一批必须含 marker（FF 55）",
-            payload.size >= 6 && payload[0] == 0xFF.toByte() && payload[1] == 0x55.toByte(),
-        )
-        assertTrue(
-            "marker 之后必须紧跟 FF5A 会话表（车机等的就是它）",
-            payload.size >= 12 && payload[6] == 0xFF.toByte() && payload[7] == 0x5A.toByte(),
-        )
-        assertTrue(
-            "会话表必须带 SYN 位（0x80）",
-            (payload[10].toInt() and 0x80) != 0,
-        )
-        assertTrue("出站绝不能落到事件通道", h.eventSent.isEmpty())
     }
 
     @Test
@@ -886,7 +853,7 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(20), h.challengeLengths())
         // 冷启动静默：越过 6s 后只重传同一份 20B，不切换到其他长度。
         h.clock += 7_000
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.tick()
         assertEquals(listOf(20, 20), h.challengeLengths())
         val challenges = h.controlFrames().filter { it.second == 0xAA02 }
         assertTrue(challenges[0].first.contentEquals(challenges[1].first))

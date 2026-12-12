@@ -46,8 +46,6 @@ class VirtualIap2Link(
      * 注入（数据源 = CarLife 内置播放器经 0x10035 推来的歌名，见 CarLifeHijack）。
      */
     private val nowPlayingProvider: (() -> CarPlayNowPlaying?)? = null,
-    /** Q4 在探测后收到首个完整 marker 即发起控制通道协商。 */
-    private val respondToFirstMarker: Boolean = false,
     /** Must only enqueue owner-scoped recovery; invoked under the link lock, at most once. */
     private val onAuthenticationFailure: (() -> Unit)? = null,
     private val onAuthenticationComplete: (() -> Unit)? = null,
@@ -80,7 +78,6 @@ class VirtualIap2Link(
     private var mib3CsmStarted = false
     private var mib3Identified = false
     private var mib3AuthStage = 0
-    private var mib3MarkerCount = 0
     private var mib3DeferredLogs = 0
     private var mib3WirelessSessionId: String? = null
 
@@ -181,7 +178,7 @@ class VirtualIap2Link(
         }
     }
 
-    /** 事件形态启动：服务端待命（收到 marker 回 marker，等车机 SYN）。 */
+    /** 事件通道开始接收链路字节，屏幕 SETUP 前不回应独立的 marker。 */
     fun begin() {
         synchronized(lock) {
             if (started) return
@@ -192,8 +189,8 @@ class VirtualIap2Link(
 
     /**
      * MIB3 布防（屏幕流 SETUP 成功后调用，且仅一次）：主动向**控制通道**发一次 DETECT。
-     * 这里仅发裸 marker。车机若先发 SYN 则直接回 SYN|ACK，若先发 marker，
-     * [onCarBytes] 按 [respondToFirstMarker] 决定何时发起「marker + 本地会话表」协商。
+     * 车机若先发 SYN 则直接回 SYN|ACK。收到首个独立的完整 marker 时，
+     * [onCarBytes] 在控制通道发起「marker + 本地会话表」协商。
      */
     fun armMib3() {
         synchronized(lock) {
@@ -248,60 +245,40 @@ class VirtualIap2Link(
     fun onCarBytes(bytes: ByteArray) {
         synchronized(lock) {
             if (closed) return
-            val isMarker =
-                if (respondToFirstMarker) {
-                    bytes.contentEquals(Iap2LinkEngine.MARKER)
-                } else {
-                    bytes.size == 6 && bytes[0] == 0xFF.toByte() && bytes[1] == 0x55.toByte()
-                }
-            if (isMarker) {
-                if (mib3Armed) {
-                    // 主动协商时，已采纳对端 SYN 但尚未收到 ACK 也可能仍是 NEGOTIATING。
-                    if (respondToFirstMarker &&
-                        (engine.state != Iap2LinkEngine.State.NEGOTIATING || engine.peerSynchronization != null)
-                    ) return
-                    mib3MarkerCount++
-                    val now = nowMillis()
-                    if (!eventLinkArmed && (respondToFirstMarker || mib3MarkerCount >= EVENT_LINK_MARKER_THRESHOLD)) {
-                        eventLinkArmed = true
-                        startControlRoundLocked("车机 marker #$mib3MarkerCount")
-                    } else if (eventLinkArmed) {
-                        eventLinkMarkers++
-                        if (engine.state != Iap2LinkEngine.State.NORMAL && !controlSynGaveUp) {
-                            val stale = now - controlSynRoundStartedAtMs >= CONTROL_SYN_ROUND_MILLIS
-                            when {
-                                !stale -> Unit
-                                controlSynRounds >= MAX_CONTROL_SYN_ROUNDS -> {
-                                    controlSynGaveUp = true
-                                    engine.stopNegotiationRetries()
-                                    log(
-                                        "IAPLINK: 控制通道 $MAX_CONTROL_SYN_ROUNDS 轮协商无应答——停止自动重发，" +
-                                            "链路停在 ${engine.state}（车机若发 0x1D01 会自动继续）",
-                                    )
-                                }
-
-                                else -> startControlRoundLocked("上一轮 ${CONTROL_SYN_ROUND_MILLIS}ms 无应答")
-                            }
-                        }
-                        // 引擎节拍线程也会重发，这里把待发字节立刻冲出去
-                        drainLocked()
-                        if (eventLinkMarkers <= 3 || eventLinkMarkers % 20 == 0) {
-                            log(
-                                "IAPLINK: 车机 marker（#$eventLinkMarkers）链路状态=${engine.state}" +
-                                    "（控制通道第 $controlSynRounds 轮）",
-                            )
-                        }
-                        return
-                    } else if (mib3MarkerCount <= 3) {
-                        log("IAPLINK: 车机 marker（#$mib3MarkerCount）——凑够 $EVENT_LINK_MARKER_THRESHOLD 个后补发协商")
-                    }
-                } else {
-                    // 布防前（屏幕 SETUP 未完成）：不回应——真机在 SETUP 前不 detect，
-                    // 事件通道上的回显对 MIB3 无意义（它只认控制通道）；旧明文接收端
-                    // 不走此链路语义
+            if (bytes.contentEquals(Iap2LinkEngine.MARKER)) {
+                if (!mib3Armed) {
                     if (mib3DeferredLogs < 2) {
                         mib3DeferredLogs++
                         log("IAPLINK: SETUP 前的车机 marker 暂不回应（布防后主动 detect）")
+                    }
+                    return
+                }
+                // 主动协商时，已采纳对端 SYN 但尚未收到 ACK 也可能仍是 NEGOTIATING。
+                if (engine.state != Iap2LinkEngine.State.NEGOTIATING || engine.peerSynchronization != null) return
+                if (!eventLinkArmed) {
+                    eventLinkArmed = true
+                    startControlRoundLocked("车机 marker #1")
+                } else {
+                    eventLinkMarkers++
+                    if (!controlSynGaveUp && nowMillis() - controlSynRoundStartedAtMs >= CONTROL_SYN_ROUND_MILLIS) {
+                        if (controlSynRounds >= MAX_CONTROL_SYN_ROUNDS) {
+                            controlSynGaveUp = true
+                            engine.stopNegotiationRetries()
+                            log(
+                                "IAPLINK: 控制通道 $MAX_CONTROL_SYN_ROUNDS 轮协商无应答——停止自动重发，" +
+                                    "链路停在 ${engine.state}（车机若发 0x1D01 会自动继续）",
+                            )
+                        } else {
+                            startControlRoundLocked("上一轮 ${CONTROL_SYN_ROUND_MILLIS}ms 无应答")
+                        }
+                    }
+                    // 引擎节拍线程也会重发，这里把待发字节立刻冲出去。
+                    drainLocked()
+                    if (eventLinkMarkers <= 3 || eventLinkMarkers % 20 == 0) {
+                        log(
+                            "IAPLINK: 车机 marker（#$eventLinkMarkers）链路状态=${engine.state}" +
+                                "（控制通道第 $controlSynRounds 轮）",
+                        )
                     }
                     return
                 }
@@ -840,11 +817,6 @@ class VirtualIap2Link(
     private var hidDescriptor: ByteArray? = null
 
     companion object {
-
-
-        /** 通用路径保留第二个 marker 才发起协商的策略。 */
-        const val EVENT_LINK_MARKER_THRESHOLD = 2
-
         /**
          * 控制通道协商：每轮多久无进展就重开下一轮，最多几轮。
          * 车机 marker 是 1Hz，4s 一轮 ⇒ 每轮能收到 4 次重发机会；5 轮 ≈ 20s，

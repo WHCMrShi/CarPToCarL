@@ -25,12 +25,19 @@ class PermissionGuidePlanTest {
     }
 
     @Test fun fullyGrantedSetupRequiresNoRuntimeRequest() {
-        assertTrue(PermissionGuidePlan.runtimeRequest(emptyList(), emptySet()).isEmpty())
+        assertTrue(PermissionGuidePlan.missingRuntime { true }.isEmpty())
     }
 
-    @Test fun phoneIsAnOptionalStepAfterNotificationAccess() {
-        assertEquals(PermissionGuidePlan.PHONE, PermissionGuidePlan.next(PermissionGuidePlan.MEDIA))
-        assertEquals(PermissionGuidePlan.DONE, PermissionGuidePlan.next(PermissionGuidePlan.PHONE))
+    @Test fun phonePermissionsJoinTheFirstRuntimeRequest() {
+        val state = "android.permission.READ_PHONE_STATE"
+        val answer = "android.permission.ANSWER_PHONE_CALLS"
+        val missing = PermissionGuidePlan.missingRuntime { false }
+        val request = PermissionGuidePlan.runtimeRequest(missing, emptySet())
+        assertTrue(request.containsAll(listOf(nearby, fine, state, answer)))
+        val partial = PermissionGuidePlan.missingRuntime { it != answer }
+        assertEquals(listOf(answer), partial)
+        assertTrue(PermissionGuidePlan.runtimeRequest(partial, setOf(answer)).isEmpty())
+        assertEquals(PermissionGuidePlan.DONE, PermissionGuidePlan.next(PermissionGuidePlan.MEDIA))
     }
 
     @Test fun upgradingACompletedGuideDoesNotPromptForPhoneAccess() {

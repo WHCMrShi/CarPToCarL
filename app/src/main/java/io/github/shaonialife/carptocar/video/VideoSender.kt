@@ -73,8 +73,6 @@ class VideoSender(
     private val noticeSize: Pair<Int, Int>? = null,
     private val uptimeMillis: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val onRunningChanged: () -> Unit = {},
-    /** Q4 P3873：非空 opcode 5 可刷新屏幕接收计时，避免重放落后于当前画面的 IDR。 */
-    private val suppressStaleIdleIdr: Boolean = false,
 ) {
     private val width: Int = (width / 2) * 2
     private val height: Int = (height / 2) * 2
@@ -914,7 +912,7 @@ class VideoSender(
             deliveryGate.summaryIfDue(writtenAtMs)?.let { log(it.describe()) }
             lastFrameAtMs = writtenAtMs
             // 缓存回放的 keyFrame 也可能仅表示以 SPS 开头。Q4 只允许实际 IDR 成为保活图。
-            val guardIdleReplay = suppressStaleIdleIdr && keepAliveWithStats && sourceFrame
+            val guardIdleReplay = keepAliveWithStats && sourceFrame
             if (isIdr || (keyFrame && !guardIdleReplay)) {
                 lastIdrNals = nalUnits.map { it.ownedCopy() }
                 idleSourceGeneration = if (guardIdleReplay) sourceGeneration else null

@@ -579,18 +579,6 @@
                                             android:layout_width="0dp"
                                             android:layout_height="1dp"
                                             android:layout_weight="1" />
-                                        <TextView
-                                            android:id="@+id/btnQ4Adaptation"
-                                            android:layout_width="wrap_content"
-                                            android:layout_height="wrap_content"
-                                            android:background="@drawable/bg_tbtn"
-                                            android:focusable="true"
-                                            android:gravity="center"
-                                            android:minHeight="48dp"
-                                            android:paddingHorizontal="8dp"
-                                            android:text="@string/q4_adaptation"
-                                            android:textColor="@color/m3_primary"
-                                            android:textSize="14sp" />
                                         <ImageView
                                             android:id="@+id/btnExportLog"
                                             android:layout_width="48dp"

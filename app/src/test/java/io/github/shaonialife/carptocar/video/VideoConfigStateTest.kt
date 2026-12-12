@@ -29,14 +29,13 @@ class VideoConfigStateTest {
     }
     private fun sender(
         out: Output,
-        suppress: Boolean = false,
-        withStats: Boolean = false,
+        withStats: Boolean = true,
         log: (String) -> Unit = {},
         clock: () -> Long = { 1_000L },
     ): VideoSender {
         val s = VideoSender(
             "127.0.0.1", 5000, StreamFrameCipher.ChaCha(ByteArray(32)), 1412, 654,
-            log = log, uptimeMillis = clock, keepAliveWithStats = withStats, suppressStaleIdleIdr = suppress,
+            log = log, uptimeMillis = clock, keepAliveWithStats = withStats,
         )
         val socket = object : java.net.Socket() { override fun getOutputStream() = out }
         VideoSender::class.java.getDeclaredField("socket").apply { isAccessible = true }.set(s,socket)
@@ -165,7 +164,7 @@ class VideoConfigStateTest {
     @Test fun q4KeepsNoticeAndLatestIdrButDoesNotReplayAnOlderPictureOverSourceVideo() {
         var now = 1_000L
         val out = Output()
-        val s = sender(out, suppress = true, withStats = true) { now }
+        val s = sender(out) { now }
         try {
             synchronized(requireNotNull(field(s, "submissionLock"))) {
                 assertTrue(s.pushNotice(listOf("waiting")) { _, _, _ -> NoticeFrameEncoder.NoticeFrame(sps + pps, idr) })
@@ -199,21 +198,19 @@ class VideoConfigStateTest {
         } finally { s.stop() }
     }
 
-    @Test fun oldIdleReplayRemainsWhenOptedOutOrTheReceiverUsesEmptyKeepAlive() {
-        for (withStats in listOf(true, false)) {
-            var now = 1_000L
-            val out = Output()
-            val s = sender(out, suppress = !withStats, withStats = withStats) { now }
-            try {
-                synchronized(requireNotNull(field(s, "submissionLock"))) {
-                    assertTrue(s.submitSourceH264(sps + pps + idr, true))
-                    assertTrue(s.submitSourceH264(pFrame, false))
-                    now += 1_100
-                    idleTick(s, out)
-                    assertEquals(3L, s.framesSentTotal)
-                }
-            } finally { s.stop() }
-        }
+    @Test fun emptyKeepAliveDoesNotRetireTheIdleIdr() {
+        var now = 1_000L
+        val out = Output()
+        val s = sender(out, withStats = false) { now }
+        try {
+            synchronized(requireNotNull(field(s, "submissionLock"))) {
+                assertTrue(s.submitSourceH264(sps + pps + idr, true))
+                assertTrue(s.submitSourceH264(pFrame, false))
+                now += 1_100
+                idleTick(s, out)
+                assertEquals(3L, s.framesSentTotal)
+            }
+        } finally { s.stop() }
     }
 
     @Test fun sourceSpsLevelMismatchIsReportedOnceWithoutChangingAvcc() {

@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar.airplay
 
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -38,7 +39,7 @@ class RtspControlLoopbackTest {
         fun controlSocket(): Socket =
             AirPlayClient::class.java.getDeclaredField("socket").apply { isAccessible = true }.get(client) as Socket
 
-        fun readCSeq(method: String, onBody: (ByteArray) -> Unit = {}): Int {
+        fun readCSeq(method: String, input: InputStream = this.input, onBody: (ByteArray) -> Unit = {}): Int {
             val head = StringBuilder()
             while (!head.endsWith("\r\n\r\n")) {
                 val byte = input.read()
@@ -130,6 +131,27 @@ class RtspControlLoopbackTest {
         assertTrue(f.logs.single { it.startsWith("AIRPLAY: 流协商应答 [RTSP/1.0 403") }.contains("X-Probe: other"))
         assertTrue(f.logs.single { it.startsWith("AIRPLAY: 流协商应答 [RTSP/1.0 400") }.contains("X-Probe: screen"))
         f.assertNoPending()
+    }
+
+    @Test fun q4DeclaresInputModeOncePerPhaseUsingTheFirstValidDevice() = Fixture().use { f ->
+        ServerSocket(0, 1, f.peer.localAddress).use { events ->
+            val setup = AirPlayClient.SetupInfo(events.localPort, 0, null, emptyList(), displayUuid = null)
+            assertTrue(f.client.connectEventChannel(null, setup))
+            events.accept().use { peer ->
+                peer.soTimeout = 2_000
+                val input = peer.getInputStream().buffered()
+                f.client.declareInputMode(emptyList())
+                f.client.declareInputMode(listOf("", "0", "1"))
+                f.client.declareInputMode(listOf("2", "3"))
+                for (uuid in listOf("0", "2")) {
+                    f.readCSeq("POST /command", input) { body ->
+                        val command = BinaryPlist.parse(body) as Map<*, *>
+                        assertEquals("hidSetInputMode", command["type"])
+                        assertEquals(mapOf("hidInputMode" to 0L, "uuid" to uuid), command["params"])
+                    }
+                }
+            }
+        }
     }
 
     @Test fun q4PcmUsesFixedFormatsWithoutReceiverNameOrCapabilityLookup() = Fixture().use { f ->

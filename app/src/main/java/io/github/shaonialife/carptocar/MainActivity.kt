@@ -24,7 +24,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
-import io.github.shaonialife.carptocar.airplay.Q4Adaptation
 import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtProfiles
@@ -692,7 +691,6 @@ class MainActivity : AppCompatActivity() {
             preferences.edit().putBoolean("logEnabled", checked).apply()
             renderConsole(SessionController.logText())
         }
-        findViewById<TextView>(R.id.btnQ4Adaptation).setOnClickListener { showQ4Adaptation() }
         findViewById<ImageView>(R.id.btnExportLog).setOnClickListener { exportLogFile() }
         // 长按导全部历史：默认只导本次启动，历史日志量大时按需手动取
         findViewById<ImageView>(R.id.btnExportLog).setOnLongClickListener {
@@ -931,28 +929,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             btnPickTarget.visibility = View.GONE
         }
-    }
-
-    private fun showQ4Adaptation() {
-        val options = Q4Adaptation.Option.entries
-        val current = Q4Adaptation.load(this)
-        val checked = BooleanArray(options.size) { current.selected(options[it]) }
-        androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("Q4 适配 · 下次连接生效")
-            .apply {
-                if (permissionGuide.missingPhonePermissions().isNotEmpty()) {
-                    setNeutralButton("授权电话功能") { _, _ -> permissionGuide.open(phoneOnly = true) }
-                }
-            }
-            .setMultiChoiceItems(options.map { it.label }.toTypedArray(), checked) { _, index, value ->
-                checked[index] = value
-            }
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存") { _, _ ->
-                Q4Adaptation.save(this, checked)
-                snack("Q4 适配已保存，下次连接生效")
-            }
-            .show()
     }
 
     // ---- 目标车机选择弹窗（扫描/配对状态）----

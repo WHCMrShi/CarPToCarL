@@ -1,11 +1,9 @@
 package io.github.shaonialife.carptocar.permissions
 
-import android.Manifest
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
@@ -58,11 +56,11 @@ internal class PermissionGuide(
 
     private fun attemptedPermissions(): Set<String> = prefs.getStringSet("attempted", emptySet())!!.toSet()
 
-    fun open(phoneOnly: Boolean = false) {
+    fun open() {
         if (waiting || dialog?.isShowing == true) return
         manual = true
         completed = false
-        prefs.edit().putInt("step", if (phoneOnly) PermissionGuidePlan.PHONE else PermissionGuidePlan.INTRO).commit()
+        prefs.edit().putInt("step", PermissionGuidePlan.INTRO).commit()
         advance()
     }
 
@@ -70,15 +68,15 @@ internal class PermissionGuide(
         if (!active || waiting || dialog?.isShowing == true || activity.isFinishing || activity.isDestroyed) return
         if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
         when (val step = prefs.getInt("step", 0)) {
-            PermissionGuidePlan.DONE -> finish()
             PermissionGuidePlan.INTRO -> {
                 if (missingRuntime().isEmpty() && granted(PermissionGuidePlan.OVERLAY) &&
-                    granted(PermissionGuidePlan.BATTERY) && granted(PermissionGuidePlan.MEDIA) &&
-                    granted(PermissionGuidePlan.PHONE)) {
+                    granted(PermissionGuidePlan.BATTERY) && granted(PermissionGuidePlan.MEDIA)) {
                     finish()
                     return
                 }
-                show("连接权限设置", "系统会分组申请尚未授权的附近设备、精确位置（核对车机热点，不读取坐标）和通知权限。\n\n暗幕与后台打开界面、后台运行、通知使用权和电话状态可分别跳过。已授权项自动跳过，拒绝后不再自动申请。",
+                show("连接权限设置", "连接车机需要附近设备和精确位置权限。精确位置仅用于核对车机热点，不读取坐标。\n\n" +
+                    "系统还会申请通知和电话权限。电话权限用于显示蜂窝和通话状态，以及用方向盘接听、拒接或挂断。不读取通讯录和通话记录，拒绝不影响投屏。\n\n" +
+                    "暗幕与后台打开界面、后台运行和通知使用权可分别跳过。已授权项自动跳过，拒绝后不再自动申请。",
                     "开始设置", { moveNext(step); advance() }, { finish() })
             }
             PermissionGuidePlan.RUNTIME -> {
@@ -93,33 +91,7 @@ internal class PermissionGuide(
                     launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
                 } else advance()
             }
-            PermissionGuidePlan.PHONE -> {
-                val missing = missingPhonePermissions()
-                val asked = missing.all(::attempted)
-                if (missing.isEmpty() || (!manual && asked)) {
-                    finish()
-                    return
-                }
-                show(
-                    "车机通话与方向盘电话键（可选）",
-                    "允许读取电话状态后，车机可在订阅期间显示蜂窝网络和通话状态。允许接听电话后，可通过方向盘接听、拒接或挂断蜂窝电话。\n\n" +
-                        "开启「通知使用权」还可使用标准通话通知提供的姓名、号码及通话操作。" +
-                        "应用不读取通讯录或通话记录。跳过不影响投屏。",
-                    if (asked) "去系统设置" else "去授权",
-                    {
-                        moveNext(step)
-                        if (asked) {
-                            launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
-                        } else {
-                            markAttempted(missing)
-                            waiting = true
-                            runtime.launch(missing.toTypedArray())
-                        }
-                    },
-                    ::finish,
-                )
-            }
-            else -> {
+            PermissionGuidePlan.OVERLAY, PermissionGuidePlan.BATTERY, PermissionGuidePlan.MEDIA -> {
                 if (granted(step)) {
                     moveNext(step)
                     advance()
@@ -146,6 +118,7 @@ internal class PermissionGuide(
                     })
                 }, { moveNext(step); advance() })
             }
+            else -> finish() // 包括旧版尚未完成的独立电话步骤。
         }
     }
 
@@ -180,26 +153,12 @@ internal class PermissionGuide(
         PermissionGuidePlan.BATTERY -> activity.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(activity.packageName)
         PermissionGuidePlan.MEDIA -> activity.getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(MediaListenerService.componentName(activity))
-        PermissionGuidePlan.PHONE -> missingPhonePermissions().isEmpty()
         else -> false
     }
 
-    fun missingPhonePermissions(): List<String> =
-        listOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.ANSWER_PHONE_CALLS)
-            .filter { ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED }
-
-    private fun missingRuntime(): List<String> = buildList {
-        add(Manifest.permission.BLUETOOTH_CONNECT)
-        add(Manifest.permission.BLUETOOTH_SCAN)
-        if (Build.VERSION.SDK_INT >= 33) {
-            add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-    }.filter { ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED }
+    private fun missingRuntime() = PermissionGuidePlan.missingRuntime {
+        ContextCompat.checkSelfPermission(activity, it) == PackageManager.PERMISSION_GRANTED
+    }
 
     private fun show(title: String, message: String, action: String, accept: () -> Unit, skip: () -> Unit) {
         fun later(block: () -> Unit) {

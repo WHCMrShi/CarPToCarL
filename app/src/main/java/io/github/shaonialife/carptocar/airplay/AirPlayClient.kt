@@ -171,8 +171,6 @@ class AirPlayClient(
     /** pair-verify 之后启用：所有后续 RTSP 报文整体加密封装。 */
     private var cipher: ControlCipher? = null
 
-    internal val q4 = Q4Adaptation.load(context)
-
     @Volatile internal var navigationUnavailableReason: String? = null
 
     // ---- 对外流程 ----
@@ -916,28 +914,17 @@ class AirPlayClient(
         controlIapTx.shutdownNow()
     }
 
-    /** P3873 的处理器只更新文本输入状态，不按 UUID 激活触摸。保留每个阶段的模式声明。 */
+    /** P3873 只更新文本输入状态，每阶段用首个有效设备声明一次即可。 */
     internal fun declareInputMode(uuids: List<String>) {
-        q4.inputDevices(uuids).forEach { sendHidSetInputMode(it, mode = 0) }
-    }
-
-    fun sendHidSetInputMode(
-        deviceUuidHex: String,
-        mode: Int = 0,
-    ): Boolean {
+        val uuid = uuids.firstOrNull { it.isNotBlank() } ?: return
         val sent =
             postEventCommand(
                 linkedMapOf(
                     "type" to "hidSetInputMode",
-                    "params" to
-                        linkedMapOf<String, Any?>(
-                            "hidInputMode" to mode.toLong(),
-                            "uuid" to deviceUuidHex,
-                        ),
+                    "params" to linkedMapOf("hidInputMode" to 0L, "uuid" to uuid),
                 ),
             )
-        log("AIRPLAY: hidSetInputMode(事件通道) uuid=$deviceUuidHex mode=$mode ok=$sent")
-        return sent
+        log("AIRPLAY: hidSetInputMode(事件通道) uuid=$uuid mode=0 ok=$sent")
     }
 
     // ---- 事件通道命令发送（对照 DiPlay sendCommandLocked）----
@@ -1274,7 +1261,6 @@ class AirPlayClient(
             if (!checkSetupOwner(setupGeneration, "publish")) return null
             navigationUnavailableReason = null
         }
-        log("Q4: ${q4.description()}")
         bluetoothDisableSession = BluetoothDisableSession(
             deviceId,
             (infoMap?.get("bluetoothIDs") as? List<*>)?.any {
@@ -1572,7 +1558,6 @@ class AirPlayClient(
                     sendControlIap = ::postControlIap,
                     alive = { resources === scope && !scope.isClosed && socket?.isClosed == false },
                     nowPlayingProvider = { nowPlayingSource?.invoke() },
-                    respondToFirstMarker = q4.firstMarker,
                     onAuthenticationFailure = {
                         scope.start("airplay-mfi-failure") {
                             if (owner != null) failMfiIfCurrent(owner, scope, generation)
@@ -1868,14 +1853,15 @@ class AirPlayClient(
 
     /** Q4 P3873 的两个下行 PCM 流。主路和辅路的请求字段不同，端口由本次 SETUP 分配。 */
     internal fun setupQ4MediaAudio(sharedSecret: ByteArray): AudioStreamInfo? =
-        setupPcm(sharedSecret, AUDIO_STREAM_TYPE, q4.mediaMs)
+        setupPcm(sharedSecret, AUDIO_STREAM_TYPE)
 
     internal fun setupQ4AlternateAudio(sharedSecret: ByteArray): AudioStreamInfo? {
         navigationUnavailableReason = null
-        return setupPcm(sharedSecret, 101L, q4.navigationMs)
+        return setupPcm(sharedSecret, 101L)
     }
 
-    private fun setupPcm(sharedSecret: ByteArray, type: Long, latencyMs: Long): AudioStreamInfo? {
+    private fun setupPcm(sharedSecret: ByteArray, type: Long): AudioStreamInfo? {
+        val latencyMs = 200L
         val media = type == AUDIO_STREAM_TYPE
         val tag = if (media) "AUDIO" else "ALT-AUDIO-PROBE"
         fun failed(reason: String): AudioStreamInfo? {

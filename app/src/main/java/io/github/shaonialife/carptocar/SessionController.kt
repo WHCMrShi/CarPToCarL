@@ -4292,7 +4292,6 @@ object SessionController {
                                             log = { line -> appendLog(line) },
                                             onRunningChanged = ::notifyConnectionStatusChanged,
                                             keepAliveWithStats = true,
-                                            suppressStaleIdleIdr = client.q4.suppressStaleIdleIdr,
                                             canvasSize = if (VideoCanvasMode.sizeFromCanvas) ({ carCanvas }) else null,
                                             viewAreaSize = if (VideoCanvasMode.writeViewport) ({ carCanvas }) else null,
                                             liveSize =
@@ -4489,7 +4488,7 @@ object SessionController {
                                     if (!recorded && alternate != null) client.navigationUnavailableReason = "导航 RECORD 未通过"
                                     if (recorded && alternate != null && navigationLease != null && host != null) {
                                         audioEpoch.commit(navigationLease) {
-                                            val ducking = client.navigationPromptDucking(client.q4.restoreDelayMs(alternate.latencyMs))
+                                            val ducking = client.navigationPromptDucking(alternate.latencyMs)
                                             navigationAudioSender = NavigationAudioSender(host, alternate, ::appendLog, ducking).also { it.start() }
                                         }
                                     }
