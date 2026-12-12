@@ -60,6 +60,7 @@
 | [12 月 10 日 `df2bbe393512`](vehicle-tests/2026-12-10-q4-reconnect/analysis.md#12-月-12-日补查电话消息) | Wi-Fi 每收到一次 `0x4157`，才读一次默认订阅的 `SignalStrength.level`。六次请求的可见字段均含 0、1，六次应答均为 98 B。第 7 轮的两次应答在 16:43:57.989 和 16:43:58.467（原导出第 10239、10302 行），直至 17:19 未见再次发送 | 初值可能停留整轮。导出没有应答正文，无法从长度确定当时发了几格 |
 | 12 月 11 日回退至 `603969943366` | 不发 `0x4158` | 此时即使仪表仍显示一格，也不能归因于本应用持续发送 1 |
 | 12 月 12 日 `9549afa2221f` | `Q4CellularMonitor` 监听[信号变化](https://developer.android.com/reference/android/telephony/TelephonyCallback.SignalStrengthsListener)，`Q4PhoneSession` 在订阅期间按编码值变化更新 | 已解决只采一次的问题。尚无实车显示结果 |
+| 12 月 13 日 `d1767d8acd4a` | 已注册时发送 1–5 档，无服务发 0。监听与发送时机不变 | 本机 1,103 项单测和 Lint 通过。已保留数据覆盖安装，APK 哈希一致，电话状态权限和通知使用权仍有效。尚未验证实车显示 |
 
 **P3873 的换算。** 直接读取目录 11 镜像的两张查表数据，结合指令分支和 Java 枚举得到下表。最后一行是车机向仪表接口提交的数值，不能直接当作仪表画出的格数。
 
@@ -76,7 +77,7 @@
 5. **显示来源。** 活动电话由另一个事件 `0xbe8` 发布。`0xc418f4–0xc41930` 有 CarPlay 时先选其槽，`0xc41968–0xc4197c` 匹配到原生焦点电话后可以覆盖。槽位按连接 ID 找首个匹配的统一电话记录（`0xc48d1c`、`0xc49b90`）。如果原生和 CarPlay 两条记录共用 ID，排在前面的记录可以决定该槽取值。未证实实车存在这种重叠。
 6. **中控图标。** 中控状态栏的 `main-main` 模块 `initPhoneState` 取原生 `/phone` 的通话设备或焦点电话（`main` +2874275）。原生蓝牙免提的 `telephone` 在 `0x165ddc–0x165df4` 对 0–5 乘以 20。`mapFieldStrengthToIcon` 按 20 一档显示，不能据此断言独立仪表的绘制规则。
 
-**当前版本的限制。** [Android 的 SignalStrength.getLevel()](https://developer.android.com/reference/android/telephony/SignalStrength#getLevel()) 定义 0–4。当前本网或漫游时原值发送，因此 4 到达仪表接口时为 80，0 会被车机当成无服务。没有依据把所有档位统一加一。若新包仍固定一格，最有区分力的是同一时刻的 Android 等级、实际发送的参数 0、仪表当前电话和图标。当前日志仅有发送长度，未来取证只需额外记录等级、注册枚举和实际发出的档位，无需电话正文。
+**12 月 13 日信号映射。** [Android 的 SignalStrength.getLevel()](https://developer.android.com/reference/android/telephony/SignalStrength#getLevel()) 定义 0–4。`9549afa2221f` 原值发送，最高只到仪表接口的 80。自 `d1767d8acd4a` 起，仅在本网或漫游已注册时把 0–4 加一映射到 1–5，最高对应 100。这是本项目针对 P3873 的显示取舍。未注册、搜索中、注册被拒和仅紧急呼叫均发送 0。注册状态未知或已注册但尚无信号读数时省略信号字段。已注册时系统返回的数值 0 会上报为第一档，即使该值代表未知。实车显示待验证。
 
 ## 新包实现与验证边界
 
@@ -86,7 +87,7 @@
 | --- | --- | --- |
 | `0x4155` 身份与状态 | 上文的标识检查与状态表。方向见 `dio_manager` 的 `0x2706c0`、`0x17c7a0`，服务类型见 `0x270cf8–0x270d24`、`0x358238` 和 `0x17c7f0` | 空闲不发虚构通话。来电发状态 2、方向 1，蜂窝通话服务类型为 1。首次上报时分配 UUID，后续更新和挂断沿用。挂断只发 UUID 和状态 0。没有会议分组来源，省略 9、10 |
 | `0x4155` 计时 | `libesoiap2.so` 的 `0x59358`、`0x59434` 解码参数 12。`dio_manager` 的 `0x270d30`、`0x270d40` 传递时间，`0x1f2658–0x1f2698` 检查状态，`0x252bb4–0x252bbc` 计算时间差 | 仅在进行中通知提供正向计时起点时，写入 8 字节大端 Unix 秒。没有计时器时不拿通知发布时间代替 |
-| `0x4158` 通讯状态 | `dio_manager.json` 第 124–146 行和 `libesoiap2.so` 的 `0x59690`。`dio_manager` 的 `0x2706e0`、`0x270710` 转换信号和注册状态，见 Java 层 `BlTelephonyState.RegistrationState` | 注册状态直接来自系统，本网 4、漫游 5。[Android 信号等级](https://developer.android.com/reference/android/telephony/CellSignalStrength#getLevel())保留 0–4。按订阅发送运营商、飞行模式及电话能力。省略不能持续确认的静音、通话数和语音信箱计数，不宣告 FaceTime 或车机通话控制能力 |
+| `0x4158` 通讯状态 | `dio_manager.json` 第 124–146 行和 `libesoiap2.so` 的 `0x59690`。`dio_manager` 的 `0x2706e0`、`0x270710` 转换信号和注册状态，见 Java 层 `BlTelephonyState.RegistrationState` | 注册状态直接来自系统，本网 4、漫游 5。已注册时将 Android 信号 0–4 映射至 1–5，无服务时为 0。按订阅发送运营商、飞行模式及电话能力。省略不能持续确认的静音、通话数和语音信箱计数，不宣告 FaceTime 或车机通话控制能力 |
 
 **手机能提供的证据。** [Android 电话状态回调](https://developer.android.com/reference/android/telephony/TelephonyCallback.CallStateListener)跟随默认蜂窝订阅。[OFFHOOK](https://developer.android.com/reference/android/telephony/TelephonyManager#CALL_STATE_OFFHOOK) 可能是拨号、已接通或保持。来电振铃转为 OFFHOOK 时，先报连接中 3。系统或默认拨号器的[标准通话通知](https://developer.android.com/reference/android/app/Notification.CallStyle)同时标为进行中，才报状态 4。若拨号器不发该通知，来电可能停留在连接中，单独的 OFFHOOK 无法识别去电。其他应用的标准通话通知按通知标识跟踪。进行中是应用声明，无法证明对端已接听，也无法准确区分保持、呼叫等待或多路通话。
 
