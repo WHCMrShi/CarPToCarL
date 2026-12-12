@@ -25,20 +25,23 @@ internal class NavigationAudioSender(
         val source: Any,
         val generation: Int,
         val atNs: Long,
+        val queueFullBefore: Int,
+        val invalidBefore: Int,
     )
 
     private sealed interface RtpWork {
         data class Packet(val payload: ByteArray, val pcmAtNs: Long, val startsPrompt: Boolean) : RtpWork
-        data class End(val inputPeak: Int?) : RtpWork
+        data class End(val prompt: NavigationPromptStats?) : RtpWork
     }
 
     private val queue = ArrayBlockingQueue<Block>(8)
     private val rejected = AtomicInteger()
     private val rtpLock = Object()
     private val rtpQueue = ArrayDeque<RtpWork>()
-    private val packetized = AtomicInteger()
-    private val rtpQueueDrops = AtomicInteger()
+    private var queueFull = 0
+    private var invalid = 0
     @Volatile private var closed = false
+    internal val isClosed: Boolean get() = closed
     private var unsupportedFormat: Triple<Int, Int, Int>? = null
     private var firstInput = true
     private var loggedClosedInput = false
@@ -55,6 +58,7 @@ internal class NavigationAudioSender(
             return
         }
         if (rate !in 8_000..192_000 || channels !in 1..2 || bits != 16) {
+            invalid++
             val format = Triple(rate, channels, bits)
             if (format != unsupportedFormat) log("ALT-AUDIO-PROBE: unsupported TTS input ${rate}Hz ${channels}ch ${bits}bit")
             unsupportedFormat = format
@@ -62,21 +66,33 @@ internal class NavigationAudioSender(
         }
         unsupportedFormat = null
         val frameBytes = channels * 2
-        val rejection = when {
-            size !in frameBytes..minOf(pcm.size, rate / 5 * frameBytes) || size % frameBytes != 0 ->
-                "invalid PCM block bytes=$size for ${rate}Hz ${channels}ch"
-            queue.remainingCapacity() == 0 -> "9241 queue full"
-            else -> null
-        }
-        if (rejection != null) {
-            reject(rejection)
+        if (size !in frameBytes..minOf(pcm.size, rate / 5 * frameBytes) || size % frameBytes != 0) {
+            invalid++
+            reject("invalid PCM block bytes=$size for ${rate}Hz ${channels}ch")
             return
         }
-        queue.offer(Block(pcm.copyOf(size), rate, channels, source, generation, System.nanoTime()))
+        if (queue.remainingCapacity() == 0) {
+            queueFull++
+            reject("9241 queue full")
+            return
+        }
+        // offer is serialized. Carry preceding rejections with the block, even when RTP lags a prompt behind.
+        queue.offer(Block(pcm.copyOf(size), rate, channels, source, generation, System.nanoTime(), queueFull, invalid))
+        queueFull = 0
+        invalid = 0
         if (firstInput) {
             firstInput = false
             log("ALT-AUDIO-PROBE: first 9241 PCM ${rate}Hz ${channels}ch s16, bytes=$size")
         }
+    }
+
+    @Synchronized
+    private fun takeTrailingRejections(prompt: NavigationPromptStats) {
+        if (queue.isNotEmpty()) return
+        prompt.inputQueueDrops += queueFull
+        prompt.invalidInput += invalid
+        queueFull = 0
+        invalid = 0
     }
 
     @Synchronized
@@ -135,15 +151,12 @@ internal class NavigationAudioSender(
     private fun sendSpeech(data: DatagramChannel, control: DatagramChannel) {
         val sealer = PcmPacketSealer(stream.streamKey, 101, PACKET_BYTES)
         var packetCount = 0L
-        var sent = 0L
-        var udpDrops = 0L
+        var output = NavigationPromptOutput()
         var firstPacket = true
         var sampleTime = 0L
         var deadline = 0L
         var lastSync = 0L
         var syncSequence = 0
-        var syncFailures = 0
-        var rtpAgeDrops = 0L
         var lastPacketEndNs: Long? = null
         val origin = System.nanoTime()
 
@@ -158,8 +171,9 @@ internal class NavigationAudioSender(
                     ducking?.end(lastPacketEndNs)
                     lastPacketEndNs = null
                     firstPacket = true
-                    if (work.inputPeak != null) {
-                        log("ALT-AUDIO-PROBE: 9241 idle 60ms inputPeak=${work.inputPeak}; totals packetized=${packetized.get()} sent=$sent udpDrops=$udpDrops rejected=${rejected.get()} syncFailures=$syncFailures rtpQueueDrops=${rtpQueueDrops.get()} rtpAgeDrops=$rtpAgeDrops")
+                    if (work.prompt != null) {
+                        log(work.prompt.summary(output))
+                        output = NavigationPromptOutput()
                     }
                 }
                 is RtpWork.Packet -> {
@@ -174,7 +188,7 @@ internal class NavigationAudioSender(
                     val sentAt = System.nanoTime()
                     val pcmAge = sentAt - work.pcmAtNs
                     if (expiresBeforeSend || pcmAge > MAX_AUDIO_AGE_NS) {
-                        if (++rtpAgeDrops == 1L) log("ALT-AUDIO-PROBE: dropped PCM before RTP: PCM age at send deadline exceeds 250ms")
+                        output.rtpAgeDrops++
                         if (!firstPacket) sampleTime += FRAME_SAMPLES
                         continue
                     }
@@ -188,25 +202,26 @@ internal class NavigationAudioSender(
                         val sync = AudioSyncPacket.build(syncSequence++, sampleTime, sampleTime + FRAME_SAMPLES,
                             TimingServer.ntpFromNanos(sentAt), firstPacket)
                         try {
-                            if (control.write(ByteBuffer.wrap(sync)) == 0 && ++syncFailures == 1) {
-                                log("ALT-AUDIO-PROBE: first sync write blocked")
-                            }
-                        } catch (error: IOException) {
-                            if (++syncFailures == 1) log("ALT-AUDIO-PROBE: first sync write failed: ${error.message}")
+                            if (control.write(ByteBuffer.wrap(sync)) == 0) output.syncFailures++
+                        } catch (_: IOException) {
+                            output.syncFailures++
                         }
                         lastSync = sentAt
                     }
                     val wire = sealer.seal(work.payload, 0, packetCount.toInt(), sampleTime, packetCount + 1, firstPacket)
-                    if (data.write(ByteBuffer.wrap(wire)) > 0) {
-                        sent++
+                    val written = data.write(ByteBuffer.wrap(wire))
+                    val completedNs = System.nanoTime()
+                    output.write(written, completedNs)
+                    if (written > 0) {
                         lastPacketEndNs = sentAt + FRAME_NS
-                    } else if (++udpDrops == 1L) {
-                        log("ALT-AUDIO-PROBE: first RTP datagram dropped by non-blocking UDP")
+                        if (output.sent == 1) {
+                            val ageUs = (completedNs - work.pcmAtNs) / 1_000
+                            log("ALT-AUDIO-PROBE: first RTP of prompt bytes=${work.payload.size} sampleTime=$sampleTime pcmAgeUs=$ageUs")
+                        }
                     }
                     packetCount++
                     sampleTime += FRAME_SAMPLES
                     deadline = maxOf(deadline + FRAME_NS, sentAt)
-                    if (firstPacket) log("ALT-AUDIO-PROBE: first RTP of prompt bytes=${work.payload.size} sampleTime=${sampleTime - FRAME_SAMPLES} sent=$sent pcmAgeMs=${pcmAge / 1_000_000}")
                     firstPacket = false
                 }
             }
@@ -217,13 +232,14 @@ internal class NavigationAudioSender(
         val frame = ByteBuffer.allocate(PACKET_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         var previous: Block? = null
         var frameAtNs = 0L
-        var inputPeak = 0
+        var nextId = 1L
+        var current: NavigationPromptStats? = null
         var startsPrompt = true
         var loggedRate = 0
         var loggedChannels = 0
 
-        fun queuePacket() {
-            packetized.incrementAndGet()
+        fun queuePacket(prompt: NavigationPromptStats) {
+            if (prompt.packetized++ == 0) prompt.firstPacketNs = System.nanoTime()
             val accepted = synchronized(rtpLock) {
                 if (closed) return
                 if (rtpQueue.size >= MAX_PENDING_RTP) false else {
@@ -234,50 +250,62 @@ internal class NavigationAudioSender(
             }
             frame.clear()
             if (accepted) startsPrompt = false
-            else if (rtpQueueDrops.incrementAndGet() == 1) log("ALT-AUDIO-PROBE: dropped PCM before RTP: output queue full")
+            else prompt.rtpQueueDrops++
         }
 
-        fun endPrompt(peak: Int?) {
-            synchronized(rtpLock) {
+        fun endPrompt(prompt: NavigationPromptStats?) {
+            val coalesced = synchronized(rtpLock) {
                 if (closed) return
-                // Keep the boundary behind its audio, with at most one extra slot for it.
-                val previousEnd = rtpQueue.lastOrNull() as? RtpWork.End
-                if (previousEnd != null) rtpQueue.removeLast()
-                rtpQueue.addLast(RtpWork.End(peak ?: previousEnd?.inputPeak))
-                rtpLock.notify()
+                if (rtpQueue.lastOrNull() is RtpWork.End) true else {
+                    rtpQueue.addLast(RtpWork.End(prompt))
+                    rtpLock.notify()
+                    false
+                }
             }
             startsPrompt = true
-        }
-
-        fun finishPrompt() {
-            if (frame.position() > 0) {
-                reject("discarded incomplete PCM packet at 9241 idle, samples=${frame.position() / 2}")
-                frame.clear()
-            }
-            endPrompt(inputPeak)
-            inputPeak = 0
-            resampler.reset()
+            // Adjacent Ends share the original slot. No packet from this prompt entered the RTP queue.
+            if (coalesced && prompt != null) log(prompt.summary(NavigationPromptOutput()))
         }
 
         while (!closed) {
             val prior = previous
-            val block = if (prior == null) queue.take() else queue.poll(60, TimeUnit.MILLISECONDS)
+            val block = if (current == null) queue.take() else queue.poll(60, TimeUnit.MILLISECONDS)
             if (block == null) {
-                finishPrompt()
+                val prompt = current ?: continue
+                takeTrailingRejections(prompt)
+                prompt.tailSamples += frame.position() / 2
+                frame.clear()
+                // A run of stale input already queued its End. Do not trigger ducking a second time.
+                if (prior == null) log(prompt.summary(NavigationPromptOutput())) else endPrompt(prompt)
+                resampler.reset()
                 previous = null
+                current = null
                 continue
             }
-            if (System.nanoTime() - block.atNs > MAX_AUDIO_AGE_NS) {
-                reject("9241 block older than 250ms")
+            val readNs = System.nanoTime()
+            val prompt = current ?: NavigationPromptStats(nextId++, block.atNs, readNs).also { current = it }
+            prompt.inputBlocks++
+            prompt.inputQueueDrops += block.queueFullBefore
+            prompt.invalidInput += block.invalidBefore
+            if (readNs - block.atNs > MAX_AUDIO_AGE_NS) {
+                prompt.staleBlocks++
+                prompt.tailSamples += frame.position() / 2
                 frame.clear()
                 resampler.reset()
                 previous = null
-                endPrompt(null)
+                if (prior == null) {
+                    endPrompt(null)
+                } else {
+                    takeTrailingRejections(prompt)
+                    endPrompt(prompt)
+                    current = null
+                }
                 continue
             }
             if (prior != null && (prior.source !== block.source || prior.generation != block.generation ||
                     prior.rate != block.rate || prior.channels != block.channels)
             ) {
+                prompt.tailSamples += frame.position() / 2
                 frame.clear()
                 resampler.reset()
                 startsPrompt = true
@@ -287,26 +315,29 @@ internal class NavigationAudioSender(
             fun write(sample: Short) {
                 if (frame.position() == 0) frameAtNs = block.atNs
                 frame.putShort(sample)
-                if (!frame.hasRemaining()) queuePacket()
+                if (!frame.hasRemaining()) queuePacket(prompt)
             }
             if (block.rate == SAMPLE_RATE) {
                 while (pcm.hasRemaining() && !closed) {
                     val left = pcm.short.toInt()
                     if (block.channels == 1) {
-                        inputPeak = maxOf(inputPeak, kotlin.math.abs(left))
+                        prompt.inputPeak = maxOf(prompt.inputPeak, kotlin.math.abs(left))
                         write(left.toShort())
                     } else {
                         val right = pcm.short.toInt()
-                        inputPeak = maxOf(inputPeak, kotlin.math.abs(left), kotlin.math.abs(right))
+                        prompt.inputPeak = maxOf(prompt.inputPeak, kotlin.math.abs(left), kotlin.math.abs(right))
                         write(((left + right) / 2).toShort())
                     }
                 }
             } else {
                 while (pcm.hasRemaining() && !closed) {
-                    inputPeak = maxOf(inputPeak, kotlin.math.abs(pcm.short.toInt()))
+                    prompt.inputPeak = maxOf(prompt.inputPeak, kotlin.math.abs(pcm.short.toInt()))
                 }
                 if (!closed) {
+                    val first = prompt.firstResampleUs == null
+                    val start = if (first) System.nanoTime() else 0L
                     val resampled = resampler.process(block.pcm, block.rate, block.channels)
+                    if (first) prompt.firstResampleUs = (System.nanoTime() - start) / 1_000
                     while (resampled.hasRemaining() && !closed) write(resampled.short)
                     if (loggedRate != block.rate || loggedChannels != block.channels) {
                         log("ALT-AUDIO-PROBE: 9241 resampler=Oboe Best ${block.rate}Hz ${block.channels}ch -> 48000Hz mono s16")
