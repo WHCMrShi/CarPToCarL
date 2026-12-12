@@ -64,6 +64,8 @@ object Iap2MessageIds {
     const val START_COMMUNICATIONS_UPDATES = 0x4157
     const val COMMUNICATIONS_UPDATE = 0x4158
     const val STOP_COMMUNICATIONS_UPDATES = 0x4159
+    const val ACCEPT_CALL = 0x415B
+    const val END_CALL = 0x415C
     const val START_NOW_PLAYING_UPDATES = 0x5000
     const val NOW_PLAYING_UPDATE = 0x5001
     const val STOP_NOW_PLAYING_UPDATES = 0x5002
@@ -75,7 +77,7 @@ object Iap2MessageIds {
     /** Q4 应用层跳过的消息。链路层照常按序确认。 */
     internal fun isIgnoredControlMessage(id: Int): Boolean =
         when (id) {
-            in 0x415a..0x4161, in 0x4170..0x4172 -> true // 电话控制、通话记录和收藏
+            0x415A, in 0x415D..0x4161, in 0x4170..0x4172 -> true // 拨号、多路控制、通话记录和收藏
             in 0xA100..0xA102 -> true // 车况订阅与更新
             0xFFF0, in 0xFFFA..0xFFFC -> true // 定位状态、订阅与样本
             else -> false

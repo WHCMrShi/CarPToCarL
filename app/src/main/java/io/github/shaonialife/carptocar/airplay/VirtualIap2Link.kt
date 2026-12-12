@@ -801,6 +801,11 @@ class VirtualIap2Link(
     private fun handleFrameLocked(bytes: ByteArray) {
         for (frame in parser.offer(bytes)) {
             frameCount++
+            // 电话键在分发处记录动作和结果，通话 UUID 不写入帧摘要和录制。
+            if (frame.messageId == Iap2MessageIds.ACCEPT_CALL || frame.messageId == Iap2MessageIds.END_CALL) {
+                if (mib3Armed) phone?.control(frame)
+                continue
+            }
             if (frameCount <= 30 || frameCount % 100 == 0) {
                 val hex = frame.body.joinToString(" ", limit = 53) { "%02x".format(it) }
                 log(

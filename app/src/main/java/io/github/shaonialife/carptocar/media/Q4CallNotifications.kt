@@ -17,6 +17,8 @@ internal data class CallNotice(
     val name: String?,
     val number: String?,
     val startedAtUnixSeconds: Long?,
+    val answer: PendingIntent? = null,
+    val end: PendingIntent? = null,
 ) {
     override fun toString(): String = "CallNotice(incoming=$incoming)"
 }
@@ -55,6 +57,10 @@ internal object Q4CallNotifications {
         val notification = sbn.notification
         val extras = notification.extras
         if (extras.getString(Notification.EXTRA_TEMPLATE) != Notification.CallStyle::class.java.name) return null
+        fun action(key: String) = BundleCompat.getParcelable(extras, key, PendingIntent::class.java)
+        val answer = action(Notification.EXTRA_ANSWER_INTENT)
+        val decline = action(Notification.EXTRA_DECLINE_INTENT)
+        val hangUp = action(Notification.EXTRA_HANG_UP_INTENT)
         val incoming = if (Build.VERSION.SDK_INT >= 34) {
             when (extras.getInt(Notification.EXTRA_CALL_TYPE)) {
                 Notification.CallStyle.CALL_TYPE_INCOMING -> true
@@ -63,11 +69,10 @@ internal object Q4CallNotifications {
             }
         } else {
             // Android 12、13 只公开了各模板的动作。AndroidX 会写入值为 null 的键。
-            fun hasAction(key: String) = BundleCompat.getParcelable(extras, key, PendingIntent::class.java) != null
             callIncomingFromActions(
-                answer = hasAction(Notification.EXTRA_ANSWER_INTENT),
-                decline = hasAction(Notification.EXTRA_DECLINE_INTENT),
-                hangUp = hasAction(Notification.EXTRA_HANG_UP_INTENT),
+                answer = answer != null,
+                decline = decline != null,
+                hangUp = hangUp != null,
             ) ?: return null
         }
         val person = BundleCompat.getParcelable(extras, Notification.EXTRA_CALL_PERSON, Person::class.java)
@@ -76,6 +81,8 @@ internal object Q4CallNotifications {
             key = sbn.key,
             packageName = sbn.packageName,
             incoming = incoming,
+            answer = answer,
+            end = if (incoming) decline else hangUp,
             name = person?.name?.toString()?.trim()?.takeIf { it.isNotEmpty() },
             number = tel?.schemeSpecificPart?.substringBefore(';')?.substringBefore('?')
                 ?.substringBefore(',')?.trim()?.takeIf { it.isNotEmpty() },

@@ -125,7 +125,13 @@ class Iap2CapabilityReportTest {
 
     @Test
     fun ignoredDeclarationsProduceNoDiagnostic() {
-        report("可收清单", listOf(0x415B, 0x415C, 0x4170, 0xA100, 0xA101, 0xFFF0, 0xFFFA, 0xFFFB), isReceiveList = true)
+        report("可收清单", listOf(0x415A, 0x415D, 0x4170, 0xA100, 0xA101, 0xFFF0, 0xFFFA, 0xFFFB), isReceiveList = true)
         assertTrue(lines.isEmpty())
+    }
+
+    @Test
+    fun steeringWheelCallCommandsRemainVisibleInTheAccessoryList() {
+        report("发送清单", listOf(0x415B, 0x415C), isReceiveList = false)
+        assertTrue(lines.any { it.contains("AcceptCall") && it.contains("EndCall") })
     }
 }

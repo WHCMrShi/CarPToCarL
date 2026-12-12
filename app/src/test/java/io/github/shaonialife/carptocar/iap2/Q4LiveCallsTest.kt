@@ -3,6 +3,7 @@ package io.github.shaonialife.carptocar.iap2
 import android.telephony.TelephonyManager
 import io.github.shaonialife.carptocar.iap2.Q4CallUpdate.Direction
 import io.github.shaonialife.carptocar.iap2.Q4CallUpdate.State
+import io.github.shaonialife.carptocar.iap2.Q4LiveCalls.Action
 import io.github.shaonialife.carptocar.media.CallNotice
 import org.junit.Assert.*
 import org.junit.Test
@@ -10,6 +11,66 @@ import org.junit.Test
 class Q4LiveCallsTest {
     private val source = Q4LiveCalls(setOf("dialer"))
     private val incoming = CallNotice("a", "dialer", true, "Example", "123", null)
+
+    @Test
+    fun standardDialerActionsFollowTheCurrentNotificationAndState() {
+        val id = source.phoneState(TelephonyManager.CALL_STATE_RINGING).single().uuid.toString()
+        assertTrue(source.target(id, true)!!.canUseTelecom)
+        source.notifications(listOf(incoming))
+        assertTrue(source.target(id, false)!!.canUseTelecom)
+        assertEquals(incoming, source.target(id, true)!!.notice)
+        assertEquals(Action.DECLINE, source.target(id, false)!!.action)
+        source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK)
+        assertNull(source.target(id, true))
+        assertNull(source.target(id, false)!!.notice)
+        val ongoing = incoming.copy(key = "ongoing", incoming = false)
+        source.notifications(listOf(ongoing))
+        assertEquals(ongoing, source.target(id, false)!!.notice)
+        assertEquals(Action.HANG_UP, source.target(id, false)!!.action)
+        source.phoneState(TelephonyManager.CALL_STATE_IDLE)
+        assertNull(source.target(id, false))
+    }
+
+    @Test
+    fun voiceAppControlsStayWithTheSelectedCallEvenWhenMobileIsRinging() {
+        val voip = incoming.copy(packageName = "voip", key = "other")
+        val id = source.notifications(listOf(voip, incoming)).single().uuid.toString()
+        source.phoneState(TelephonyManager.CALL_STATE_RINGING)
+        val answer = source.target(id, true)!!
+        assertEquals(voip, answer.notice)
+        assertFalse(answer.canUseTelecom)
+        source.notifications(listOf(voip.copy(incoming = false), incoming))
+        assertEquals(Action.HANG_UP, source.target(id, false)!!.action)
+        source.notifications(listOf(incoming))
+        assertNull(source.target(id, false))
+    }
+
+    @Test
+    fun reconnectDuringCallWaitingDoesNotEndTheOngoingCall() {
+        val ongoing = incoming.copy(key = "ongoing", incoming = false)
+        source.notifications(listOf(ongoing))
+        val id = source.phoneState(TelephonyManager.CALL_STATE_RINGING).single().uuid.toString()
+        val reject = source.target(id, false)!!
+        assertNull(reject.notice)
+        assertFalse(reject.canUseTelecom)
+        source.notifications(listOf(ongoing, incoming))
+        assertEquals(incoming, source.target(id, false)!!.notice)
+        assertFalse(source.target(id, false)!!.canUseTelecom)
+    }
+
+    @Test
+    fun waitingCallNeverUsesForegroundHangupToReject() {
+        val first = source.phoneState(TelephonyManager.CALL_STATE_RINGING).single()
+        source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK)
+        val second = source.phoneState(TelephonyManager.CALL_STATE_RINGING).single()
+        assertNotEquals(first.uuid, second.uuid)
+        assertNull(source.target(first.uuid.toString(), false))
+        assertFalse(source.target(second.uuid.toString(), false)!!.canUseTelecom)
+        source.notifications(listOf(incoming, incoming.copy(key = "ongoing", incoming = false)))
+        assertEquals(incoming, source.target(second.uuid.toString(), false)!!.notice)
+        source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK)
+        assertNull(source.target(second.uuid.toString(), false))
+    }
 
     @Test
     fun incomingThenAnsweredKeepsIdAndDoesNotEndOnNotificationReplacement() {

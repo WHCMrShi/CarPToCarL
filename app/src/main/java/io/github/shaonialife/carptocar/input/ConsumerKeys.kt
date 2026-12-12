@@ -5,7 +5,7 @@ import android.view.KeyEvent
 /**
  * 车机 Consumer Control HID 报告 → Android 媒体键。
  *
- * 车机/方向盘媒体键在 CarPlay 里走 HID 通路（不是 AirPlay 事件命令），设备通常是
+ * Q4 通过 AirPlay 事件命令 `hidSendReport` 上报媒体键，设备为
  * `eso_playback`（奥迪 `/info` hidDevices[0]，uuid=0）。
  *
  * **报文字节是 Usage 数组的下标，不是 Usage ID**（2026-10-17 实测定谳）：
@@ -52,7 +52,7 @@ object ConsumerKeys {
          * 本田 HFT（Alpine 8A250-30A）的 StartHID 描述符正是位图：
          * `… 75 01 95 05 09 B0 09 B1 09 B5 09 B6 09 B9 81 02 …` → 1 字节报告，
          * bit0=播放(0xB0)、bit1=暂停(0xB1)、bit2=下一首(0xB5)、bit3=上一首(0xB6)、
-         * bit4=停止(0xB9)；报告 0x04 = 下一首、0x00 = 全部松开。
+         * bit4=随机播放(0xB9)。报告 0x04 = 下一首、0x00 = 全部松开。
          */
         fun usagesFor(report: ByteArray): List<Int> {
             if (report.isEmpty()) return emptyList()
@@ -134,7 +134,7 @@ object ConsumerKeys {
         return null
     }
 
-    /** Usage ID → Android 媒体键；无对应键返回 0（如 Repeat）。 */
+    /** USB-IF HID Usage Tables 1.5 §15.7。随机播放和循环没有对应的 Android 媒体键，返回 0。 */
     fun keyCodeFor(usage: Int): Int =
         when (usage) {
             0xB0 -> KeyEvent.KEYCODE_MEDIA_PLAY
@@ -143,7 +143,7 @@ object ConsumerKeys {
             0xB4 -> KeyEvent.KEYCODE_MEDIA_REWIND
             0xB5 -> KeyEvent.KEYCODE_MEDIA_NEXT
             0xB6 -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
-            0xB9 -> KeyEvent.KEYCODE_MEDIA_STOP
+            0xB7 -> KeyEvent.KEYCODE_MEDIA_STOP
             // 0xCD = Play/Pause 组合键（部分车机/测试台只发这一个键做切换）
             0xCD -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
             // 0xCF = Consumer「Voice Command」：方向盘语音键在 CarPlay 里的标准用法。
@@ -163,7 +163,8 @@ object ConsumerKeys {
             0xB4 -> "快退"
             0xB5 -> "下一首"
             0xB6 -> "上一首"
-            0xB9 -> "停止"
+            0xB7 -> "停止"
+            0xB9 -> "随机播放"
             0xBC -> "循环"
             0xCD -> "播放/暂停"
             0xCF -> "语音键"

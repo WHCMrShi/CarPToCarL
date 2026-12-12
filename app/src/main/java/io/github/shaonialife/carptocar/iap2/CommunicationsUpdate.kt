@@ -48,7 +48,7 @@ internal data class CommunicationsUpdate(
         flag(6, voiceCapable)
         flag(7, false) // FaceTime Audio
         flag(8, false) // FaceTime Video
-        // 没有持续的静音状态、准确通话数和语音信箱计数，省略 9..11。未实现车机端通话控制。
+        // 省略无法确认的 9..11。12..17 为拨号及多路通话能力，单路接听和挂断不依赖这些位。
         for (id in 12..17) flag(id, false)
         return body.toByteArray()
     }

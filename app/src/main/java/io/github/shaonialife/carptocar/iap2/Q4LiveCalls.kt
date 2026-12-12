@@ -9,13 +9,44 @@ import java.util.UUID
 /** 一个默认蜂窝订阅。系统拨号器通知和电话回调描述同一通电话，不能各报一次。 */
 internal class Q4LiveCalls(private val dialers: Set<String>) {
     private var mobileState: Int? = null
+    private var waiting = false
     private var mobile: Q4CallUpdate? = null
     private var notices = emptyList<CallNotice>()
     private var otherCalls = emptyMap<String, Q4CallUpdate>()
 
     fun phoneState(state: Int): List<Q4CallUpdate> {
+        if (state != mobileState) {
+            // OFFHOOK → RINGING 是插入的等待来电，不能复用正在通话一方的 UUID。
+            val wasWaiting = waiting
+            waiting = mobileState == TelephonyManager.CALL_STATE_OFFHOOK && state == TelephonyManager.CALL_STATE_RINGING
+            if (waiting || wasWaiting) mobile = null
+        }
         mobileState = state
         return current()
+    }
+
+    enum class Action { ANSWER, DECLINE, HANG_UP }
+    data class Target(val action: Action, val notice: CallNotice?, val canUseTelecom: Boolean)
+
+    /** 与电话和通知回调在同一线程查找当前通话，动作不依赖通知文字、按钮顺序或拨号器品牌。 */
+    fun target(callId: String, answer: Boolean): Target? {
+        val other = otherCalls.entries.firstOrNull { it.value.uuid.toString() == callId }
+        val call = other?.value ?: mobile?.takeIf { it.uuid.toString() == callId } ?: return null
+        val ringing = call.state == State.RINGING
+        val action = when {
+            answer && !ringing -> return null
+            answer -> Action.ANSWER
+            ringing -> Action.DECLINE
+            else -> Action.HANG_UP
+        }
+        val notice = if (other != null) {
+            notices.first { it.key == other.key }
+        } else {
+            notices.singleOrNull { it.packageName in dialers && it.incoming == ringing }
+        }
+        // TelecomManager.endCall() 在多路并存时优先结束前台通话，不能用于拒接等待来电。
+        val singleMobile = call.telephony && !waiting && (notices.isEmpty() || (notices.size == 1 && notice != null))
+        return Target(action, notice, singleMobile)
     }
 
     fun notifications(value: List<CallNotice>): List<Q4CallUpdate> {

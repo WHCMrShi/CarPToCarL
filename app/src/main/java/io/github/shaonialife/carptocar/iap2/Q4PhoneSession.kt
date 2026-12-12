@@ -7,8 +7,9 @@ internal data class Q4PhoneSnapshot(
     val calls: List<Q4CallUpdate> = emptyList(),
 )
 
-internal fun interface Q4PhoneSource {
+internal interface Q4PhoneSource {
     fun listen(includeCalls: Boolean, publish: (Q4PhoneSnapshot) -> Unit): AutoCloseable
+    fun control(callId: String, answer: Boolean)
 }
 
 /** 由 Wi-Fi 链路锁串行驱动。Android 回调只发布快照，不在主线程上做网络操作。 */
@@ -42,6 +43,22 @@ internal class Q4PhoneSession(
             }
             Iap2MessageIds.STOP_COMMUNICATIONS_UPDATES -> cellularRequest = null
         }
+    }
+
+    // P3873 libesoiap2.so 0x54edc / 0x5561c。参数 0 是动作，参数 1 回传 0x4155 的通话 UUID。
+    fun control(frame: Iap2Csm.Frame) {
+        if (callRequest == null) return
+        val fields = Iap2Csm.parseParams(frame.body)
+        val action = fields.firstOrNull { it.id == 0 }?.value?.singleOrNull()?.toInt()
+        val id = fields.firstOrNull { it.id == 1 }?.value?.decodeToString()?.removeSuffix("\u0000")
+        val answer = frame.messageId == Iap2MessageIds.ACCEPT_CALL
+        // 单路来电的方向盘接听使用 END_AND_ACCEPT (1)。结束只处理 END_OR_DECLINE (0)。
+        val supported = action == 0 || (answer && action == 1)
+        if (id.isNullOrEmpty() || !supported) {
+            log("Q4 电话键：忽略 0x${frame.messageId.toString(16)} action=$action 有通话标识=${!id.isNullOrEmpty()}")
+            return
+        }
+        source.control(id, answer)
     }
 
     fun flush() {

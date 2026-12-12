@@ -94,16 +94,16 @@ internal class PermissionGuide(
                 } else advance()
             }
             PermissionGuidePlan.PHONE -> {
-                val phone = Manifest.permission.READ_PHONE_STATE
-                val asked = attempted(phone)
-                if (granted(step) || (!manual && asked)) {
+                val missing = missingPhonePermissions()
+                val asked = missing.all(::attempted)
+                if (missing.isEmpty() || (!manual && asked)) {
                     finish()
                     return
                 }
                 show(
-                    "车机通话信息（可选）",
-                    "允许「电话」权限后，应用会在车机订阅时向车机发送蜂窝网络和实时通话状态。\n\n" +
-                        "如果还开启了「通知使用权」，应用会一并发送标准通话通知中提供的姓名和号码。" +
+                    "车机通话与方向盘电话键（可选）",
+                    "允许读取电话状态后，车机可在订阅期间显示蜂窝网络和通话状态。允许接听电话后，可通过方向盘接听、拒接或挂断蜂窝电话。\n\n" +
+                        "开启「通知使用权」还可使用标准通话通知提供的姓名、号码及通话操作。" +
                         "应用不读取通讯录或通话记录。跳过不影响投屏。",
                     if (asked) "去系统设置" else "去授权",
                     {
@@ -111,9 +111,9 @@ internal class PermissionGuide(
                         if (asked) {
                             launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
                         } else {
-                            markAttempted(listOf(phone))
+                            markAttempted(missing)
                             waiting = true
-                            runtime.launch(arrayOf(phone))
+                            runtime.launch(missing.toTypedArray())
                         }
                     },
                     ::finish,
@@ -129,7 +129,7 @@ internal class PermissionGuide(
                     PermissionGuidePlan.OVERLAY -> "暗幕与后台打开界面（可选）" to "允许「显示在其他应用上层」可使用暗幕，并在靠近车机时从后台打开界面。跳过后仍可手动连接。"
                     PermissionGuidePlan.BATTERY -> "后台运行（可选）" to "允许忽略电池优化，以减少靠近车机自动启动被系统限制的情况。厂商的后台管理可能还需单独设置。"
                     else -> "通知使用权（可选）" to
-                        "开启后可读取当前音乐的歌名、播放状态及媒体会话。如果还允许了「电话」权限，车机订阅时会收到标准通话通知中提供的姓名和号码。跳过不影响投屏。"
+                        "开启后可读取当前音乐的歌名、播放状态及媒体会话。如果还允许读取电话状态，车机可在订阅期间显示标准通话通知中的姓名和号码，并通过方向盘使用通知提供的接听、拒接或挂断操作。跳过不影响投屏。"
                 }
                 show(title, text, "去授权", {
                     moveNext(step)
@@ -180,10 +180,13 @@ internal class PermissionGuide(
         PermissionGuidePlan.BATTERY -> activity.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(activity.packageName)
         PermissionGuidePlan.MEDIA -> activity.getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(MediaListenerService.componentName(activity))
-        PermissionGuidePlan.PHONE -> ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_PHONE_STATE) ==
-            PackageManager.PERMISSION_GRANTED
+        PermissionGuidePlan.PHONE -> missingPhonePermissions().isEmpty()
         else -> false
     }
+
+    fun missingPhonePermissions(): List<String> =
+        listOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.ANSWER_PHONE_CALLS)
+            .filter { ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED }
 
     private fun missingRuntime(): List<String> = buildList {
         add(Manifest.permission.BLUETOOTH_CONNECT)

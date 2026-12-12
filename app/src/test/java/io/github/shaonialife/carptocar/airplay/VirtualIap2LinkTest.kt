@@ -7,7 +7,9 @@ import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
 import io.github.shaonialife.carptocar.iap2.CommunicationsUpdate
 import io.github.shaonialife.carptocar.iap2.Q4CallUpdate
+import io.github.shaonialife.carptocar.iap2.Q4LiveCalls
 import io.github.shaonialife.carptocar.iap2.Q4PhoneSnapshot
+import io.github.shaonialife.carptocar.iap2.Q4PhoneSource
 import io.github.shaonialife.carptocar.media.ArtworkRepository
 import java.util.UUID
 import org.junit.Assert.assertEquals
@@ -594,8 +596,8 @@ class VirtualIap2LinkTest {
         try {
             h.readyForSubscriptions()
             logs.clear()
-            assertTrue(h.carSends(0x415B).isEmpty())
-            assertTrue(h.carSends(0x415C).isEmpty())
+            assertTrue(h.carSends(0x415A).isEmpty())
+            assertTrue(h.carSends(0x415D).isEmpty())
             val fields = Iap2Csm.param(0, byteArrayOf())
             val recentsAndFavorites = Iap2Csm.group(1, fields) + Iap2Csm.group(6, fields)
             assertTrue(h.carSends(0x4170, recentsAndFavorites).isEmpty())
@@ -612,15 +614,75 @@ class VirtualIap2LinkTest {
     }
 
     @Test
+    fun steeringWheelControlsUseReportedCallIdAndWaitForPhoneState() {
+        val logs = mutableListOf<String>()
+        val h = Harness(log = logs::add)
+        val calls = Q4LiveCalls(emptySet())
+        val dispatched = mutableListOf<Q4LiveCalls.Action>()
+        lateinit var push: (Q4PhoneSnapshot) -> Unit
+        h.link.attachPhoneSource(object : Q4PhoneSource {
+            override fun listen(includeCalls: Boolean, publish: (Q4PhoneSnapshot) -> Unit): AutoCloseable {
+                push = publish
+                return AutoCloseable {}
+            }
+
+            override fun control(callId: String, answer: Boolean) {
+                calls.target(callId, answer)?.let { dispatched.add(it.action) }
+            }
+        })
+        fun state(value: Int) {
+            push(Q4PhoneSnapshot(calls = calls.phoneState(value)))
+            h.tick()
+            h.exchange()
+        }
+        fun lastId(): String {
+            val frame = Iap2Csm.Parser().offer(h.lastRawFrameOf(0x4155)!!).single()
+            return Iap2Csm.parseParams(frame.body).single { it.id == 4 }.value.decodeToString().trimEnd('\u0000')
+        }
+        fun button(id: Int, action: Int, callId: String) {
+            assertTrue(h.carSends(id, Iap2Csm.u8(0, action) + Iap2Csm.string(1, callId)).isEmpty())
+        }
+        try {
+            h.readyForSubscriptions()
+            h.carSends(0x4154, Iap2Csm.param(2, byteArrayOf()) + Iap2Csm.param(4, byteArrayOf()))
+            state(android.telephony.TelephonyManager.CALL_STATE_RINGING)
+            val first = lastId()
+            button(0x415C, 0, first)
+            state(android.telephony.TelephonyManager.CALL_STATE_IDLE)
+            state(android.telephony.TelephonyManager.CALL_STATE_RINGING)
+            val second = lastId()
+            assertNotEquals(first, second)
+            button(0x415C, 0, first)
+            button(0x415B, 1, second)
+            state(android.telephony.TelephonyManager.CALL_STATE_OFFHOOK)
+            assertEquals(second, lastId())
+            button(0x415B, 1, second)
+            button(0x415C, 1, second) // END_ALL 不属于单路电话键
+            button(0x415C, 0, "")
+            h.carSends(0x415C, Iap2Csm.string(1, second))
+            button(0x415C, 0, second)
+            h.carSends(0x4156)
+            button(0x415C, 0, second)
+            assertEquals(listOf(Q4LiveCalls.Action.DECLINE, Q4LiveCalls.Action.ANSWER, Q4LiveCalls.Action.HANG_UP), dispatched)
+            assertTrue(logs.none { it.contains(first) || it.contains(second) || it.contains("rx 0x415b ") || it.contains("rx 0x415c ") })
+        } finally {
+            h.link.close()
+        }
+    }
+
+    @Test
     fun q4PhoneSubscriptionsSendChangesStopIndependentlyAndRetireOnClose() {
         val logs = mutableListOf<String>()
         val h = Harness(log = logs::add)
         val feeds = mutableListOf<(Q4PhoneSnapshot) -> Unit>()
         var stopped = 0
-        h.link.attachPhoneSource { _, publish ->
-            feeds.add(publish)
-            AutoCloseable { stopped++ }
-        }
+        h.link.attachPhoneSource(object : Q4PhoneSource {
+            override fun listen(includeCalls: Boolean, publish: (Q4PhoneSnapshot) -> Unit): AutoCloseable {
+                feeds.add(publish)
+                return AutoCloseable { stopped++ }
+            }
+            override fun control(callId: String, answer: Boolean) = error("unexpected control")
+        })
         val request = listOf(0, 1, 2, 3, 4, 8, 9, 10, 12)
             .fold(byteArrayOf()) { body, id -> body + Iap2Csm.param(id, byteArrayOf()) }
         val call = Q4CallUpdate(UUID.randomUUID(), Q4CallUpdate.State.RINGING, name = "SampleCaller")
