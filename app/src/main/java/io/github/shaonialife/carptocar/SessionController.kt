@@ -324,6 +324,7 @@ object SessionController {
         appContext?.let { io.github.shaonialife.carptocar.media.NavigationNowPlaying.ensure(it) }
         io.github.shaonialife.carptocar.media.NavigationNowPlaying.changed = ::pushNowPlayingAll
         io.github.shaonialife.carptocar.media.NavigationNowPlaying.log = ::appendLog
+        CarLifeHijack.onNavigationChanged = { currentClient?.onNavigationChanged() }
         // Q4 的晚到真实源恢复绑定在各 VideoSender 上，不使用进程级首帧回调。
         // 数据源 A：CarLife 内置播放器（0x10035）——兜底，仅其内置播放器会推。
         CarLifeHijack.addMediaInfoListener { info ->
@@ -3734,6 +3735,7 @@ object SessionController {
                             log = { line -> appendLog(if (line.startsWith("CONNECT-DIAG:") || line.startsWith("AIRPLAY: TCP")) "$line $flowScope" else line) },
                             context = context.applicationContext,
                             endpointRefresher = { current -> enrichEndpointFromBrowser(current, source) },
+                            navigationSource = { CarLifeHijack.navigationActive },
                             onPortRefused = wakeCarPlayWindow,
                             onPairingProgress = { attempt, stage ->
                                 mutate {

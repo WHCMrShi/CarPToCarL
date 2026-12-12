@@ -91,6 +91,7 @@ class CarLifeHuClient(
     private val onMediaInfo: (info: CarLifeMediaInfo) -> Unit = {},
     private val onMediaProgress: (Int) -> Unit = {},
     private val onHudTurn: (io.github.shaonialife.carptocar.media.HudTurn) -> Unit = {},
+    private val onNavigationChanged: () -> Unit = {},
     private val connectTimeoutMs: Int = 3_000,
     /**
      * 向 CarLife 引擎申请的编码帧率（98311 的 fps 字段 + 98316 帧率变更）。
@@ -166,6 +167,7 @@ class CarLifeHuClient(
 
     private val running = AtomicBoolean(false)
     private val hudObserver = CarLifeHudObserver(::send, log, onHudTurn)
+    internal val navigationActive: Boolean get() = hudObserver.navigationActive
     private val playbackEvidence = CarLifePlaybackEvidence()
     private val audioExpectationLog = LogThrottle(30_000L)
     private var mediaTrack: List<String>? = null
@@ -752,7 +754,7 @@ class CarLifeHuClient(
             CarLifeProtocol.MD_MODULE_STATUS -> {
                 val modules = CarLifeProtocol.parseModuleStatus(payload)
                 voiceObservation.update(modules)?.let { message -> runCatching { log(message) } }
-                hudObserver.moduleStatus(modules, android.os.SystemClock.uptimeMillis())
+                if (hudObserver.moduleStatus(modules, android.os.SystemClock.uptimeMillis())) onNavigationChanged()
                 val automaticIds = CarLifeProtocol.automaticModuleControlIds(modules)
                 if (automaticIds.isNotEmpty()) {
                     send(

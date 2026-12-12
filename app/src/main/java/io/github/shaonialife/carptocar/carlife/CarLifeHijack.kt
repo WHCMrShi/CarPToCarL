@@ -129,6 +129,14 @@ object CarLifeHijack {
 
     @Volatile
     private var client: CarLifeHuClient? = null
+        set(value) {
+            field = value
+            onNavigationChanged()
+        }
+
+    // 只采样当前 HU。握手期间已开始的导航在接入时同步，断开时一并释放。
+    internal val navigationActive: Boolean get() = client?.navigationActive == true
+    @Volatile internal var onNavigationChanged: () -> Unit = {}
 
     /** 当前会话的视频通道；为 null 时收到的帧只进 GOP 缓存。 */
     @Volatile
@@ -769,6 +777,7 @@ object CarLifeHijack {
                     onMediaInfo(info)
                 } },
                 onHudTurn = { event -> if (!scope.isClosed) io.github.shaonialife.carptocar.media.NavigationNowPlaying.receive(sourceIdentity, event) },
+                onNavigationChanged = { onNavigationChanged() },
                 onMediaProgress = { value -> if (!scope.isClosed && nowPlayingState === mediaState) mediaState.progress(value) },
                 requestedFps = requestedFps,
                 initialConnectType = connectType,

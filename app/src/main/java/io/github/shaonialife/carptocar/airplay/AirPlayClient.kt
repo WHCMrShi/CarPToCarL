@@ -68,6 +68,7 @@ class AirPlayClient(
      * 主控用它做「叫醒」：重发 `0x4e0e + 0x4300` 并重新公告 ctrl mDNS（限次、限频）。
      */
     private val onPortRefused: ((refused: Int) -> Unit)? = null,
+    private val navigationSource: () -> Boolean = { false },
     /** Request-duration observation; injectable for JVM socket tests. */
     private val requestClock: () -> Long = { SystemClock.uptimeMillis() },
 ) {
@@ -856,6 +857,7 @@ class AirPlayClient(
 
     fun close() = synchronized(closeLock) {
         onResourceModesChanged = null
+        synchronized(resourceModes) { modesDeclared = false }
         log("CONNECT-DIAG: client=${System.identityHashCode(this)} close pairing=$pairingInProgress disposed=$disposed cancelled=$cancelled pending=${pendingResponses.size} eventSocket=${eventCommandSocket != null} iapLinkPresent=${iapLink != null}")
         val inFlight = pendingResponses.isNotEmpty()
         val closing = synchronized(connectionLock) {
@@ -937,13 +939,6 @@ class AirPlayClient(
         log("AIRPLAY: hidSetInputMode(事件通道) uuid=$deviceUuidHex mode=$mode ok=$sent")
         return sent
     }
-
-    /**
-     * 声明资源归属（modesChanged）：手机持有主屏 + 主音频（对照 catplay assert_modes）。
-     * 真车验证的顺序：modesChanged → 屏幕流 SETUP。跳过此声明时 Audi MIB3 对
-     * 屏幕流 SETUP 直接 400（资源仲裁未通过）。appStates：话机/导航归 None（0）、
-     * 语音 None（-1）；resources：主屏(1)/主音频(2)，entity=permanent=Controller(1)。
-     */
 
     // ---- 事件通道命令发送（对照 DiPlay sendCommandLocked）----
     // 车机命令双向都走事件通道 socket 上的 POST /command（不是 RTSP 控制连接！）：
@@ -1051,12 +1046,21 @@ class AirPlayClient(
     }
 
     private val resourceModes = ResourceModes()
+    private var modesDeclared = false
     private val modeWriteLock = Any()
     private val modeUpdateQueued = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var modeAttemptedVersion = -1L
     @Volatile internal var onResourceModesChanged: (() -> Unit)? = null
     internal fun markRealSourceStarted() = resourceModes.markSourceStarted()
     internal fun screenRecoveryAllowed(): Boolean = resourceModes.canRecoverScreen()
+
+    internal fun onNavigationChanged() {
+        synchronized(resourceModes) {
+            // 配对阶段只更新状态，首次声明之前不主动发包。
+            if (!resourceModes.updateNavigation(navigationSource()) || !modesDeclared) return
+        }
+        scheduleModeUpdate()
+    }
 
     internal fun handleModeChange(command: Map<*, *>) {
         resourceModes.change((command["params"] as? Map<*, *>) ?: command)
@@ -1095,7 +1099,15 @@ class AirPlayClient(
         }
         if (thread == null) modeUpdateQueued.set(false)
     }
-    fun assertModes(): Boolean = synchronized(modeWriteLock) { sendModes(resourceModes.snapshot()) }
+    /** Q4 实车要求先声明资源再 SETUP 屏幕流，否则返回 400。 */
+    fun assertModes(): Boolean = synchronized(modeWriteLock) {
+        val snapshot = synchronized(resourceModes) {
+            modesDeclared = true
+            resourceModes.updateNavigation(navigationSource())
+            resourceModes.snapshot()
+        }
+        sendModes(snapshot)
+    }
     internal fun assertSourceScreenModes(): Boolean = synchronized(modeWriteLock) {
         if (!resourceModes.prepareScreenRecovery()) false else sendModes(resourceModes.snapshot())
     }
@@ -1103,7 +1115,7 @@ class AirPlayClient(
         val body = BinaryPlist.encode(linkedMapOf("type" to "modesChanged", "params" to snapshot.params))
         return try {
             val (statusLine, _) = request("POST", "/command", body, contentType = "application/x-apple-binary-plist")
-            log("AIRPLAY: modesChanged version=${snapshot.version} resources=${snapshot.params["resources"]} [$statusLine]")
+            log("AIRPLAY: modesChanged version=${snapshot.version} resources=${snapshot.params["resources"]} appStates=${snapshot.params["appStates"]} [$statusLine]")
             statusLine.contains("200")
         } catch (error: IOException) {
             log("AIRPLAY: modesChanged 失败 - ${error.message}")
@@ -1206,6 +1218,9 @@ class AirPlayClient(
         // 画布与音频配置固定。显示 UUID、HID 描述符和蓝牙标识取自当前会话。
         val infoMap = loadInfoWithDiagnostics()
         if (!checkSetupOwner(setupGeneration, "after-info")) return null
+        synchronized(resourceModes) {
+            resourceModes.initializeNavigation(infoMap?.get("modes") as? Map<*, *>, navigationSource())
+        }
         val display = (infoMap?.get("displays") as? List<*>)?.firstOrNull() as? Map<*, *>
         val displayUuid = display?.get("uuid") as? String
         val parsedHidUuids = ArrayList<String>()

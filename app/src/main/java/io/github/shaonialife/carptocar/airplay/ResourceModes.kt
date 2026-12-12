@@ -12,6 +12,7 @@ internal class ResourceModes {
         1 to mapOf("appStateID" to 1L, "entity" to 0L, "speechMode" to -1L),
     )
     private var version = 0L
+    private var carLifeNavigating = false
     private var sourceStarted = false
     private var startupNativeTake = false
     data class Snapshot(val version: Long, val params: Map<String, Any>)
@@ -21,6 +22,32 @@ internal class ResourceModes {
             "entity" to if (r.borrowers.isEmpty() && !r.overflow) r.permanent else 2L, "permanentEntity" to r.permanent) },
     ))
     @Synchronized fun markSourceStarted() { sourceStarted = true }
+    // /info 仅取 TurnByTurn。不能把启动时的借屏等资源描述当作新的 changeModes。
+    @Synchronized fun initializeNavigation(modes: Map<*, *>?, active: Boolean) {
+        val states = modes?.get("appStates") as? List<*>
+        val native = states.orEmpty().filterIsInstance<Map<*, *>>()
+            .firstOrNull { (it["appStateID"] as? Number)?.toInt() == 3 }?.get("state") == true
+        // 重连时旧的 CarLife 路线不算新启动，保留车机明确报告的原生引导。
+        carLifeNavigating = active
+        setNavigationOwner(when {
+            native -> 2L
+            active -> 1L
+            else -> 0L
+        })
+    }
+    // WWDC16 session 723: TurnByTurn 后启动者取得归属，结束只能释放自己持有的归属。
+    @Synchronized fun updateNavigation(active: Boolean): Boolean {
+        if (active == carLifeNavigating) return false
+        carLifeNavigating = active
+        if (!active && apps.getValue(3)["entity"] != 1L) return false
+        return setNavigationOwner(if (active) 1L else 0L)
+    }
+    private fun setNavigationOwner(entity: Long): Boolean {
+        if (apps.getValue(3)["entity"] == entity) return false
+        apps[3] = mapOf("appStateID" to 3L, "entity" to entity)
+        version++
+        return true
+    }
     @Synchronized fun canRecoverScreen(): Boolean = resources.getValue(1).let {
         !it.overflow && it.borrowers.isEmpty() && (it.permanent == 1L || startupNativeTake)
     }
@@ -70,6 +97,10 @@ internal class ResourceModes {
                 mapOf("appStateID" to 1L, "entity" to if (mode == -1L) 0L else 2L, "speechMode" to mode)
             } else {
                 val state = item["state"] as? Boolean ?: continue
+                if (id == 3) {
+                    if (state || apps.getValue(3)["entity"] == 2L) setNavigationOwner(if (state) 2L else 0L)
+                    continue
+                }
                 mapOf("appStateID" to id.toLong(), "entity" to if (state) 2L else 0L)
             }
             if (apps[id] != next) { apps[id] = next; version++ }

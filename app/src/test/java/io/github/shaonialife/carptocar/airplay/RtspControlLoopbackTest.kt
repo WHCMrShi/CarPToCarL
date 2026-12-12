@@ -15,6 +15,7 @@ import org.junit.Test
 
 class RtspControlLoopbackTest {
     private class Fixture : AutoCloseable {
+        @Volatile var navigating = false
         private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val logs = ConcurrentLinkedQueue<String>()
         val feedbackExit = CountDownLatch(1)
@@ -25,6 +26,7 @@ class RtspControlLoopbackTest {
                 if (it.startsWith("CONNECT-DIAG: feedback ended")) feedbackExit.countDown()
             },
             requestClock = { System.nanoTime() / 1_000_000 },
+            navigationSource = { navigating },
         )
         val calls = Executors.newFixedThreadPool(2)
         val peer = run {
@@ -68,6 +70,35 @@ class RtspControlLoopbackTest {
             calls.shutdownNow()
             peer.close()
             server.close()
+        }
+    }
+
+    @Test fun navigationUsesFirstModesWhenAlreadyActiveAndPushesOnlyLaterChanges() {
+        for (carLifeFirst in listOf(true, false)) Fixture().use { f ->
+            f.navigating = carLifeFirst
+            fun readOwner(expected: Long) {
+                val seq = f.readCSeq("POST") { body ->
+                    val command = BinaryPlist.parse(body) as Map<*, *>
+                    assertEquals("modesChanged", command["type"])
+                    val params = command["params"] as Map<*, *>
+                    val apps = (params["appStates"] as List<*>).filterIsInstance<Map<*, *>>()
+                    assertEquals(expected, apps.single { it["appStateID"] == 3L }["entity"])
+                }
+                f.respond(seq, "200 OK", "navigation")
+            }
+            f.client.onNavigationChanged()
+            val first = f.calls.submit<Boolean> { f.client.assertModes() }
+            readOwner(if (carLifeFirst) 1L else 0L)
+            assertTrue(first.get(3, TimeUnit.SECONDS))
+            if (!carLifeFirst) {
+                f.navigating = true
+                f.client.onNavigationChanged()
+                readOwner(1L)
+            }
+            f.client.onNavigationChanged()
+            f.navigating = false
+            f.client.onNavigationChanged()
+            readOwner(0L)
         }
     }
 

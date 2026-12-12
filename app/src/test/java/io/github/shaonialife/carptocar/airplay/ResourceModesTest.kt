@@ -11,6 +11,60 @@ class ResourceModesTest {
     }
     private fun resource(m: ResourceModes, id: Long) =
         (m.snapshot().params["resources"] as List<*>).map { it as Map<*, *> }.single { it["resourceID"] == id }
+    private fun navigation(m: ResourceModes) =
+        (m.snapshot().params["appStates"] as List<*>).filterIsInstance<Map<*, *>>().single { it["appStateID"] == 3L }["entity"]
+
+    @Test fun carLifeTakesNativeGuidanceAndReleasesWithoutReactivatingTheOldRoute() {
+        val m = ResourceModes()
+        m.initializeNavigation(mapOf(
+            "appStates" to listOf(mapOf("appStateID" to 3L, "state" to true)),
+            "resources" to listOf(mapOf("resourceID" to 1L, "transferType" to 3L, "borrowID" to "uiNotification")),
+        ), active = false)
+        assertFalse(m.updateNavigation(false))
+        assertEquals(2L, navigation(m))
+        assertEquals(1L, resource(m, 1)["entity"])
+        change(m, 1, 3, "backupCamera")
+        change(m, 2, 3, "phoneCall")
+        val before = m.snapshot().params["resources"]
+        assertTrue(m.updateNavigation(true))
+        assertEquals(1L, navigation(m))
+        val active = m.snapshot()
+        m.change(mapOf("appStates" to listOf(mapOf("appStateID" to 3, "state" to false))))
+        assertFalse(m.updateNavigation(true))
+        assertEquals(active, m.snapshot())
+        assertTrue(m.updateNavigation(false))
+        assertEquals(0L, navigation(m))
+        assertEquals(before, m.snapshot().params["resources"])
+    }
+
+    @Test fun reconnectDoesNotTurnAnExistingCarLifeRouteIntoANewClaim() {
+        val m = ResourceModes()
+        m.initializeNavigation(null, active = true)
+        assertEquals(1L, navigation(m))
+        val native = mapOf("appStates" to listOf(mapOf("appStateID" to 3L, "state" to true)))
+        m.initializeNavigation(native, active = true)
+        assertFalse(m.updateNavigation(true))
+        assertFalse(m.updateNavigation(false))
+        assertEquals(2L, navigation(m))
+        assertTrue(m.updateNavigation(true))
+        assertEquals(1L, navigation(m))
+    }
+
+    @Test fun nativeGuidanceStartedLaterSurvivesRepeatedCarLifeStatusAndStop() {
+        val m = ResourceModes()
+        assertTrue(m.updateNavigation(true))
+        m.change(mapOf("appStates" to listOf(mapOf("appStateID" to 3L, "state" to true))))
+        val native = m.snapshot()
+        assertEquals(2L, navigation(m))
+        assertFalse(m.updateNavigation(true))
+        assertFalse(m.updateNavigation(false))
+        assertEquals(native, m.snapshot())
+        m.change(mapOf("appStates" to listOf(mapOf("appStateID" to 3L, "state" to false))))
+        assertEquals(0L, navigation(m))
+        assertTrue(m.updateNavigation(true))
+        assertEquals(1L, navigation(m))
+    }
+
     @Test fun excessBorrowersCannotAccidentallyReturnTheScreen() {
         val m = ResourceModes()
         repeat(17) { change(m, 1, 3, "borrow-$it") }
