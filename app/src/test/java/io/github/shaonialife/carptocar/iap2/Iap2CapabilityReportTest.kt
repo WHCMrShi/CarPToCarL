@@ -114,18 +114,18 @@ class Iap2CapabilityReportTest {
     }
 
     @Test
-    fun reportsOtherGroupsWithoutLoggingTelephonyIds() {
+    fun reportsLivePhoneStatusWithoutPhoneLists() {
         report("可收清单", listOf(0x1D01, 0x4E0C, 0x5200, 0x5000, 0x4157, 0xAE00, 0x6802, 0xEA00), isReceiveList = true)
 
         val groupLines = lines.filter { it.contains("可收清单·") }
-        assertEquals(7, groupLines.size)
-        assertTrue(lines.any { it.contains("车机可收清单(7)=") })
-        assertFalse(lines.any { it.contains("0x4157") || it.contains("通话") })
+        assertEquals(8, groupLines.size)
+        assertTrue(lines.any { it.contains("车机可收清单(8)=") })
+        assertTrue(lines.any { it.contains("0x4157") && it.contains("通话") })
     }
 
     @Test
     fun ignoredDeclarationsProduceNoDiagnostic() {
-        report("可收清单", listOf(0x4154, 0x4157, 0x4170, 0xA100, 0xA101, 0xFFF0, 0xFFFA, 0xFFFB), isReceiveList = true)
+        report("可收清单", listOf(0x415B, 0x415C, 0x4170, 0xA100, 0xA101, 0xFFF0, 0xFFFA, 0xFFFB), isReceiveList = true)
         assertTrue(lines.isEmpty())
     }
 }

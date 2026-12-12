@@ -27,4 +27,14 @@ class PermissionGuidePlanTest {
     @Test fun fullyGrantedSetupRequiresNoRuntimeRequest() {
         assertTrue(PermissionGuidePlan.runtimeRequest(emptyList(), emptySet()).isEmpty())
     }
+
+    @Test fun phoneIsAnOptionalStepAfterNotificationAccess() {
+        assertEquals(PermissionGuidePlan.PHONE, PermissionGuidePlan.next(PermissionGuidePlan.MEDIA))
+        assertEquals(PermissionGuidePlan.DONE, PermissionGuidePlan.next(PermissionGuidePlan.PHONE))
+    }
+
+    @Test fun upgradingACompletedGuideDoesNotPromptForPhoneAccess() {
+        assertEquals(5, PermissionGuidePlan.DONE)
+        assertEquals(PermissionGuidePlan.DONE, PermissionGuidePlan.next(5))
+    }
 }

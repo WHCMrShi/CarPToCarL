@@ -5,7 +5,9 @@ import android.os.SystemClock
 import io.github.shaonialife.carptocar.audio.NavigationPromptDucking
 import io.github.shaonialife.carptocar.audio.AudioSender
 import io.github.shaonialife.carptocar.Q4HeadUnit
+import io.github.shaonialife.carptocar.iap2.AndroidPhoneSource
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
+import io.github.shaonialife.carptocar.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.net.EndpointHosts
 import io.github.shaonialife.carptocar.util.ConnectionResources
@@ -1567,6 +1569,7 @@ class AirPlayClient(
                         }
                     },
                 ).also {
+                    if (context != null) it.attachPhoneSource(AndroidPhoneSource(context.applicationContext, log))
                     if (!scope.own(it) || resources !== scope) { it.close(); return@also }
                     it.onMediaKey = { keyCode -> onMediaKey?.invoke(keyCode) }
                     it.onHidKeysReleased = { usages -> onHidKeysReleased?.invoke(usages) }
@@ -1661,6 +1664,7 @@ class AirPlayClient(
                             body,
                             contentType = "application/x-apple-binary-plist",
                             expectedScope = scope,
+                            traceBody = !Iap2Csm.containsPhoneUpdate(frame),
                         )
                     controlIapCount++
                     // Q4 returns a nonempty plist even for ordinary ACKs; it must not bypass sampling.
@@ -2626,6 +2630,7 @@ class AirPlayClient(
         extraHeaders: List<Pair<String, String>> = emptyList(),
         expectedScope: ConnectionResources? = null,
         progress: RequestProgress? = null,
+        traceBody: Boolean = true,
         beforeWrite: (() -> Unit)? = null,
     ): RtspMessage {
         if (cancelled || disposed || closingConnection || Thread.currentThread().isInterrupted) throw IOException("连接已退役")
@@ -2652,13 +2657,14 @@ class AirPlayClient(
                         "Content-Length: ${body.size}\r\n" +
                         "\r\n"
                 val plaintext = head.toByteArray(Charsets.US_ASCII) + body
-                io.github.shaonialife.carptocar.util.RtspDump.tx("$method $path", head, body)
+                val diagnosticBody = if (traceBody) body else byteArrayOf()
+                io.github.shaonialife.carptocar.util.RtspDump.tx("$method $path", head, diagnosticBody)
                 val encryption = cipher
                 SessionTrace.rtsp(
                     SessionTrace.Dir.TX,
                     "airplay-ctrl",
                     head,
-                    body,
+                    diagnosticBody,
                 )
                 val wire =
                     if (encryption != null) {

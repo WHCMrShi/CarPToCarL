@@ -5,6 +5,10 @@ import io.github.shaonialife.carptocar.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.iap2.Iap2LinkEngine
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
+import io.github.shaonialife.carptocar.iap2.CommunicationsUpdate
+import io.github.shaonialife.carptocar.iap2.Q4CallUpdate
+import io.github.shaonialife.carptocar.iap2.Q4PhoneSnapshot
+import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -497,14 +501,14 @@ class VirtualIap2LinkTest {
     }
 
     @Test
-    fun ignoredPhoneVehicleAndLocationMessagesLeaveMediaAndNavigationWorking() {
+    fun ignoredPhoneListsVehicleAndLocationMessagesLeaveMediaAndNavigationWorking() {
         val logs = mutableListOf<String>()
         val h = Harness(log = logs::add)
         try {
             h.readyForSubscriptions()
             logs.clear()
-            assertTrue(h.carSends(0x4154).isEmpty())
-            assertTrue(h.carSends(0x4157, Iap2Csm.param(8, byteArrayOf())).isEmpty())
+            assertTrue(h.carSends(0x415B).isEmpty())
+            assertTrue(h.carSends(0x415C).isEmpty())
             val fields = Iap2Csm.param(0, byteArrayOf())
             val recentsAndFavorites = Iap2Csm.group(1, fields) + Iap2Csm.group(6, fields)
             assertTrue(h.carSends(0x4170, recentsAndFavorites).isEmpty())
@@ -518,6 +522,58 @@ class VirtualIap2LinkTest {
         } finally {
             h.link.close()
         }
+    }
+
+    @Test
+    fun q4PhoneSubscriptionsSendChangesStopIndependentlyAndRetireOnClose() {
+        val logs = mutableListOf<String>()
+        val h = Harness(log = logs::add)
+        val feeds = mutableListOf<(Q4PhoneSnapshot) -> Unit>()
+        var stopped = 0
+        h.link.attachPhoneSource { _, publish ->
+            feeds.add(publish)
+            AutoCloseable { stopped++ }
+        }
+        val request = listOf(0, 1, 2, 3, 4, 8, 9, 10, 12)
+            .fold(byteArrayOf()) { body, id -> body + Iap2Csm.param(id, byteArrayOf()) }
+        val call = Q4CallUpdate(UUID.randomUUID(), Q4CallUpdate.State.RINGING, name = "SampleCaller")
+        val radio = CommunicationsUpdate(cellular = true, signalLevel = 3, registration = CommunicationsUpdate.Registration.HOME)
+        fun push(vararg calls: Q4CallUpdate, status: CommunicationsUpdate = radio): List<Int> {
+            val before = h.controlFrames().size
+            feeds.last()(Q4PhoneSnapshot(status, calls.toList()))
+            h.tick()
+            h.exchange()
+            return h.controlFrames().drop(before).map { it.second }
+        }
+        try {
+            h.readyForSubscriptions()
+            assertTrue(feeds.isEmpty())
+            assertTrue(h.carSends(0x4157, Iap2Csm.param(0, byteArrayOf())).isEmpty())
+            assertEquals(listOf(0x4158), push())
+            assertTrue(h.carSends(0x4154, request).isEmpty())
+            feeds.first()(Q4PhoneSnapshot(radio, listOf(call)))
+            assertEquals(listOf(0x4158), push()) // 旧来源迟到的通话不能串入新订阅
+            assertEquals(listOf(0x4155), push(call))
+            assertTrue(push(call).isEmpty())
+            assertEquals(listOf(0x4155), h.carSends(0x4154, request))
+            assertEquals(listOf(0x4155, 0x4158), push(call.copy(state = Q4CallUpdate.State.ACTIVE), status = radio.copy(signalLevel = 2)))
+            assertTrue(h.carSends(0x4159).isEmpty())
+            assertTrue(push(call.copy(name = "长".repeat(30000))).isEmpty())
+            assertTrue(logs.any { it.contains("跳过超长 0x4155") })
+            assertEquals(listOf(0x4155), push())
+            val ended = Iap2Csm.Parser().offer(h.lastRawFrameOf(0x4155)!!).single()
+            val fields = Iap2Csm.parseParams(ended.body).associateBy { it.id }
+            assertEquals(0, fields.getValue(2).value.single().toInt())
+            assertEquals(call.uuid.toString(), fields.getValue(4).value.decodeToString().trimEnd('\u0000'))
+            assertTrue(h.carSends(0x4156).isEmpty())
+            assertEquals(feeds.size, stopped)
+            assertTrue(push(call).isEmpty())
+            assertTrue(h.carSends(0x4154, request).isEmpty())
+            assertTrue(logs.none { it.contains("SampleCaller") || it.contains(call.uuid.toString()) })
+        } finally {
+            h.link.close()
+        }
+        assertEquals(feeds.size, stopped)
     }
 
     /** 走完 MIB3 识别 + MFi，停在「车机即将订阅」之前。 */

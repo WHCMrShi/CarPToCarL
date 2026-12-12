@@ -13,7 +13,7 @@ package io.github.shaonialife.carptocar.iap2
  * **清单里有没有这一项，是「能不能复现」最直接的证据**——比抓包快，也比买固件便宜。
  *
  * 输出分三层，逐层收窄：
- *  1. 略过通讯、车况和定位消息后的 ID 清单，保留车机声明的顺序；
+ *  1. 略过未使用的消息后，保留车机声明的顺序；
  *  2. 按子系统分组：每类一行——单行几十个 ID 会被日志长度截断，分组后不会；
  *  3. 无目录名的 ID：iAP2 目录里没有名字的，就是完全陌生的新东西，只能靠报文体反推。
  *
@@ -28,6 +28,7 @@ object Iap2CapabilityReport {
         WIRELESS("无线/WiFi"),
         NAVIGATION("导航引导"),
         MEDIA("媒体"),
+        PHONE("实时通话与蜂窝状态"),
         POWER("电源"),
         HID("HID/输入"),
         ACCESSIBILITY("辅助功能"),
@@ -58,6 +59,7 @@ object Iap2CapabilityReport {
             // 0x4Cxx = 媒体库；0x50xx = NowPlaying
             in 0x4C00..0x4CFF -> Group.MEDIA
             in 0x5000..0x50FF -> Group.MEDIA
+            in 0x4154..0x4159 -> Group.PHONE
             in 0xAE00..0xAEFF -> Group.POWER
             in 0x6800..0x68FF -> Group.HID
             // 0x54xx = AssistiveTouch；0x56xx = VoiceOver

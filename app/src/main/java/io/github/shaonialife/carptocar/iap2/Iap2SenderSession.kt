@@ -92,7 +92,10 @@ class Iap2SenderSession(
      */
     private val deviceName: String = IAP2_DEVICE_NAME
 
-    private val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
+    // P3873 的实时电话订阅走 Wi-Fi 事件通道，蓝牙连接阶段不启动第二套监听。
+    private val parser = Iap2Csm.Parser { id ->
+        Iap2MessageIds.isIgnoredControlMessage(id) || id in 0x4154..0x4159
+    }
 
     /** 刚解析、尚未分类的帧（到达顺序）。 */
     private val receivedFrames = ArrayDeque<Iap2Csm.Frame>()

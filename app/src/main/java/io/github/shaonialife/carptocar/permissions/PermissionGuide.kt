@@ -42,7 +42,7 @@ internal class PermissionGuide(
     fun restore(state: Bundle?) {
         waiting = state?.getBoolean("guideWaiting") ?: false
         manual = state?.getBoolean("guideManual") ?: false
-        completed = prefs.getInt("step", 0) >= PermissionGuidePlan.DONE && !waiting
+        completed = prefs.getInt("step", 0) == PermissionGuidePlan.DONE && !waiting
     }
 
     fun save(state: Bundle) {
@@ -58,11 +58,11 @@ internal class PermissionGuide(
 
     private fun attemptedPermissions(): Set<String> = prefs.getStringSet("attempted", emptySet())!!.toSet()
 
-    fun open() {
+    fun open(phoneOnly: Boolean = false) {
         if (waiting || dialog?.isShowing == true) return
         manual = true
         completed = false
-        prefs.edit().putInt("step", PermissionGuidePlan.INTRO).commit()
+        prefs.edit().putInt("step", if (phoneOnly) PermissionGuidePlan.PHONE else PermissionGuidePlan.INTRO).commit()
         advance()
     }
 
@@ -73,11 +73,12 @@ internal class PermissionGuide(
             PermissionGuidePlan.DONE -> finish()
             PermissionGuidePlan.INTRO -> {
                 if (missingRuntime().isEmpty() && granted(PermissionGuidePlan.OVERLAY) &&
-                    granted(PermissionGuidePlan.BATTERY) && granted(PermissionGuidePlan.MEDIA)) {
+                    granted(PermissionGuidePlan.BATTERY) && granted(PermissionGuidePlan.MEDIA) &&
+                    granted(PermissionGuidePlan.PHONE)) {
                     finish()
                     return
                 }
-                show("连接权限设置", "将集中申请附近设备、精确位置（核对车机热点，不读取坐标）和通知权限。系统可能分组确认。\n\n随后可选设置暗幕与后台打开界面、后台运行、音乐信息；每项均可跳过。已授权项自动跳过，拒绝后不再自动申请。",
+                show("连接权限设置", "系统会分组申请尚未授权的附近设备、精确位置（核对车机热点，不读取坐标）和通知权限。\n\n暗幕与后台打开界面、后台运行、通知使用权和电话状态可分别跳过。已授权项自动跳过，拒绝后不再自动申请。",
                     "开始设置", { moveNext(step); advance() }, { finish() })
             }
             PermissionGuidePlan.RUNTIME -> {
@@ -92,6 +93,32 @@ internal class PermissionGuide(
                     launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
                 } else advance()
             }
+            PermissionGuidePlan.PHONE -> {
+                val phone = Manifest.permission.READ_PHONE_STATE
+                val asked = attempted(phone)
+                if (granted(step) || (!manual && asked)) {
+                    finish()
+                    return
+                }
+                show(
+                    "车机通话信息（可选）",
+                    "允许「电话」权限后，应用会在车机订阅时向车机发送蜂窝网络和实时通话状态。\n\n" +
+                        "如果还开启了「通知使用权」，应用会一并发送标准通话通知中提供的姓名和号码。" +
+                        "应用不读取通讯录或通话记录。跳过不影响投屏。",
+                    if (asked) "去系统设置" else "去授权",
+                    {
+                        moveNext(step)
+                        if (asked) {
+                            launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
+                        } else {
+                            markAttempted(listOf(phone))
+                            waiting = true
+                            runtime.launch(arrayOf(phone))
+                        }
+                    },
+                    ::finish,
+                )
+            }
             else -> {
                 if (granted(step)) {
                     moveNext(step)
@@ -101,7 +128,8 @@ internal class PermissionGuide(
                 val (title, text) = when (step) {
                     PermissionGuidePlan.OVERLAY -> "暗幕与后台打开界面（可选）" to "允许「显示在其他应用上层」可使用暗幕，并在靠近车机时从后台打开界面。跳过后仍可手动连接。"
                     PermissionGuidePlan.BATTERY -> "后台运行（可选）" to "允许忽略电池优化，以减少靠近车机自动启动被系统限制的情况。厂商的后台管理可能还需单独设置。"
-                    else -> "音乐信息（可选）" to "开启「通知使用权」可读取当前音乐的歌名、播放状态及媒体会话。跳过不影响基础连接。"
+                    else -> "通知使用权（可选）" to
+                        "开启后可读取当前音乐的歌名、播放状态及媒体会话。如果还允许了「电话」权限，车机订阅时会收到标准通话通知中提供的姓名和号码。跳过不影响投屏。"
                 }
                 show(title, text, "去授权", {
                     moveNext(step)
@@ -152,6 +180,8 @@ internal class PermissionGuide(
         PermissionGuidePlan.BATTERY -> activity.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(activity.packageName)
         PermissionGuidePlan.MEDIA -> activity.getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(MediaListenerService.componentName(activity))
+        PermissionGuidePlan.PHONE -> ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED
         else -> false
     }
 

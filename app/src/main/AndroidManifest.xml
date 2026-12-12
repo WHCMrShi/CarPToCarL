@@ -21,6 +21,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 车机订阅的蜂窝网络和实时通话状态，用户可单独跳过。 -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <!-- Live Updates：支持的系统可将连接通知提升为实时状态，无需额外运行时授权。 -->
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -36,6 +38,7 @@
 
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
     <queries>
         <package android:name="com.autonavi.amapauto" />
@@ -136,8 +139,7 @@
             android:name=".service.CarIdleReceiver"
             android:exported="false" />
 
-        <!-- 通知监听（媒体会话枚举）：音乐卡需要「通知使用权」，
-             需用户在系统设置里手动授权（不再有 shell 静默授权通道） -->
+        <!-- 用户可在系统设置中授予通知使用权。用于媒体会话，以及已授权电话状态时的标准通话通知。 -->
         <service
             android:name=".media.MediaListenerService"
             android:exported="false"

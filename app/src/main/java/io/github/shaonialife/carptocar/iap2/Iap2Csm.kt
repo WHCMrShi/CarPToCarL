@@ -42,7 +42,7 @@ object Iap2Csm {
     }
 
     /** 增量解析器：喂入任意分片的 CSM 字节流，弹出完整帧。 */
-    class Parser(private val skipIgnoredMessages: Boolean = false) {
+    class Parser(private val ignore: (Int) -> Boolean = { false }) {
         private val header = StreamByteQueue(initialCapacity = HEADER_BYTES)
         private var remainingBodyBytes = 0
         private var pendingFrame: Frame? = null
@@ -72,7 +72,7 @@ object Iap2Csm {
                     val messageId = readU16(header.storage, header.start + 4)
                     header.discard(HEADER_BYTES)
                     remainingBodyBytes = frameLength - HEADER_BYTES
-                    if (!skipIgnoredMessages || !Iap2MessageIds.isIgnoredControlMessage(messageId)) {
+                    if (!ignore(messageId)) {
                         pendingFrame = Frame(messageId, ByteArray(remainingBodyBytes))
                     }
                 }
@@ -93,6 +93,27 @@ object Iap2Csm {
             }
             return frames.orEmpty()
         }
+    }
+
+    /** 出站批次可能合并 ACK、控制消息和重传。仅控制诊断留存，不改变任何线上字节。 */
+    internal fun containsPhoneUpdate(batch: ByteArray): Boolean {
+        var offset = 0
+        while (offset + 4 <= batch.size) {
+            if (readU16(batch, offset) == Iap2LinkPacket.START_SYN) {
+                offset += Iap2LinkEngine.MARKER.size
+                continue
+            }
+            val length = readU16(batch, offset + 2)
+            if (length < Iap2LinkEngine.HEADER_BYTES || offset + length > batch.size) break
+            val body = offset + Iap2LinkEngine.HEADER_BYTES
+            if (body + HEADER_BYTES <= offset + length && readU16(batch, body) == START) {
+                when (readU16(batch, body + 4)) {
+                    Iap2MessageIds.CALL_STATE_UPDATE, Iap2MessageIds.COMMUNICATIONS_UPDATE -> return true
+                }
+            }
+            offset += length
+        }
+        return false
     }
 
     // ---- TLV 参数体 ----

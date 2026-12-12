@@ -7,7 +7,9 @@ internal object PermissionGuidePlan {
     const val OVERLAY = 2
     const val BATTERY = 3
     const val MEDIA = 4
+    // 已完成引导的安装保存了 5，升级时仍然跳过引导。
     const val DONE = 5
+    const val PHONE = 6
 
     fun unasked(missing: List<String>, attempted: Set<String>): List<String> =
         missing.filterNot { it in attempted }
@@ -19,5 +21,9 @@ internal object PermissionGuidePlan {
         return if (fine in request && coarse !in request) request + coarse else request
     }
 
-    fun next(step: Int): Int = (step + 1).coerceAtMost(DONE)
+    fun next(step: Int): Int = when (step) {
+        MEDIA -> PHONE
+        PHONE, DONE -> DONE
+        else -> step + 1
+    }
 }

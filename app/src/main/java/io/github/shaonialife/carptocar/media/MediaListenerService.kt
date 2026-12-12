@@ -6,6 +6,7 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 import io.github.shaonialife.carptocar.launcher.VirtualLauncher
 
 /**
@@ -16,8 +17,8 @@ import io.github.shaonialife.carptocar.launcher.VirtualLauncher
  * 仍会返回会话（所以播放状态拿得到），但 `metadata` 恒为 null——表现为「播放状态在变、
  * 歌名歌手却始终为空」。这个组合最容易误判成解析 bug，实际是权限没给（2026-10-18 实测）。
  *
- * 授权路径：系统设置「通知使用权」，或 Shizuku（shell）执行
- * `cmd notification allow_listener <本组件>`（见 [NotificationAccess]）。
+ * 授权路径为系统设置「通知使用权」。车机订阅实时通话时，[Q4CallNotifications]
+ * 通过同一监听器接收 CallStyle 的变化，独立于媒体会话刷新。
  */
 class MediaListenerService : NotificationListenerService() {
     companion object {
@@ -30,6 +31,7 @@ class MediaListenerService : NotificationListenerService() {
         // 两个状态都置位：NotificationAccess 供「是否要请求重绑」判断，
         // MediaSessionsState 供 UI 文案区分「没在播放」与「读不到信息」。
         NotificationAccess.markConnected()
+        Q4CallNotifications.connected(this)
         MediaSessionsState.accessGranted = true
         try {
             manager.addOnActiveSessionsChangedListener(
@@ -48,8 +50,17 @@ class MediaListenerService : NotificationListenerService() {
         }
     }
 
+    override fun onNotificationPosted(sbn: StatusBarNotification) {
+        Q4CallNotifications.posted(this, sbn)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        Q4CallNotifications.removed(this, sbn)
+    }
+
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        Q4CallNotifications.disconnected(this)
         MediaSessionsState.accessGranted = false
         NotificationAccess.markDisconnected()
         // 必须清空：否则卡片会保留断开前的歌名/播放状态，出现「正在播放 + 未在播放」
@@ -62,6 +73,7 @@ class MediaListenerService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        Q4CallNotifications.disconnected(this)
         NotificationAccess.markDisconnected()
         MediaSessionsState.accessGranted = false
         mainHandler.removeCallbacks(periodicRefresh)

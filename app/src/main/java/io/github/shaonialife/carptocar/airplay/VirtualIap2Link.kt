@@ -12,11 +12,14 @@ import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
 import io.github.shaonialife.carptocar.iap2.NowPlayingUpdates
+import io.github.shaonialife.carptocar.iap2.Q4PhoneSession
+import io.github.shaonialife.carptocar.iap2.Q4PhoneSource
 import io.github.shaonialife.carptocar.input.ConsumerKeys
 import io.github.shaonialife.carptocar.util.SessionTrace
 import java.security.SecureRandom
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Q4 的 Wi-Fi iAP2 链路。屏幕流 SETUP 成功后 [armMib3] 发一次 DETECT，
@@ -53,7 +56,8 @@ class VirtualIap2Link(
     private val pacer: Thread
     private val lock = Any()
     private val engine = Iap2LinkEngine()
-    private val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
+    private val parser = Iap2Csm.Parser(Iap2MessageIds::isIgnoredControlMessage)
+    private var phone: Q4PhoneSession? = null
     private var frameCount = 0
     private var started = false
     private val nowPlayingUpdates = NowPlayingUpdates()
@@ -145,11 +149,8 @@ class VirtualIap2Link(
         pacer = Thread(
             {
                 while (!closed && alive()) {
-                    try {
-                        Thread.sleep(200)
-                    } catch (_: InterruptedException) {
-                        return@Thread
-                    }
+                    // 通话或蜂窝状态变化时提前唤醒，不等下一次 200 ms 链路节拍。
+                    LockSupport.parkNanos(200_000_000L)
                     if (closed) return@Thread
                     synchronized(lock) {
                         if (closed) return@Thread
@@ -165,9 +166,19 @@ class VirtualIap2Link(
         }
     }
 
+    internal fun attachPhoneSource(source: Q4PhoneSource) {
+        synchronized(lock) {
+            phone = Q4PhoneSession(source, { LockSupport.unpark(pacer) }, ::sendPhoneLocked, log)
+        }
+    }
+
     override fun close() {
         closed = true
         pacer.interrupt()
+        synchronized(lock) {
+            phone?.close()
+            phone = null
+        }
     }
 
     /** 事件形态启动：服务端待命（收到 marker 回 marker，等车机 SYN）。 */
@@ -346,11 +357,14 @@ class VirtualIap2Link(
                 is Iap2LinkEngine.Event.FileTransfer -> artworkSender.response(event.bytes)
 
                 is Iap2LinkEngine.Event.Dead -> {
+                    phone?.close()
+                    phone = null
                     log("IAPLINK: 虚拟链路终止 - ${event.reason ?: "EOF"}")
                     return
                 }
             }
         }
+        phone?.flush()
         noteLinkStateLocked()
         // 先冲刷（回显必须先行送达对端），再启动 CSM；超时换档可能新排队帧，最后再冲一次
         flushOutputLocked()
@@ -418,6 +432,17 @@ class VirtualIap2Link(
         sendCsmLocked(Iap2MessageIds.START_IDENTIFICATION)
     }
 
+    private fun sendPhoneLocked(messageId: Int, body: ByteArray) {
+        // sendControl 对超出协商帧长的消息直接终止链路。通知文本长度不受 iAP2 限制。
+        val frameSize = Iap2LinkEngine.HEADER_BYTES + Iap2Csm.HEADER_BYTES + body.size + 1
+        val limit = engine.peerSynchronization?.maxLength ?: Iap2Csm.MAX_FRAME_BYTES
+        if (frameSize > limit) {
+            log("Q4 电话：跳过超长 0x${messageId.toString(16)} 帧 ${frameSize}B，协商上限 ${limit}B")
+            return
+        }
+        sendCsmLocked(messageId, body)
+    }
+
     /** 链路上的 CSM 发送（进入引擎 backlog，由引擎按发送窗口 flush）。 */
     private fun sendCsmLocked(
         messageId: Int,
@@ -430,7 +455,9 @@ class VirtualIap2Link(
             "IAPLINK: 隧道 tx 0x${messageId.toString(16)} " +
                 "(${Iap2MessageIds.nameOf(messageId)}) ${frame.size}B ok=$ok",
         )
-        SessionTrace.csm(SessionTrace.Dir.TX, "tunnel", messageId, body, if (ok) "" else "send-failed")
+        if (messageId != Iap2MessageIds.CALL_STATE_UPDATE && messageId != Iap2MessageIds.COMMUNICATIONS_UPDATE) {
+            SessionTrace.csm(SessionTrace.Dir.TX, "tunnel", messageId, body, if (ok) "" else "send-failed")
+        }
     }
 
     /** 直接投递完整 CSM 帧（Frida 抓的逐字节常量，勿重新编码）。 */
@@ -568,6 +595,9 @@ class VirtualIap2Link(
             ids.STOP_ROUTE_GUIDANCE_UPDATES -> {
                 log("IAPLINK: 0x5203 车机停止导航引导订阅")
             }
+
+            ids.START_CALL_STATE_UPDATES, ids.STOP_CALL_STATE_UPDATES,
+            ids.START_COMMUNICATIONS_UPDATES, ids.STOP_COMMUNICATIONS_UPDATES -> phone?.receive(frame)
 
             Iap2MessageIds.START_NOW_PLAYING_UPDATES -> {
                 artworkField = Iap2ArtworkSender.requestedField(frame.body)

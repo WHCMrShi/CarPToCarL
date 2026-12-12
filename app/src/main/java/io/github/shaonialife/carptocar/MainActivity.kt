@@ -939,6 +939,13 @@ class MainActivity : AppCompatActivity() {
         val checked = BooleanArray(options.size) { current.selected(options[it]) }
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("Q4 适配 · 下次连接生效")
+            .apply {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_PHONE_STATE) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    setNeutralButton("授权电话状态") { _, _ -> permissionGuide.open(phoneOnly = true) }
+                }
+            }
             .setMultiChoiceItems(options.map { it.label }.toTypedArray(), checked) { _, index, value ->
                 checked[index] = value
             }
