@@ -6,6 +6,8 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class VideoConfigStateTest {
     private val sps = byteArrayOf(0,0,0,1,0x67,66,0,30,1)
@@ -24,8 +26,8 @@ class VideoConfigStateTest {
         }
         override fun flush() { onFlush?.invoke() }
     }
-    private fun sender(out: Output): VideoSender {
-        val s = VideoSender("127.0.0.1", 5000, StreamFrameCipher.ChaCha(ByteArray(32)),1412,654,log={},uptimeMillis={1_000L})
+    private fun sender(out: Output, clock: () -> Long = { 1_000L }): VideoSender {
+        val s = VideoSender("127.0.0.1", 5000, StreamFrameCipher.ChaCha(ByteArray(32)),1412,654,log={},uptimeMillis=clock)
         val socket = object : java.net.Socket() { override fun getOutputStream() = out }
         VideoSender::class.java.getDeclaredField("socket").apply { isAccessible = true }.set(s,socket)
         assertTrue(s.startPassthrough())
@@ -37,6 +39,113 @@ class VideoConfigStateTest {
         VideoSender::class.java.getDeclaredMethod("sendConfigFromNals", List::class.java, java.io.OutputStream::class.java, String::class.java, Boolean::class.javaPrimitiveType)
             .apply { isAccessible = true }.invoke(s,AnnexBNals.split(bytes),out,"test",true)
     }
+    @Test fun missingPpsWithoutActiveConfigDoesNotDeliverOrReplaceTheIdleFrame() {
+        val out = Output()
+        var now = 1_000L
+        val s = sender(out) { now }
+        try {
+            assertFalse(s.submitSourceH264(sps + idr, true))
+            assertFalse(s.isVideoFlowing)
+            assertEquals(0, out.size())
+            assertEquals(0L, s.framesSentTotal)
+            assertNull(field(s, "lastIdrNals"))
+            assertTrue(s.submitSourceH264(sps + pps + idr, true))
+            val lastIdr = field(s, "lastIdrNals")
+            val size = out.size()
+            now += 100
+            val changed = sps.copyOf().also { it[it.lastIndex] = 2 }
+            assertFalse(s.submitSourceH264(changed + idr, true))
+            assertEquals(size, out.size())
+            assertEquals(1L, s.framesSentTotal)
+            assertEquals(1_000L, field(s, "lastFrameAtMs"))
+            assertTrue(s.isVideoFlowing)
+            assertSame(lastIdr, field(s, "lastIdrNals"))
+        } finally { s.stop() }
+    }
+
+    @Test fun configuredSenderAcceptsPFramesBareIdrsAndUnchangedSpsWithoutPps() {
+        val out = Output()
+        val s = sender(out)
+        try {
+            s.seedCsd(sps + pps)
+            assertTrue(s.submitSourceH264(idr, true))
+            assertTrue(s.submitSourceH264(byteArrayOf(0, 0, 0, 1, 0x61, 1), false))
+            assertTrue(s.submitSourceH264(sps + idr, true))
+            assertTrue(s.submitSourceH264(idr, true))
+            assertEquals(1, out.configs)
+            assertEquals(4L, s.framesSentTotal)
+        } finally { s.stop() }
+    }
+
+    @Test fun parameterSetsAloneCanChangeConfigWithoutBecomingAnIdlePicture() {
+        val out = Output()
+        val s = sender(out)
+        try {
+            assertTrue(s.submitSourceH264(sps + pps + idr, true))
+            val changed = sps.copyOf().also { it[it.lastIndex] = 2 }
+            assertFalse(s.submitSourceH264(changed + pps, true))
+            assertEquals(2, out.configs)
+            assertEquals(1L, s.framesSentTotal)
+            assertNull(field(s, "lastIdrNals"))
+            assertTrue(s.submitSourceH264(idr, true))
+            assertEquals(2L, s.framesSentTotal)
+        } finally { s.stop() }
+    }
+
+    @Test fun queuedIdrWithoutConfigNeverCallsDelivered() {
+        val s = sender(Output())
+        val complete = sps + pps + idr
+        val written = CountDownLatch(1)
+        val sizes = mutableListOf<Int>()
+        val delivered: (Int) -> Unit = { size ->
+            sizes += size
+            if (size == complete.size) written.countDown()
+        }
+        try {
+            assertTrue(s.enqueueSourceH264(sps + idr, 0, delivered))
+            assertTrue(s.enqueueSourceH264(complete, 1, delivered))
+            assertTrue(written.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf(complete.size), sizes)
+            assertEquals(1L, s.framesSentTotal)
+        } finally { s.stop() }
+    }
+
+    @Test fun retiringDuringFrameFlushCountsTheWriteButRejectsSourceDelivery() {
+        val out = Output()
+        val s = sender(out)
+        try {
+            assertTrue(s.submitSourceH264(sps + pps + idr, true))
+            val lastIdr = field(s, "lastIdrNals")
+            out.onFlush = { out.onFlush = null; s.onSourceRestart("during-frame") }
+            assertFalse(s.submitSourceH264(idr, true))
+            assertEquals(2L, s.framesSentTotal)
+            assertSame(lastIdr, field(s, "lastIdrNals"))
+            assertTrue(s.submitSourceH264(sps + pps + idr, true))
+        } finally { s.stop() }
+    }
+
+    @Test fun idleResendCountsWrittenNoticeButNotASkipAfterRestart() {
+        val out = Output()
+        var now = 1_000L
+        val s = sender(out) { now }
+        val resend = VideoSender::class.java.getDeclaredMethod("maybeResendIdleFrame", java.io.OutputStream::class.java)
+            .apply { isAccessible = true }
+        try {
+            synchronized(requireNotNull(field(s, "submissionLock"))) {
+                assertTrue(s.pushNotice(listOf("waiting")) { _, _, _ -> NoticeFrameEncoder.NoticeFrame(sps + pps, idr) })
+                assertNull(field(s, "cachedCsd"))
+                now += 1_100
+                resend.invoke(s, out)
+                assertEquals(1L, field(s, "idleResendCount"))
+                s.onSourceRestart("new-source")
+                now += 1_100
+                resend.invoke(s, out)
+                assertEquals(1L, field(s, "idleResendCount"))
+                assertEquals(2L, s.framesSentTotal)
+            }
+        } finally { s.stop() }
+    }
+
     @Test fun repeatedIdenticalParameterSetsOnlyWriteOneConfig() {
         val out = Output(); val s = sender(out)
         try {

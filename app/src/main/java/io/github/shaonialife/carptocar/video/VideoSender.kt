@@ -145,7 +145,7 @@ class VideoSender(
         override fun flush() = stream.flush()
     }
 
-    private fun captureOutput(): java.io.OutputStream? {
+    private fun captureOutput(): OwnedOutput? {
         val owner = socket ?: return null
         return OwnedOutput(owner, owner.getOutputStream())
     }
@@ -601,7 +601,7 @@ class VideoSender(
                 val current = sourceQueue
                 if (running.get() && current?.isCurrent(frame) == true &&
                     q4Handover.isSourceCurrent(frame.sourceGeneration) &&
-                    submitH264Locked(frame.data, frame.idr, frame.timestamp, sourceFrame = true) &&
+                    submitH264Locked(frame.data, frame.idr, frame.timestamp, true, frame.sourceGeneration) &&
                     current.isCurrent(frame) && q4Handover.isSourceCurrent(frame.sourceGeneration)) {
                     sourceWritten(frame.sourceGeneration, frame.idr)
                     sourceDelivered?.invoke(frame.data.size)
@@ -657,7 +657,7 @@ class VideoSender(
         lastIdleResendAt = now
         suppressFrameLog = true
         try {
-            sendFrameFromNals(nals, true, output)
+            if (!sendFrameFromNals(nals, true, output)) return
             idleResendCount++
             if (idleResendCount == 1L || idleResendCount % 30L == 0L) {
                 log(
@@ -771,14 +771,14 @@ class VideoSender(
         return synchronized(submissionLock) {
             if (!q4Handover.isSourceCurrent(sourceGeneration)) return@synchronized false
             realSourceSeen.set(true)
-            if (splitAnnexB(data).any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }) {
+            val idr = splitAnnexB(data).any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }
+            if (idr) {
                 sourceKeyFrames.arrived(sourceGeneration)?.let {
                     log("KEYFRAME-DIAG: IDR_ARRIVED generation=$sourceGeneration elapsedMs=${uptimeMillis() - it.at}")
                 }
             }
-            val sent = submitH264Locked(data, keyFrame, sourceTimestampMs, sourceFrame = true)
-            if (sent) sourceWritten(sourceGeneration,
-                splitAnnexB(data).any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 })
+            val sent = submitH264Locked(data, keyFrame, sourceTimestampMs, true, sourceGeneration)
+            if (sent) sourceWritten(sourceGeneration, idr)
             sent
         }
     }
@@ -803,6 +803,7 @@ class VideoSender(
         keyFrame: Boolean,
         sourceTimestampMs: Long?,
         sourceFrame: Boolean = false,
+        sourceGeneration: Long = q4Handover.sourceGeneration(),
     ): Boolean {
         if (!running.get()) return false
         val output = try {
@@ -819,8 +820,15 @@ class VideoSender(
                 }
                 return false
             }
-            val hasSps = nalUnits.any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
-            val isIdr = nalUnits.any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }
+            var hasSps = false
+            var isIdr = false
+            var onlyParameters = true
+            for (i in nalUnits.indices) {
+                val type = nalUnits[i][0].toInt() and 0x1F
+                if (type == 7) hasSps = true
+                if (type == 5) isIdr = true
+                if (type != 7 && type != 8) onlyParameters = false
+            }
             if (sourceFrame && q4Handover.waiting()) {
                 // 提示帧的 config 不能证明真实源已配置；接管必须从真实 IDR 和其配置开始。
                 if (!isIdr) return false
@@ -861,23 +869,26 @@ class VideoSender(
             }
             if (!configSent) {
                 if (hasSps) {
-                    sendConfigFromNals(nalUnits, output, "当期帧自带SPS", cacheForSource = sourceFrame)
+                    if (!sendConfigFromNals(nalUnits, output, "当期帧自带SPS", cacheForSource = sourceFrame)) return false
                 } else {
                     // 新源的首个 IDR 没带 SPS/PPS：用上一轮缓存的 csd 兜底重发。
                     // 没这层兜底就是「configSent 永远 false → 每帧丢弃 → 永久黑屏」。
                     val csd = cachedCsd
                     if (csd != null) {
                         log("VIDEO: 新 IDR 未携带 SPS/PPS——用缓存 csd 重发 VideoConfig")
-                        sendConfigFromNals(csd, output, "缓存csd兜底", cacheForSource = sourceFrame)
+                        if (!sendConfigFromNals(csd, output, "缓存csd兜底", cacheForSource = sourceFrame)) return false
                     } else {
                         droppedBeforeConfig++
                         return false
                     }
                 }
             }
-            if (sourceFrame && q4Handover.waiting() && !configSent) return false
+            // 纯 SPS/PPS 可以更新解码配置，但不能当作画面交付。
+            if (onlyParameters || !q4Handover.isSourceCurrent(sourceGeneration)) return false
             val writeStartMs = uptimeMillis()
-            sendFrameFromNals(nalUnits, keyFrame, output)
+            if (!sendFrameFromNals(nalUnits, keyFrame, output)) return false
+            // 已写出的旧帧仍计入发送统计，不能刷新新源的交付时间或保活图像。
+            if (!running.get() || output.owner !== socket || !q4Handover.isSourceCurrent(sourceGeneration)) return false
             val writtenAtMs = uptimeMillis()
             // 写入耗时本身就是背压指标：socket 写不动时会直接阻塞在这里，
             // 而这条调用链跑在 CarLife 的读线程上，一卡就是一整条视频通路在卡。
@@ -895,7 +906,7 @@ class VideoSender(
             }
             deliveryGate.summaryIfDue(writtenAtMs)?.let { log(it.describe()) }
             lastFrameAtMs = writtenAtMs
-            if (keyFrame || nalUnits.any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }) {
+            if (keyFrame || isIdr) {
                 lastIdrNals = nalUnits.map { it.ownedCopy() }
             }
             true
@@ -1094,12 +1105,13 @@ class VideoSender(
         output: java.io.OutputStream,
         csdSource: String,
         cacheForSource: Boolean = false,
-    ) {
+    ): Boolean {
+        val generation = q4Handover.sourceGeneration()
         val sps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }?.copyBytes()
         val pps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }?.copyBytes()
         if (sps == null || pps == null) {
             log("VIDEO: csd 缺少 SPS/PPS（${nalUnits.size} 个 NAL），跳过 config")
-            return
+            return false
         }
         // Decode size and display viewport are independent.
         val canvas = canvasSize?.invoke()
@@ -1147,7 +1159,6 @@ class VideoSender(
         // 真车（Audi 4851）却黑屏（2026-10-19 用户日志）。
         val viewArea = (viewAreaSize?.invoke() ?: canvas)?.takeIf { it.first > 0 && it.second > 0 }
         val header = buildVideoConfigHeader(body.size, cfgWidth, cfgHeight, viewArea)
-        val generation = q4Handover.sourceGeneration()
         var committed = false
         writeStream("config", output) {
             // config 帧是明文，但同样不能插在别的帧中间（否则接收端按半帧解析）。
@@ -1168,7 +1179,7 @@ class VideoSender(
         }
         if (!committed) {
             log("VIDEO: ignored config completion for retired source/output")
-            return
+            return false
         }
         log(
             "VIDEO: ✓ VideoConfig 已发送 avcC=${body.size}B（SPS ${sps.size}B/PPS ${pps.size}B，" +
@@ -1177,6 +1188,7 @@ class VideoSender(
                     .format(header[6].toInt() and 0xFF) +
                 "\n  ↳ 头部前 48 字节=" + header.take(48).joinToString(" ") { "%02x".format(it) },
         )
+        return true
     }
 
     /**
@@ -1325,12 +1337,12 @@ class VideoSender(
         nalUnits: List<NalSlice>,
         keyFrame: Boolean,
         output: java.io.OutputStream,
-    ) {
+    ): Boolean {
         if (!configSent) {
             log("VIDEO: 丢弃一帧（config 尚未发送）")
-            return
+            return false
         }
-        if (nalUnits.isEmpty()) return
+        if (nalUnits.isEmpty()) return false
         val size = AnnexBNals.avccSize(nalUnits)
 
         // 加密方式按会话的 et 选择（catplay ScreenFrameCodec）：
@@ -1361,6 +1373,7 @@ class VideoSender(
         if (!suppressFrameLog && (keyFrame || framesSent <= 3 || framesSent % 150 == 0L)) {
             log("VIDEO: 帧 #$framesSent ${size}B${if (keyFrame) " (key)" else ""} 已发送")
         }
+        return true
     }
 
     /** 128 字节消息头：u32LE body 长度、opcode、NTP 32.32 LE 时间戳，其余为零。 */
