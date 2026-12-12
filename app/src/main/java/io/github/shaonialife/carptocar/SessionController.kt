@@ -3149,8 +3149,15 @@ object SessionController {
      *
      * 注意只在「确实起过音频」时归因；纯视频会话结束不做任何记忆改写。
      */
-    private fun attributeAudioTeardown() {
+    private fun attributeAudioTeardown(videoKeyRetired: Boolean) {
         val profile = activeAudioProfile ?: return
+        if (videoKeyRetired) {
+            activeAudioProfile = null
+            activeAudioStartedAt = 0L
+            activeAudioHadInput = false
+            appendLog("AUDIO: 视频需要新流密钥，本轮不改变音频档位记忆")
+            return
+        }
         val startedAt = activeAudioStartedAt
         val identity = activeAudioReceiverKey
         // 冻结过就别怪音频档（2026-11-06 实车）：冻结期间不送帧、不回 keepAlive，车机按超时
@@ -4715,7 +4722,7 @@ object SessionController {
                                                 }
                                                 // 音频拆链归因：起过音频却很快被拆 → 记下该档位
                                                 // 不兼容，下次连接自动换档（见 attributeAudioTeardown）。
-                                                attributeAudioTeardown()
+                                                attributeAudioTeardown(ended.endedForKeyChange)
                                             },
                                         )
                                     // 先连端口（车机看门狗），编码器等 RECORD 后再启动
@@ -4847,6 +4854,8 @@ object SessionController {
                                         // 于是「已回放画面」不会被误判成「没有 CarLife 画面」。
                                         videoSessionFrameBase = CarLifeHijack.framesDelivered
                                         CarLifeHijack.attach(target) { line -> appendLog(line) }
+                                        // 缓存回放也可能在第一帧写入时终止该流，不能重新打开暗幕和音频。
+                                        if (target.endedForKeyChange) return@run
                                         ScreenDimmer.setSessionActive(true)
                                     } else {
                                         appendLog("MODE: 数据端口未就绪，直通启动失败")

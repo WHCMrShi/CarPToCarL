@@ -99,7 +99,7 @@ class VideoSender(
      * 8s 后 视频通道恢复超时 → 整轮会话关闭`，几乎每次都紧跟在空闲重发之后
      * （如 18:24:58.887 重发 IDR → 18:24:58.912 Connection reset）。
      *
-     * 锁的范围必须包含「构造头 + 加密 + 写字节 + frameCounter 自增」：
+     * 锁的范围必须包含「构造头 + 消耗 nonce + 加密 + 写字节」：
      * 只锁写字节仍会让加密时的计数器与落地顺序错位，接收端按到达顺序解密同样失败。
      */
     private val writeLock = Any()
@@ -211,7 +211,10 @@ class VideoSender(
      * `attributeAudioTeardown` 会重复记账，日志也会重复成两条）。
      */
     private val ended = AtomicBoolean(false)
-    private var frameCounter = 0L
+    /** 视频密钥无法安全续用而终止，不能归因为音频档位不兼容。 */
+    @Volatile
+    internal var endedForKeyChange = false
+        private set
 
     /**
      * VideoConfig 是否已发出。
@@ -342,12 +345,16 @@ class VideoSender(
     fun openDataPort(): Boolean {
         val existing = socket
         if (existing != null && !existing.isClosed) return true
+        if (synchronized(writeLock) { frameWorkspace.nextNonce != 0L }) {
+            log("CONNECT-DIAG: video data port requires a new screen stream key")
+            return false
+        }
         return try {
             val client = Socket()
             client.connect(InetSocketAddress(host, dataPort), 5_000)
             client.tcpNoDelay = true
             // 视频口是单向长写：对端静默消失时写窗口会一直「写成功」直到内核缓冲填满，
-            // keepalive 让断链在 ~19s 内可见（进而触发 [reconnectDataPort] 的 8s 窗口补救）
+            // keepalive 让断链在 ~19s 内可见。
             TcpLiveness.configure(client, "视频数据口", log)
             socket = client
             log("VIDEO: 数据端口已连通 $host:$dataPort（等 RECORD 后启动编码器）")
@@ -359,17 +366,8 @@ class VideoSender(
     }
 
     /**
-     * 视频通道被接收端重置后重新拉起数据端口。
-     *
-     * 接收端的处理流程是「检测到解密失败 → 丢掉旧通道 → 重新监听同一端口 →
-     * 等手机连回来新通道（8s 内）→ 超时就关掉整轮会话」
-     * （WinPlay 1.2.4 日志：`视频帧认证失败 → 视频通道正在重新连接 → 视频通道恢复超时`）。
-     * 旧实现收到 reset 直接 [stop]，等于放弃这 8 秒窗口，于是每次解密失败都升级成
-     * 「整轮会话断开、要重新点启动连接」。
-     *
-     * 新通道视作新流：接收端会重建解密状态，计数器从 0 起算（AirPlay 视频帧的 AEAD
-     * nonce 不随包传输，双方只能各自按「本流第几帧」推算），所以这里必须把
-     * [frameCounter] 归零并重发 VideoConfig，否则重连后每一帧都会校验失败。
+     * 局部重拨只换 TCP，拿不到新密钥。ChaCha 已经密封过帧时，不能把 nonce 归零，
+     * 也无法确认对端在半帧写失败后能续计。此时交给现有终止路径，不尝试局部重拨。
      */
     private fun reconnectDataPort(): Boolean {
         if (!recoveryOwner.compareAndSet(false, true)) return true
@@ -379,10 +377,12 @@ class VideoSender(
             runCatching { socket?.close() }
             socket = null
             synchronized(writeLock) {
+                if (frameWorkspace.nextNonce != 0L) {
+                    endedForKeyChange = true
+                    return false
+                }
                 configSent = false
-                frameCounter = 0L
                 lastIdrNals = null
-                // 新通道 = 接收端重建解密与解码状态：同样要等一个 IDR 再喂帧。
                 beginAwaitingKeyFrame()
             }
             var attempt = 0
@@ -414,10 +414,13 @@ class VideoSender(
     }
 
     private val recoveryOwner = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val failurePolicy = StreamFailurePolicy(::reconnectDataPort) { reason ->
-        log("CONNECT-DIAG: video terminal reason=$reason after bounded data-port recovery")
-        stop()
-        endOnce()
+    private val failurePolicy = StreamFailurePolicy(::reconnectDataPort) { stage ->
+        if (running.get()) {
+            val reason = if (endedForKeyChange) "new-stream-key-required" else "data-port-recovery-exhausted"
+            log("CONNECT-DIAG: video terminal reason=$reason stage=$stage")
+            stop()
+            endOnce()
+        }
     }
 
     /**
@@ -633,8 +636,8 @@ class VideoSender(
                 return
             } catch (error: Exception) {
                 if (!running.get()) return
-                log("VIDEO: transient keepAlive write failure - ${error.message}; recovering data port")
-                if (!failurePolicy.failed("keepalive-recovery-exhausted")) return
+                log("VIDEO: keepAlive write failure - ${error.message}")
+                if (!failurePolicy.failed("keepalive-write")) return
             }
         }
     }
@@ -667,6 +670,7 @@ class VideoSender(
             }
         } catch (error: Exception) {
             log("VIDEO: 空闲保活重发失败 - ${error.message}")
+            if (frameCipher is StreamFrameCipher.ChaCha) throw error
         } finally {
             suppressFrameLog = false
         }
@@ -689,9 +693,7 @@ class VideoSender(
      *
      * 所以这里清配置态、丢掉旧 IDR、并在新 IDR 到来前拒收 P 帧。
      *
-     * ⚠️ **`frameCounter` 绝不能归零**：仍是同一条 AirPlay 视频流、同一把 key，
-     * 计数器归零 = ChaCha/AES 的 nonce 复用，车机侧 AEAD 校验必然失败，
-     * 表现就是「重连后一帧都过不去」。只有换整轮会话（新 SETUP）才允许归零。
+     * 换源仍使用同一个屏幕流，沿用原工作区的 ChaCha 计数或 AES 密钥流。
      */
     fun onSourceRestart(reason: String) {
         // 先使旧票据和在途帧失效，不能等阻塞写释放 submissionLock 后才作废。
@@ -901,7 +903,7 @@ class VideoSender(
             if (verdict.resync) {
                 log("VIDEO: ⚠ ${verdict.reason}")
                 // 跳到下一个 IDR：丢弃此后的 P 帧直到新 IDR 到达（≤1 个 GOP，引擎配的是 1s）。
-                // 不复位 frameCounter——nonce 复用会让车机整轮 AEAD 校验失败。
+                // 重新等待 IDR 不改变屏幕流的加密状态。
                 beginAwaitingKeyFrame()
             }
             deliveryGate.summaryIfDue(writtenAtMs)?.let { log(it.describe()) }
@@ -912,9 +914,7 @@ class VideoSender(
             true
         } catch (error: Exception) {
             log("VIDEO: 直通送帧失败 - ${error.message}")
-            // 先试着在接收端的 8s 恢复窗口内重连视频通道；连不回来才认输复位，
-            // 让下一轮 0x4301 重新起会话。
-            failurePolicy.failed("frame-write-recovery-exhausted")
+            if (running.get()) failurePolicy.failed("frame-write")
             false
         }
     }
@@ -1358,9 +1358,8 @@ class VideoSender(
                     if (frameCipher is StreamFrameCipher.ChaCha) size + TAG_SIZE else size,
                 )
             val sealStarted = System.nanoTime()
-            val wire = frameWorkspace.seal(nalUnits, header, frameCounter)
+            val wire = frameWorkspace.seal(nalUnits, header)
             stageSealNs = System.nanoTime() - sealStarted
-            frameCounter++
             val sendStarted = System.nanoTime()
             try {
                 output.write(wire, 0, frameWorkspace.size)

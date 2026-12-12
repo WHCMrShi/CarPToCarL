@@ -95,15 +95,16 @@ class VideoFrameWorkspaceTest {
     }
 
     @Test
-    fun chaChaMatchesOldWireAcrossGrowthShrinkSourceRestartAndChannelReset() {
+    fun chaChaMatchesOldWireAcrossGrowthAndShrinkWithMonotonicNonces() {
         val workspace = VideoFrameWorkspace(StreamFrameCipher.ChaCha(key), null)
         var previous: ByteArray? = null
-        for ((counter, size) in listOf(0L to 20, 1L to 70_000, 2L to 2, 3L to 20, 0L to 20)) {
+        for ((counter, size) in listOf(0L to 20, 1L to 70_000, 2L to 2, 3L to 20, 4L to 20)) {
             val input = annex(size)
             val unchanged = input.copyOf()
             val plain = packed(legacySplit(input))
             val head = header(plain.size + 16)
-            val wire = workspace.seal(AnnexBNals.split(input), head, counter)
+            val wire = workspace.seal(AnnexBNals.split(input), head)
+            assertEquals(counter + 1, workspace.nextNonce)
             assertEquals(head.size + plain.size + 16, workspace.size)
             assertArrayEquals(
                 head + AirPlayCrypto.chachaSeal(key, AirPlayCrypto.nonce64(counter), plain, head),
@@ -114,7 +115,7 @@ class VideoFrameWorkspaceTest {
                 AirPlayCrypto.chachaOpen(key, AirPlayCrypto.nonce64(counter), wire.copyOfRange(128, workspace.size), head),
             )
             assertArrayEquals(unchanged, input)
-            if (counter >= 2 || (counter == 0L && previous != null)) assertSame(previous, wire)
+            if (counter >= 2) assertSame(previous, wire)
             previous = wire
         }
     }
@@ -125,12 +126,13 @@ class VideoFrameWorkspaceTest {
         val iv = ByteArray(16) { (it * 3).toByte() }
         val workspace = VideoFrameWorkspace(StreamFrameCipher.AesCtr(aesKey, iv), AirPlayCrypto.Aes128CtrStream(aesKey, iv))
         val reference = AirPlayCrypto.Aes128CtrStream(aesKey, iv)
-        for ((counter, size) in listOf(0L to 1, 1L to 4096, 2L to 3, 0L to 51)) {
+        for (size in listOf(1, 4096, 3, 51)) {
             val source = annex(size)
             val plain = packed(legacySplit(source))
             val expected = plain.copyOf().also { reference.applyKeystream(it) }
             val head = header(plain.size)
-            val wire = workspace.seal(AnnexBNals.split(source), head, counter)
+            val wire = workspace.seal(AnnexBNals.split(source), head)
+            assertEquals(0L, workspace.nextNonce)
             assertArrayEquals(head + expected, wire.copyOf(workspace.size))
         }
     }
@@ -142,9 +144,9 @@ class VideoFrameWorkspaceTest {
         val expected = slices.map { it.copyBytes() }
         input.fill(0)
         val workspace = VideoFrameWorkspace(StreamFrameCipher.ChaCha(key), null)
-        repeat(3) { i ->
+        repeat(3) {
             val head = header(AnnexBNals.avccSize(slices) + 16)
-            workspace.seal(slices, head, i.toLong())
+            workspace.seal(slices, head)
             assertArrayEquals(expected.single(), slices.single().copyBytes())
         }
         val sender = VideoSender("127.0.0.1", 5000, StreamFrameCipher.ChaCha(key), 1412, 654, log = {})
@@ -165,19 +167,19 @@ class VideoFrameWorkspaceTest {
     fun largeFrameRemainsSupportedWithoutPinningOversizedWorkspace() {
         val workspace = VideoFrameWorkspace(StreamFrameCipher.ChaCha(key), null)
         val small = AnnexBNals.split(annex(16))
-        val retained = workspace.seal(small, header(AnnexBNals.avccSize(small) + 16), 0)
+        val retained = workspace.seal(small, header(AnnexBNals.avccSize(small) + 16))
         val large = AnnexBNals.split(annex(8 * 1024 * 1024 + 1))
-        val encrypted = workspace.seal(large, header(AnnexBNals.avccSize(large) + 16), 1)
+        val encrypted = workspace.seal(large, header(AnnexBNals.avccSize(large) + 16))
         assertEquals(AnnexBNals.avccSize(large) + 144, workspace.size)
         assertEquals(workspace.size, encrypted.size)
-        assertSame(retained, workspace.seal(small, header(AnnexBNals.avccSize(small) + 16), 2))
+        assertSame(retained, workspace.seal(small, header(AnnexBNals.avccSize(small) + 16)))
     }
 
     @Test fun productionWriterRejectsCapturedOutputFromRetiredSocket() {
         val sender = VideoSender("127.0.0.1", 5000, StreamFrameCipher.ChaCha(key), 1412, 654, log = {})
         val ownerField = VideoSender::class.java.getDeclaredField("socket").apply { isAccessible = true }
         val config = VideoSender::class.java.getDeclaredField("configSent").apply { isAccessible = true }
-        val counter = VideoSender::class.java.getDeclaredField("frameCounter").apply { isAccessible = true }
+        val workspace = VideoSender::class.java.getDeclaredField("frameWorkspace").apply { isAccessible = true }
         val capture = VideoSender::class.java.getDeclaredMethod("captureOutput").apply { isAccessible = true }
         val send = VideoSender::class.java.getDeclaredMethod("sendFrameFromNals", List::class.java,
             Boolean::class.javaPrimitiveType, java.io.OutputStream::class.java).apply { isAccessible = true }
@@ -197,7 +199,7 @@ class VideoFrameWorkspaceTest {
                 assertTrue(error.cause is java.io.IOException)
             }
             assertEquals(0, bytes.size())
-            assertEquals(0L, counter.getLong(sender))
+            assertEquals(0L, (workspace.get(sender) as VideoFrameWorkspace).nextNonce)
         }
     }
 

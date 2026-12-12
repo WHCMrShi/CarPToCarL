@@ -15,6 +15,9 @@ internal class VideoFrameWorkspace(
     private var wire = ByteArray(0)
     private val key = (mode as? StreamFrameCipher.ChaCha)?.let { KeyParameter(it.key) }
     private val nonce = ByteArray(12)
+    // 计数属于这把屏幕流密钥，不能由 TCP 连接或 CarLife 源重置。AES 使用独立的连续密钥流。
+    var nextNonce = 0L
+        private set
     var size: Int = 0
         private set
 
@@ -24,7 +27,7 @@ internal class VideoFrameWorkspace(
         return capacity
     }
 
-    fun seal(units: List<NalSlice>, header: ByteArray, counter: Long): ByteArray {
+    fun seal(units: List<NalSlice>, header: ByteArray): ByteArray {
         require(header.size == 128)
         val bodySize = AnnexBNals.avccSize(units)
         val tag = if (mode is StreamFrameCipher.ChaCha) 16 else 0
@@ -43,8 +46,9 @@ internal class VideoFrameWorkspace(
                     plain
                 }
                 AnnexBNals.pack(units, input, 0)
+                // 封装开始即消耗，后续 write/flush 失败也不能回退。
+                val counter = nextNonce++
                 for (i in 0..7) nonce[4 + i] = (counter ushr (8 * i)).toByte()
-                // 保留原来的逐帧 cipher 初始化；通道重连计数归零无需增加隐藏状态。
                 val cipher = ChaCha20Poly1305()
                 cipher.init(true, AEADParameters(requireNotNull(key), 128, nonce))
                 cipher.processAADBytes(header, 0, header.size)
