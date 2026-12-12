@@ -114,8 +114,8 @@ class Q4ScreenHandoverVideoTest {
             assertTrue(sender.submitSourceH264(csd + idr, true))
             assertEquals(1, events.size)
             assertEquals(2L, sender.framesSentTotal)
-            val field = VideoSender::class.java.getDeclaredField("frameWorkspace").apply { isAccessible = true }
-            assertEquals(2L, (field.get(sender) as VideoFrameWorkspace).nextNonce)
+            val field = VideoSender::class.java.getDeclaredField("frameCounter").apply { isAccessible = true }
+            assertEquals(2L, field.getLong(sender))
         } finally { sender.stop() }
     }
     @Test fun asynchronousQueueAdmissionIsNotDeliveryAndRecoveryWaitsForCompletedWrite() {

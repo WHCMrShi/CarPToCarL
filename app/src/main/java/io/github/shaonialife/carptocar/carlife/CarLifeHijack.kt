@@ -621,8 +621,6 @@ object CarLifeHijack {
                     },
             )
         }
-        // 回放中写失败可能已同步触发 onEnded，不能把已终止的发送器重新挂回去。
-        if (!running.get() || !videoSender.isRunning || !projectionOwner.isCurrent(videoSender)) return
         // 回放完成后才开放实时通路，防止实时新帧先于缓存旧帧写入。
         sender = videoSender
         videoSender.sourceKeyFrameRequest = { _, current, complete ->
@@ -637,6 +635,7 @@ object CarLifeHijack {
                 } != null
             }
         }
+        if (!running.get() || !videoSender.isRunning || !projectionOwner.isCurrent(videoSender)) return
         startFirstFrameWatchdog(videoSender)
         val checkedAt = android.os.SystemClock.uptimeMillis()
         val sourceAt = lastSourceFrameAt
