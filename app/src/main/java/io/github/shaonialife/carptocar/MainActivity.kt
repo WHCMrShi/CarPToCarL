@@ -715,8 +715,7 @@ class MainActivity : AppCompatActivity() {
         VirtualLauncher.logSink = { line -> log(line) }
         CarInputClient.logSink = { line -> log(line) }
 
-        // 启动即开始守候 CarLife 端口 —— 车机画面的唯一来源（隐形屏已按用户要求移除）。
-        // **不自动拉起 CarLife+**：由用户手动打开它并点「无线连接」，端口一开即接管。
+        // 界面初始化只守候。通过连接前置检查后，SessionController 才会按需请求打开车联。
         if (CarLifeHijack.isEnabled(this)) {
             mainHandler.postDelayed(
                 {

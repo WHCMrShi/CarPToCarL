@@ -4654,8 +4654,8 @@ object SessionController {
                                         } else {
                                             null
                                         }
-                                    // 自动建立新一轮 CarPlay 时重新接管；真实断连后不保持后台 HU。
-                                    if (hijackMode) context?.let { CarLifeHijack.prewarm(it, ::appendLog) }
+                                    // 断线重连时重新接管，已取消或被替换的 SETUP 不能再拉起车联。
+                                    if (hijackMode && !mutate { CarLifeHijack.prewarm(context, ::appendLog) }) return@run
                                     videoSender =
                                         VideoSender(
                                             host = host,

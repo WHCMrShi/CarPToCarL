@@ -10,22 +10,8 @@ import io.github.shaonialife.carptocar.video.VideoSender
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 「本地劫持原生 CarLife」总控 —— **可选**的增强画面来源。
- *
- * 2026-10-24 产品方向变更：默认画面来源回归 **CarPToCarL 自绘桌面**（CarPToCarL 自己扮演
- * 「CarLife+ 发送端」的内容角色，协议仍是 CarPlay/AirPlay，见 SessionController
- * 的自绘分支）。本模块降级为 opt-in：只有用户在设置里打开「本地 CarLife 劫持」
- * 才会守候 7240 并接管原生 CarLife+ 码流。
- *
- * 开启后的行为不变（劫持**先于**车机会话启动）：
- *
- * ```
- * 打开 App → prewarm()：只起一个「守候线程」，**不拉起 CarLife+**
- * 你手动打开 CarLife+ 点「无线连接」→ 7240 开始监听
- *          → 守候线程发现端口 → 冒充车机连上去 → 收到 H.264 并缓存最近一个 GOP
- * 点「连接车机」→ 会话 RECORD → startPassthrough() → attach()：把缓存 GOP 灌进去
- *          → 之后每帧实时直通（不重编码）
- * ```
+ * Q4 本机 CarLife 接管。界面启动时先守候，连接车机时按需打开厂商车联。
+ * CarLife 先就绪时缓存最近一个 GOP，CarPlay 先就绪时等源上线后直通。
  */
 object CarLifeHijack {
 
@@ -475,25 +461,22 @@ object CarLifeHijack {
     @Suppress("UNUSED_PARAMETER")
     fun isEnabled(context: Context): Boolean = true
 
-    /**
-     * 开始守候本机 CarLife+（**不拉起任何应用**，也不需要视频会话）。
-     *
-     * 只在后台轮询 7240：用户自己进 CarLife+ 点「无线连接」后端口一开就被接管。
-     * 可在 App 启动时调用；重复调用安全（已在跑直接返回 true）。
-     * 成功只代表「守候线程已启动」，真正连上后 [isStreaming] 才变 true。
-     */
     private var startupPrewarmAllowed = true
+    private var launchGate = CarLifeLaunchGate()
 
-    /** App 延迟初始化不应覆盖用户稍早的最终断开；显式启动仍走 prewarm。 */
+    /** 界面初始化只守候，且不能覆盖用户稍早的最终断开。 */
     @Synchronized
     fun prewarmFromStartup(context: Context, log: (String) -> Unit): Boolean =
-        startupPrewarmAllowed && prewarm(context, log)
+        startupPrewarmAllowed && startWorker(context, log)
 
+    /** 启动连接和断线后的屏幕 SETUP 共用这一入口，包括守候线程已在运行的情况。 */
     @Synchronized
-    fun prewarm(
-        context: Context,
-        log: (String) -> Unit,
-    ): Boolean {
+    fun prewarm(context: Context, log: (String) -> Unit): Boolean {
+        launchGate.request(isActive)
+        return startWorker(context, log)
+    }
+
+    private fun startWorker(context: Context, log: (String) -> Unit): Boolean {
         if (running.get()) return true
         zeroFrameRecovery.reset()
         running.set(true)
@@ -502,7 +485,8 @@ object CarLifeHijack {
         artworkRepository = io.github.shaonialife.carptocar.media.ArtworkRepository(log = log).also { scope.own(it) }
         mediaArtworkEncodingCache = io.github.shaonialife.carptocar.media.ArtworkEncodingCache()
         logSink = log
-        appContext = context.applicationContext
+        val app = context.applicationContext
+        appContext = app
         // Q4 固定预置优先于旧缓存，避免升级后沿用此前的 720p 或其他车辆尺寸。
         initialCanvasW = CarCanvasMemory.DEFAULT.first
         initialCanvasH = CarCanvasMemory.DEFAULT.second
@@ -547,7 +531,7 @@ object CarLifeHijack {
             ?.takeIf { it.isNotEmpty() }
             ?: CarLifeProtocol.FRAME_RATE_PROBE_IDS
 
-        worker = scope.start("carlife-hijack") { workerLoop(scope) }
+        worker = scope.start("carlife-hijack") { workerLoop(scope, app) }
         startStallWatchdog(scope)
         return true
     }
@@ -745,6 +729,7 @@ object CarLifeHijack {
         startupPrewarmAllowed = false
         running.set(false)
         warmScope.close()
+        launchGate = CarLifeLaunchGate()
         artworkRepository = null
         mediaArtworkEncodingCache = null
         mediaArtwork = null
@@ -781,15 +766,14 @@ object CarLifeHijack {
 
     @Volatile private var warmScope = ConnectionResources()
 
-    private fun workerLoop(scope: ConnectionResources) {
+    private fun workerLoop(scope: ConnectionResources, app: Context) {
         var announcedWait = false
         var failedHandshakes = 0
         while (running.get() && !scope.isClosed) {
             // A successful control connection is the real session, never a throwaway probe.
-            // Engine launch still requires the user to enter CarLife+ wireless connection.
             if (!announcedWait) {
                 announcedWait = true
-                logSink?.invoke("CARLIFE: 等待本机引擎；请打开 CarLife+ 的无线连接（接管线程不会主动启动应用）")
+                logSink?.invoke("CARLIFE: 等待本机车联引擎监听 7240")
             }
             val sink: CarLifeAudioSink
             val naviSink: CarLifeAudioSink
@@ -894,8 +878,16 @@ object CarLifeHijack {
             } else if (hu.controlConnected) {
                 failedHandshakes++
             }
-            val adopted = connected && synchronized(this) {
-                if (!running.get() || scope.isClosed || !hu.isRunning) false
+            val adopted = synchronized(this) {
+                if (!running.get() || scope.isClosed) return@synchronized false
+                // 用本次真实的 7240 连接结果决定，其他通道或协议握手失败不重新打开车联。
+                if (launchGate.takeIfNeeded(hu.controlConnected)) {
+                    app.mainExecutor.execute {
+                        if (scope.isClosed || SessionController.connectCancelled || isActive) return@execute
+                        CarLifeLauncher.open(app, SessionController::appendLog)
+                    }
+                }
+                if (!connected || !hu.isRunning) false
                 else {
                     resetTouchState()
                     activeSourceEvidence?.retire()
