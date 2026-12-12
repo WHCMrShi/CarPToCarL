@@ -1,6 +1,6 @@
 # Q4 P3873 仪表电话页为何没有 CarPlay 通话记录
 
-2026-12-12，复核回退前的 `df2bbe393512`、手机保留的 12 月 10 日车测导出和用户提供的 P3873 固件。当前应用源码为 `603969943366`。本次只读调查，没有恢复权限、改应用或重新车测。
+2026-12-12，复核回退前的 `df2bbe393512`、手机保留的 12 月 10 日车测导出和用户提供的 P3873 固件。调查时应用源码为 `603969943366`。随后在 `9549afa2221f` 恢复了实时通话和蜂窝状态，保留最近通话和收藏的回退。见[新包实现与验证边界](#新包实现与验证边界)。
 
 ## 结论
 
@@ -38,7 +38,7 @@
 - [11 月 5 日](vehicle-tests/2026-11-05-q4/CarPToCarL-log-20261105-172752.redacted.txt#L368)和[11 月 9 日](vehicle-tests/2026-11-09-q4-003324/events.sanitized.log#L561)的两份导出合计 12 次列表回复都是 28 B。当时基线 `bcef70f` 的 `VirtualIap2Link.kt` 第 676–685 行只构造空表。
 - `274b327`（11 月 20 日晚）加入非空列表。回退前 `df2bbe393512` 的蓝牙 `Iap2SenderSession.answerSubscription` 对列表回空表。Wi-Fi `VirtualIap2Link.answerPhoneListLocked` 在车机匹配、开关启用且有相应权限时后台读取。`AndroidPhoneLists` 只查询允许展示的来电、去电、未接和星标号码。`PhoneListUpdate.encode` 在一条控制消息的预算内交替装入两类条目。它没有完整实现组合记录、地址簿 ID 和多包同步。
 - [12 月 10 日原始导出复算](vehicle-tests/2026-12-10-q4-reconnect/analysis.md#12-月-12-日补查电话消息)推翻了“回退前也只发空表”的解释。两种启动顺序均有 2,010 B 的 `0x4171`。在该版 `Iap2LinkEngine` 中，`sendControl` 接受入队，`drainSendWindow` 取队首并递增发送序号，`sendFileTransfer` 拒绝越过待发控制消息，`handleAcknowledgement` 更新共享确认位置。四次入队之后都观察到后续封面帧的链路确认，有力支持列表也已通过链路层。缺少逐条内容和车机业务层日志，无法证明两类都非空、每条都解码成功。
-- 12 月 11 日 `1f38ff1` 删除同步和权限，`e36bc15` 静默跳过消息。当前 `Iap2MessageIds.isIgnoredControlMessage` 与 `Iap2CapabilityReport` 还会隐去这些消息的能力日志。新包没有这些日志不能证明车机停止订阅。
+- 12 月 11 日 `1f38ff1` 删除同步和权限，`e36bc15` 静默跳过消息。`603969943366` 的 `Iap2MessageIds.isIgnoredControlMessage` 与 `Iap2CapabilityReport` 还会隐去这些消息的能力日志。缺少这些日志不能证明车机停止订阅。
 
 ## 实时通话和蜂窝状态另有路径
 
@@ -49,6 +49,22 @@
 `TransformDsiCarplayToBl.callState` 读取状态、方向、姓名、远端标识和 UUID。`main` +3049100 的 `PhoneAsiService` 订阅 `smartphoneintegration.callState`，排除已断开的通话。`phone-fpk` +91736、+90814、+95900 的独立通话页优先显示姓名，其次号码。若要恢复此功能，先验证能否从手机取得可靠的通话标识、方向和状态变化。只改枚举或恢复旧列表代码均不足以解决。
 
 **蜂窝状态。** `0x4158` 经 `dio_manager` 的 `0x1efeb8` 调用 `updateTelephonyState`。Java 层 `TransformDsiCarplayToBl.telephonyState`、`RudiTelephonyStateImpl` 和 `TransformAsiToUnified.device` 均有实际处理。未发现仪表列表受 `InitiateCallAvailable` 控制的依据。不建议为显示历史而虚报拨号能力。
+
+## 新包实现与验证边界
+
+**实车请求。** 复查[12 月 10 日手机导出](vehicle-tests/2026-12-10-q4-reconnect/analysis.md#12-月-12-日补查电话消息)，三轮共六次 Wi-Fi iAP2 `0x4154`，正文均为 36 B，每次都点名参数 0、1、2、3、4、8、9、10、12。与 `dio_manager` 的 `0x270520–0x27056c` 和 `libesoiap2.so` 的 `0x55f50` 请求构造函数相符。两种启动顺序都能看到订阅。新包只在该隧道按订阅回复，收到 `0x4156` 或 `0x4159` 分别停止对应更新。蓝牙不另发副本。
+
+| 消息 | P3873 依据 | 手机端处理 |
+| --- | --- | --- |
+| `0x4155` 身份与状态 | 上文的标识检查与状态表。方向见 `dio_manager` 的 `0x2706c0`、`0x17c7a0`，服务类型见 `0x270cf8–0x270d24`、`0x358238` 和 `0x17c7f0` | 空闲不发虚构通话。来电发状态 2、方向 1，蜂窝通话服务类型为 1。首次上报时分配 UUID，后续更新和挂断沿用。挂断只发 UUID 和状态 0。没有会议分组来源，省略 9、10 |
+| `0x4155` 计时 | `libesoiap2.so` 的 `0x59358`、`0x59434` 解码参数 12。`dio_manager` 的 `0x270d30`、`0x270d40` 传递时间，`0x1f2658–0x1f2698` 检查状态，`0x252bb4–0x252bbc` 计算时间差 | 仅在进行中通知提供正向计时起点时，写入 8 字节大端 Unix 秒。没有计时器时不拿通知发布时间代替 |
+| `0x4158` 通讯状态 | `dio_manager.json` 第 124–146 行和 `libesoiap2.so` 的 `0x59690`。`dio_manager` 的 `0x2706e0`、`0x270710` 转换信号和注册状态，见 Java 层 `BlTelephonyState.RegistrationState` | 注册状态直接来自系统，本网 4、漫游 5。[Android 信号等级](https://developer.android.com/reference/android/telephony/CellSignalStrength#getLevel())保留 0–4。按订阅发送运营商、飞行模式及电话能力。省略不能持续确认的静音、通话数和语音信箱计数，不宣告 FaceTime 或车机通话控制能力 |
+
+**手机能提供的证据。** [Android 电话状态回调](https://developer.android.com/reference/android/telephony/TelephonyCallback.CallStateListener)跟随默认蜂窝订阅。[OFFHOOK](https://developer.android.com/reference/android/telephony/TelephonyManager#CALL_STATE_OFFHOOK) 可能是拨号、已接通或保持。来电振铃转为 OFFHOOK 时，先报连接中 3。系统或默认拨号器的[标准通话通知](https://developer.android.com/reference/android/app/Notification.CallStyle)同时标为进行中，才报状态 4。若拨号器不发该通知，来电可能停留在连接中，单独的 OFFHOOK 无法识别去电。其他应用的标准通话通知按通知标识跟踪。进行中是应用声明，无法证明对端已接听，也无法准确区分保持、呼叫等待或多路通话。
+
+姓名只取 [EXTRA_CALL_PERSON](https://developer.android.com/reference/android/app/Notification#EXTRA_CALL_PERSON) 中的显示名，号码只取明确的 `tel:` 地址。Android 14 起用 [EXTRA_CALL_TYPE](https://developer.android.com/reference/android/app/Notification#EXTRA_CALL_TYPE)，Android 12–13 用[模板规定的动作组合](https://developer.android.com/develop/ui/compose/notifications/call-style)区分来电和进行中，不执行通知动作。未申请通讯录或通话记录权限。未授权电话状态时跳过同步，投屏照常。未改音频路由或 PCM 参数。
+
+**本机验证。** `9549afa2221f` 通过 1,103 项单测，Lint 在现有基线下 0 错误、101 条警告。模拟链路覆盖重复订阅、同一 UUID 的挂断、独立停止订阅和超长帧。原有 `Iap2LinkEngine.sendControl` 对超出协商上限的帧会终止链路，电话消息在超长时只记录长度并跳过该帧。日志不写电话正文。尚未以真实通话验证这部手机的通知内容或仪表显示。
 
 ## 复核位置
 
