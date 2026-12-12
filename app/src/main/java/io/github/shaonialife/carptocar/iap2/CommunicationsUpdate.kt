@@ -25,9 +25,9 @@ internal data class CommunicationsUpdate(
 
         val state = registration
         if (cellular == true) {
-            // Android 0 也可能是未知。保留 0..4 原级，Q4 支持的第 5 格没有 Android 对应值。
+            // P3873 将 0 解释为无服务，已注册时把 Android 的 0..4 映射到 1..5。
             val bars = when (state) {
-                Registration.HOME, Registration.ROAMING -> signalLevel
+                Registration.HOME, Registration.ROAMING -> signalLevel?.plus(1)
                 Registration.UNKNOWN -> null
                 else -> 0
             }

@@ -41,12 +41,17 @@ class CommunicationsUpdateTest {
     }
 
     @Test
-    fun reportsAndroidLevelsWithoutTurningUnknownIntoOneBar() {
-        for (level in 0..4) {
-            val update = home.copy(signalLevel = level, registration = Registration.ROAMING)
-            assertArrayEquals(Iap2Csm.u8(0, level) + Iap2Csm.u8(1, 5), update.encode(setOf(0, 1)))
+    fun mapsRegisteredAndroidLevelsToOneThroughFiveBars() {
+        for (state in listOf(Registration.HOME, Registration.ROAMING)) {
+            val registered = home.copy(registration = state)
+            for (level in 0..4) {
+                assertArrayEquals(
+                    Iap2Csm.u8(0, level + 1) + Iap2Csm.u8(1, state.wire),
+                    registered.copy(signalLevel = level).encode(setOf(0, 1)),
+                )
+            }
+            assertTrue(registered.copy(signalLevel = null).encode(setOf(0)).isEmpty())
         }
-        assertTrue(home.copy(signalLevel = null).encode(setOf(0)).isEmpty())
     }
 
     @Test
@@ -57,6 +62,9 @@ class CommunicationsUpdateTest {
         assertArrayEquals(noService, home.copy(registration = Registration.NOT_REGISTERED).encode(requested))
         val searching = home.copy(registration = Registration.SEARCHING)
         assertArrayEquals(Iap2Csm.u8(0, 0) + Iap2Csm.u8(1, 2), searching.encode(setOf(0, 1)))
+        for (state in listOf(Registration.DENIED, Registration.EMERGENCY_ONLY)) {
+            assertArrayEquals(Iap2Csm.u8(0, 0), home.copy(registration = state).encode(setOf(0)))
+        }
     }
 
     @Test
