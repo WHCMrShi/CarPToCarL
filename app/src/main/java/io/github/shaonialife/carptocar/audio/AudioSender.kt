@@ -305,6 +305,8 @@ class AudioSender(
     private val realInputSeen = AtomicBoolean(false)
     val hasRealInput: Boolean get() = realInputSeen.get()
     private val continuity = AudioContinuityWindow()
+    // 仅供诊断。由消费线程和保活线程在发送锁下更新，跨统计窗口保留。
+    private var inPcmSilence = false
     @Volatile private var ingress: AudioIngressQueue? = null
 
     private var keepAliveThread: Thread? = null
@@ -367,13 +369,14 @@ class AudioSender(
                             ) {
                                 break // 真实 PCM 回来了，本拍不再补
                             }
-                            synchronized(this) {
+                            val report = synchronized(this) {
                                 if (running.get() && ingress?.pending() != true &&
                                     android.os.SystemClock.uptimeMillis() - lastRealFeedAt >= silencePolicy.thresholdMs()) {
-                                    continuity.silence()
-                                    dispatchPcm(silence)
-                                }
+                                    dispatchSilenceLocked(silence)
+                                    continuityReportLocked()
+                                } else null
                             }
+                            report?.let(log)
                             nextFillAt += frameMillis
                             guard++
                         }
@@ -387,6 +390,16 @@ class AudioSender(
         keepAliveThread = thread
         thread.start()
     }
+
+    private fun dispatchSilenceLocked(silence: ByteArray) {
+        val pcm = codec == AudioCodec.PCM
+        continuity.silence(firstPcmFill = pcm && !inPcmSilence, tailBytes = pcmFrames.pendingBytes)
+        inPcmSilence = pcm
+        dispatchPcm(silence)
+    }
+
+    private fun continuityReportLocked(): String? =
+        continuity.summaryIfDue()?.let { "$it codec=$codec nextSeq=$sequence nextSample=$timestamp" }
 
     /**
      * 直通模式下由外部注入一段 PCM（16bit 交织）。
@@ -438,7 +451,7 @@ class AudioSender(
         var seal = 0L
         var send = 0L
         try {
-            synchronized(this) {
+            val report = synchronized(this) {
                 acquired = System.nanoTime()
                 samplePacket = true; sampledSealNs = 0; sampledSendNs = 0
                 try { processPcmLocked(srcPcm, size, srcRate, srcChannels, gap) } finally {
@@ -446,7 +459,9 @@ class AudioSender(
                     seal = sampledSealNs; send = sampledSendNs
                     finished = System.nanoTime()
                 }
+                continuityReportLocked()
             }
+            report?.let(log)
         } finally {
             stageWindow.record(finished, acquired - waiting, finished - acquired, seal, send, gap)?.let(log)
         }
@@ -454,6 +469,7 @@ class AudioSender(
 
     private fun processPcmLocked(srcPcm: ByteArray, size: Int, srcRate: Int, srcChannels: Int, gap: Boolean) {
         if (!running.get()) return
+        inPcmSilence = false
         // Never interpolate across a dropped block or a source format change.
         if (gap || srcRate != 44_100 || srcChannels != resampleChannels) pcm441To480.reset()
         resampleChannels = srcChannels
@@ -589,6 +605,7 @@ class AudioSender(
         keepAliveThread = null
         synchronized(this) {
             pcmFrames.clear()
+            inPcmSilence = false
             pcm441To480.reset()
             resampleChannels = 0
             passthroughBuffer.reset()
@@ -760,12 +777,10 @@ class AudioSender(
             if (sampled) sampledSendNs = sentAt - sendStarted
             // Non-blocking UDP writes one whole datagram or zero. Zero drops this packet;
             // the RTP/nonce cursors above remain advanced. No retry and no link teardown.
+            continuity.output(sentAt, sentAt - sendStarted, zeroWrite = written == 0)
             if (written == 0) return true
             packetsSent++
             bytesSent += written
-            continuity.output(sentAt, sentAt - sendStarted)?.let {
-                log("$it codec=$codec nextSeq=$sequence nextSample=$timestamp")
-            }
             true
         } catch (error: IOException) {
             log("AUDIO: UDP 发送失败 - ${error.message}")

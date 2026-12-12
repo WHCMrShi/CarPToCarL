@@ -11,7 +11,8 @@ import org.junit.Test
 
 class AudioSenderNonBlockingTest {
     @Test fun zeroWriteDropsWithoutRetryAndNextPacketKeepsAdvancedRtpAndNonce() {
-        val sender = AudioSender("127.0.0.1", 5000, ByteArray(32), {})
+        val logs = mutableListOf<String>()
+        val sender = AudioSender("127.0.0.1", 5000, ByteArray(32), { logs.add(it) })
         ScriptedChannel().use { channel ->
             val type = AudioSender::class.java
             fun field(name: String) = type.getDeclaredField(name).apply { isAccessible = true }
@@ -32,16 +33,67 @@ class AudioSenderNonBlockingTest {
             assertEquals(false, send.invoke(sender, pcm, 0, pcm.size))
             assertEquals(3, channel.calls) // IOException retains the existing failure result; no retry.
             assertEquals(1L, field("packetsSent").getLong(sender))
+            sender.stop()
+            val summary = logs.single { it.startsWith("AUDIO-DIAG:") }
+            assertTrue(summary.contains("udpPackets=1"))
+            assertTrue(summary.contains("udpZeroWrites=1"))
         }
     }
 
-    private class ScriptedChannel : DatagramChannel(SelectorProvider.provider()) {
+    @Test fun pcmTailIsObservedOncePerFillRunWithoutChangingTheSilenceOrTheResumedPacket() {
+        val logs = mutableListOf<String>()
+        val sender = AudioSender("127.0.0.1", 5000, ByteArray(32), { logs.add(it) })
+        val type = AudioSender::class.java
+        fun field(name: String) = type.getDeclaredField(name).apply { isAccessible = true }
+        val process = type.getDeclaredMethod("processPcmLocked", ByteArray::class.java,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+        val fill = type.getDeclaredMethod("dispatchSilenceLocked", ByteArray::class.java).apply { isAccessible = true }
+        val window = field("continuity").get(sender) as AudioContinuityWindow
+        val silence = ByteArray(AudioSender.PACKET_BYTES)
+        fun input(pcm: ByteArray) = process.invoke(sender, pcm, pcm.size, 48_000, 2, false)
+
+        ScriptedChannel(alwaysWritable = true).use { channel ->
+            field("socket").set(sender, channel)
+            (field("running").get(sender) as AtomicBoolean).set(true)
+            input(ByteArray(4096) { 1 })
+            sender.beginIdleFill()
+            sender.endIdleFill()
+            fill.invoke(sender, silence)
+            assertArrayEquals(sender.sealPacket(silence, 2, 704, 2), channel.packet)
+            fill.invoke(sender, silence)
+            val first = window.summary(System.nanoTime())!!
+            assertTrue(first.contains("silenceSubmissions=2"))
+            assertTrue(first.contains("pcmSilenceStarts=1 pcmTailStarts=1 pcmTailBytes=1280 pcmTailMaxBytes=1280"))
+
+            // Same fill run in the next log window. The old tail remains queued until real input.
+            fill.invoke(sender, silence)
+            val b = ByteArray(128) { 2 }
+            input(b)
+            assertArrayEquals(sender.sealPacket(ByteArray(1280) { 1 } + b, 5, 1760, 5), channel.packet)
+            fill.invoke(sender, silence) // Exactly aligned
+            input(ByteArray(3))
+            fill.invoke(sender, silence)
+            input(ByteArray(4))
+            fill.invoke(sender, silence)
+            sender.stop()
+            sender.stop()
+            val summary = logs.single { it.startsWith("AUDIO-DIAG:") }
+            assertTrue(summary.contains("silenceSubmissions=4"))
+            assertTrue(summary.contains("pcmSilenceStarts=3 pcmTailStarts=2 pcmTailBytes=10 pcmTailMaxBytes=7"))
+            assertTrue(summary.contains("final=true"))
+            assertEquals(9, channel.calls)
+        }
+    }
+
+    private class ScriptedChannel(private val alwaysWritable: Boolean = false) : DatagramChannel(SelectorProvider.provider()) {
         var calls = 0
         var packet: ByteArray? = null
-        override fun write(src: ByteBuffer): Int = when (++calls) {
-            1 -> 0
-            2 -> src.remaining().also { count -> packet = ByteArray(count).also(src::get) }
-            else -> throw IOException("test write failure")
+        override fun write(src: ByteBuffer): Int {
+            calls++
+            if (!alwaysWritable && calls == 1) return 0
+            if (!alwaysWritable && calls > 2) throw IOException("test write failure")
+            return src.remaining().also { count -> packet = ByteArray(count).also(src::get) }
         }
         override fun implCloseSelectableChannel() {}
         override fun implConfigureBlocking(block: Boolean) {}
