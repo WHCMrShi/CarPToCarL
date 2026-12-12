@@ -1,6 +1,18 @@
 # Q4 P3873 方向盘按键与 CarPlay 回传
 
-2026-12-13，审查应用 `4fa7d0a37249` 和 `MHI3_AS_AUASUV_P3873.3.3873` 目录 11。以下区分方向盘入口、固件可编码的命令及历史实车记录。未改应用，未新增车测。
+2026-12-13，核对 `MHI3_AS_AUASUV_P3873.3.3873` 目录 11。初次审查的应用为 `4fa7d0a37249`，修复后的应用为 `33650a2af85d`。两次均未新增车测。
+
+## 已接入的按键与验证范围
+
+- P3873 的 `dio_manager` 在 `0x188e40/0x188e70` 查动作表 `0x333ff8–0x334038`。`libesoiap2.so` 在 `0x54f08/0x55648` 编码单字节动作，在 `0x54f8c/0x556cc` 编码带 NUL 的通话标识。Wi-Fi iAP2 按 `0x4155` 上报的 UUID 匹配当前通话。`0x415B` 动作 0、1 对来电执行接听，方向盘路径用 1。`0x415C` 动作 0 在响铃时拒接，其他已跟踪状态下挂断。未实现多路交换或全部挂断。
+- [AndroidPhoneSource](../app/src/main/java/io/github/shaonialife/carptocar/iap2/AndroidPhoneSource.kt) 优先使用系统标准通知提供的[接听](https://developer.android.com/reference/android/app/Notification#EXTRA_ANSWER_INTENT)、[拒接](https://developer.android.com/reference/android/app/Notification#EXTRA_DECLINE_INTENT)和[挂断](https://developer.android.com/reference/android/app/Notification#EXTRA_HANG_UP_INTENT)动作。仅在没有对应动作且判断为单路蜂窝电话时使用已授权的 Telecom 接口。多路时 [endCall](https://developer.android.com/reference/android/telecom/TelecomManager#endCall()) 会优先结束前台通话，检测到等待来电或通知冲突时不调用。没有标准通话通知且中途连接时，单凭 [OFFHOOK](https://developer.android.com/reference/android/telephony/TelephonyManager#CALL_STATE_OFFHOOK) 无法确定通话阶段，可能没有可选通话。
+- 复用原有电话与通知回调，仅在收到电话键时查找目标。通话状态仍由手机回调更新。未新增定时器、轮询或音视频处理。`B9` 识别为随机播放，不发送停止或暂停，也不模拟随机切换。真正的停止为 `B7`。
+
+本机完整构建通过 1,123 项单测，Lint 0 错误、101 条警告。回环覆盖接听、拒接、挂断、过期标识和停止订阅。另有等待来电、重连冲突、第三方通话和 Q4 描述符下标 7 的回归测试。未进行实车通话、多品牌手机或性能实测。
+
+已覆盖安装至 PGU110，首次安装时间未变。本机与手机 APK 的 SHA-256 均为 `8d55b8839913c63d277fbba84f7370b347b41e8939babf15ba016fff88e9037d`。安装包标记 `33650a2af85d-dirty` 的后缀来自工作区原有两处文档，应用源码与提交一致。电话状态权限和通知使用权保留。系统拒绝 ADB 直接执行 `pm grant`，随后通过 ADB 回读确认，`READ_PHONE_STATE` 和 `ANSWER_PHONE_CALLS` 均为 `granted=true`，后者 AppOps 为 `Default mode: allow`。
+
+## 修复前的审查结论
 
 **值得优先处理的是电话键。** 接听与挂断有专门的 iAP2 控制路径，项目会在解析前丢弃。另有一处确定的媒体映射错误，随机播放被当作停止，尚未证实方向盘能直接触发它。
 
@@ -12,7 +24,7 @@
 | 音量滚轮、静音 | 本地调音量或静音。静音还可能借用主音频资源 | 已有借用和归还应答。没有证据要求再注入 Android 音量或播放暂停键 |
 | 仪表翻页、方向键、滚轮选择、星号键 | 未在本车实测 HID 设备中找到独立按键通道。可编程键由车机配置决定 | 不假设它们都应传给手机。若配置为切歌，可复用原有切歌路径 |
 
-## 电话键为何无法通过当前应用接听或挂断
+## 修复前电话键为何无法接听或挂断
 
 [Apple WWDC19](https://developer.apple.com/videos/play/wwdc2019/252/)说明车机可经 iAP2 Call Controls 控制通话。P3873 的两类电话接口需要分开看。
 
