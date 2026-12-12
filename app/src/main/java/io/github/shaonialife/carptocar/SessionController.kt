@@ -4223,13 +4223,7 @@ object SessionController {
                     if (pairedKeys != null) PairingMemory.clear(context)
                     if (pairedKeys != null || plainSession) {
                         phaseHint = "正在建立控制会话"
-                        if (pairedKeys != null) {
-                            appendLog(
-                                "AIRPLAY: ✓ 配对完成 writeKey=" +
-                                    pairedKeys.phoneWriteKey.joinToString("") { "%02x".format(it) }.take(16) + "… " +
-                                    "readKey=" + pairedKeys.phoneReadKey.joinToString("") { "%02x".format(it) }.take(16) + "…",
-                            )
-                        }
+                        if (pairedKeys != null) appendLog("AIRPLAY: ✓ 配对完成")
                         // 已配对 → 共享密钥；明文会话 → null（流加密降级为 AES-CTR 零密钥）
                         var sessionKey = pairedKeys?.sharedSecret
                         connectBudget.enter(ConnectStage.SETUP)
