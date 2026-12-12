@@ -876,7 +876,7 @@ class AirPlayClient(
             }
             failAllPending("控制通道关闭")
             if (inFlight) {
-                interruptedExchangeAtUptime = SystemClock.uptimeMillis()
+                interruptedExchangeAtUptime = requestClock()
                 if (pairingInProgress) {
                     log("AIRPLAY: 本次 close() 打断了在飞的配对交换——按本机打断处理")
                 }
@@ -1133,7 +1133,7 @@ class AirPlayClient(
             "AIRPLAY: 初始 SETUP body=${body.size}B timingPort=$timingPort " +
                 "deviceID=$deviceId 加密=${if (cipher != null) "是" else "否（et=NONE）"}",
         )
-        val (statusLine, responseBody) =
+        val response =
             try {
                 // 请求 URI 用相对路径 `/setup`（catplay AirPlayRtspClient::initial_setup 同款）：
                 // 部分老固件（210.81 时代）只认相对 URI，发绝对 `rtsp://host:port/` 会 404/400。
@@ -1147,6 +1147,7 @@ class AirPlayClient(
                 log("AIRPLAY: SETUP 失败 - ${error.message}")
                 return null
             }
+        val (statusLine, responseBody) = response
         if (!statusLine.contains("200")) {
             lastSetupFailureStatus = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
             log("AIRPLAY: SETUP 应答 [$statusLine]（自报 deviceID=$deviceId）")
@@ -1154,7 +1155,7 @@ class AirPlayClient(
             // 不接受加密会话 / 已在会话中）只能从接收端的措辞区分，只打状态行
             // 等于把排障信息丢掉（2026-10-24 WinPlay 403 无法归因即此）。
             runCatching {
-                log("AIRPLAY: SETUP 响应头 ${lastResponseHeadOfRequest()}")
+                log("AIRPLAY: SETUP 响应头 ${response.diagnosticHead}")
                 if (responseBody.isNotEmpty()) {
                     val text =
                         responseBody
@@ -1333,17 +1334,17 @@ class AirPlayClient(
         var body = ByteArray(0)
         try {
             val first = requestInfo()
-            statusLine = first.first
-            body = first.second
+            statusLine = first.statusLine
+            body = first.body
             if (!statusLine.contains("200") || body.isEmpty()) {
                 log("AIRPLAY: /info 首次 [$statusLine] body=${body.size}B → 800ms 后重试一次")
                 Thread.sleep(800)
                 ensureConnected(2_000)
                 val retry = requestInfo(5_000)
-                log("AIRPLAY: /info 重试 [${retry.first}] body=${retry.second.size}B")
-                if (retry.first.contains("200") && retry.second.isNotEmpty()) {
-                    statusLine = retry.first
-                    body = retry.second
+                log("AIRPLAY: /info 重试 [${retry.statusLine}] body=${retry.body.size}B")
+                if (retry.statusLine.contains("200") && retry.body.isNotEmpty()) {
+                    statusLine = retry.statusLine
+                    body = retry.body
                 }
             }
         } catch (error: Exception) {
@@ -1741,15 +1742,16 @@ class AirPlayClient(
                         ),
                 ),
             )
-        val (statusLine, responseBody) =
+        val response =
             try {
                 request("SETUP", "/", body, contentType = "application/x-apple-binary-plist")
             } catch (error: IOException) {
                 log("TUNNEL: SETUP 失败 - ${error.message}")
                 return null
             }
+        val (statusLine, responseBody) = response
         if (!statusLine.contains("200")) {
-            log("TUNNEL: SETUP 应答 [$statusLine]（响应头：${lastResponseHeadOfRequest()}）")
+            log("TUNNEL: SETUP 应答 [$statusLine]（响应头：${response.diagnosticHead}）")
             return null
         }
         val root =
@@ -2383,8 +2385,8 @@ class AirPlayClient(
                     timeoutMillis = 8_000,
                     contentType = "application/x-apple-binary-plist",
                 )
-            statusLine = first.first
-            responseBody = first.second
+            statusLine = first.statusLine
+            responseBody = first.body
             if (!statusLine.contains("200")) {
                 // 400 = 请求体被拒（不是"格式不匹配"）。先按真 iPhone 的字段补齐再发一次：
                 // ct（压缩类型）/ sr（采样率）是标准字段，缺了可能被严格实现直接否掉。
@@ -2401,8 +2403,8 @@ class AirPlayClient(
                         timeoutMillis = 8_000,
                         contentType = "application/x-apple-binary-plist",
                     )
-                statusLine = retry.first
-                responseBody = retry.second
+                statusLine = retry.statusLine
+                responseBody = retry.body
                 usedCodecFields = true
                 log(
                     "AIRPLAY: 音频 SETUP 重试往返 ${SystemClock.uptimeMillis() - retryStartedAt}ms [$statusLine]" +
@@ -2956,7 +2958,7 @@ class AirPlayClient(
             )
         // 请求路径与 catplay 完全一致：流 SETUP 走 "/"（初始 SETUP 走 "/setup"）。
         // 部分接收端（Audi 固件）对路径敏感，路径不符会整包 400。
-        val (statusLine, responseBody) =
+        val response =
             try {
                 request(
                     "SETUP",
@@ -2968,9 +2970,10 @@ class AirPlayClient(
                 log("AIRPLAY: 流协商失败 - ${error.message}")
                 return null
             }
+        val (statusLine, responseBody) = response
         if (!statusLine.contains("200")) {
             log(
-                "AIRPLAY: 流协商应答 [$statusLine]（响应头：${lastResponseHeadOfRequest()}）\n" +
+                "AIRPLAY: 流协商应答 [$statusLine]（响应头：${response.diagnosticHead}）\n" +
                     "  ↳ 请求体(${body.size}B)=" + body.joinToString("") { "%02x".format(it) },
             )
             return null
@@ -3280,7 +3283,7 @@ class AirPlayClient(
      * `application/x-apple-binary-plist`。老固件（210.81 时代）对无 body/错
      * Content-Type 的 /info 会回 400/455，后续 SETUP 直接失败。
      */
-    private fun requestInfo(timeoutMillis: Int = 10_000): Pair<String, ByteArray> =
+    private fun requestInfo(timeoutMillis: Int = 10_000): RtspMessage =
         request(
             "GET",
             "/info",
@@ -3482,12 +3485,12 @@ class AirPlayClient(
         extraHeaders: List<Pair<String, String>> = emptyList(),
         expectedScope: ConnectionResources? = null,
         beforeWrite: (() -> Unit)? = null,
-    ): Pair<String, ByteArray> {
+    ): RtspMessage {
         if (cancelled || disposed || closingConnection || Thread.currentThread().isInterrupted) throw IOException("连接已退役")
         val client = socket ?: throw IOException("未连接")
         val startedAt = requestClock()
         startReader(client)
-        val queue = java.util.concurrent.LinkedBlockingQueue<Pair<String, ByteArray>>(1)
+        val queue = java.util.concurrent.LinkedBlockingQueue<RtspMessage>(1)
         val cseq: Int
         synchronized(rtspWriteLock) {
             if (socket !== client || (expectedScope != null && (resources !== expectedScope || expectedScope.isClosed))) {
@@ -3544,10 +3547,9 @@ class AirPlayClient(
         if (elapsed > 1_500) {
             log("AIRPLAY: 慢应答 ${elapsed}ms（$method $path，CSeq=$cseq）——等待期间心跳未中断")
         }
-        if (response.first == RTSP_CLOSED_MARK) {
+        if (response.statusLine == RTSP_CLOSED_MARK) {
             throw IOException("控制通道已关闭（CSeq=$cseq $method $path）")
         }
-        lastRequestCSeq.set(cseq)
         return response
     }
 
@@ -3621,12 +3623,14 @@ class AirPlayClient(
         }
     }
 
-    /** 控制通道报文（CSeq 派发用；head 供诊断与请求/应答分类）。 */
-    private class RtspMessage(
+    /** 状态行、正文和头随同一个 CSeq 交给等待方，诊断不再单独保留历史报文头。 */
+    private data class RtspMessage(
         val statusLine: String,
         val body: ByteArray,
         val head: String,
     ) {
+        val diagnosticHead: String get() = head.replace("\r\n", " | ")
+
         val cseq: Int? get() =
             CSEQ_REGEX
                 .find(head)
@@ -3649,10 +3653,9 @@ class AirPlayClient(
     ) {
         io.github.shaonialife.carptocar.util.RtspDump.rx(statusLine, head, body)
         val message = RtspMessage(statusLine, body, head)
-        message.cseq?.let { responseHeads[it] = head }
         val queue = message.cseq?.let { pendingResponses[it] }
         if (queue != null) {
-            queue.offer(message.statusLine to message.body)
+            queue.offer(message)
             return
         }
         // 无匹配：车机可能在控制通道上发自己的请求（须回 200 否则它会拆通道）。
@@ -3694,7 +3697,8 @@ class AirPlayClient(
         pendingResponses.clear()
         if (waiting.isEmpty()) return
         log("AIRPLAY: $reason——唤醒 ${waiting.size} 个待响应请求")
-        waiting.forEach { it.offer(RTSP_CLOSED_MARK to ByteArray(0)) }
+        val closed = RtspMessage(RTSP_CLOSED_MARK, ByteArray(0), "")
+        waiting.forEach { it.offer(closed) }
     }
 
     private fun startReader(client: Socket) {
@@ -3717,7 +3721,7 @@ class AirPlayClient(
 
     /** 待响应的 CSeq → 响应队列（异步派发；feedback 不再被长请求饿死）。 */
     private val pendingResponses =
-        java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.LinkedBlockingQueue<Pair<String, ByteArray>>>()
+        java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.LinkedBlockingQueue<RtspMessage>>()
 
     /** 写侧串行：CSeq 分配 + 加密器写计数 + socket 写必须原子（读侧在独立线程）。 */
     private val rtspWriteLock = Any()
@@ -3727,20 +3731,6 @@ class AirPlayClient(
 
     /** 读线程代次：重连后旧线程不得清理新会话的待响应表。 */
     private var readerGeneration = 0
-
-    /** 最近一次 RTSP 响应头（按 CSeq 存：读线程与请求线程并发，单一字段会错配到别的请求）。 */
-    private val responseHeads = java.util.concurrent.ConcurrentHashMap<Int, String>()
-
-    /** 本线程最近一次 request() 的 CSeq（诊断取响应头用；ThreadLocal 避免并发错配）。 */
-    private val lastRequestCSeq = ThreadLocal<Int>()
-
-    /** 取本线程最近一次请求的响应头（诊断用；读不到返回空串）。 */
-    private fun lastResponseHeadOfRequest(): String =
-        lastRequestCSeq
-            .get()
-            ?.let { responseHeads[it] }
-            ?.replace("\r\n", " | ")
-            .orEmpty()
 
     // ---- 身份持久化 ----
 
