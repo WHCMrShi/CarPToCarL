@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.Q4HeadUnit
+
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -57,8 +59,6 @@ class CarLifeHuClient(
     private val onAudioFormat: (sampleRate: Int, channels: Int) -> Unit = { _, _ -> },
     /** 收到一包裸 PCM（16bit 交织，size 为有效字节数）。 */
     private val onAudioPcm: (pcm: ByteArray, size: Int) -> Unit = { _, _ -> },
-    /** TTS 通道（9241）宣告音频格式。导航播报通常是独立的采样率/声道，与媒体分开记。 */
-    private val onTtsFormat: (sampleRate: Int, channels: Int) -> Unit = { _, _ -> },
     /**
      * TTS 通道（9241）的裸 PCM —— **导航播报就走这里**。
      *
@@ -121,18 +121,6 @@ class CarLifeHuClient(
      */
     private val probeIds: IntArray = CarLifeProtocol.FRAME_RATE_PROBE_IDS,
     /**
-     * 向 CarLife 引擎申请的**初始**编码分辨率（98311 的 width/height 字段）。
-     *
-     * 这是车机（HU）告诉手机引擎「我的屏幕多大」的唯一通道，而且引擎**只在创建编码器
-     * 之前才认**：编码器起来后再改申请值，引擎只回一个确认值、实际编码尺寸不动
-     * （2026-11-04 奥迪 3810：申请 1412×654@60，回 1280×720@20，重发多少次都是 720p）。
-     *
-     * Q4 默认 1412×654，在 CarPlay /info 到达之前即提供正确画布。
-     * 后续相同尺寸的通告由 setRequestedResolution 的幂等检查跳过，不重复初始化。
-     */
-    private val initialWidth: Int = CarCanvasMemory.DEFAULT.first,
-    private val initialHeight: Int = CarCanvasMemory.DEFAULT.second,
-    /**
      * 98311 的 `needAdapterScreen`（字段 9）：请引擎在「车机画面比例 ≠ 编码比例」时做
      * 等比适配而不是拉伸。默认 true——车机屏几乎都不是 16:9（奥迪 MIB3 是 21:9）。
      */
@@ -174,7 +162,6 @@ class CarLifeHuClient(
     private val encoderInitClock: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val keyFrameWait: (Long) -> Unit = { Thread.sleep(it) },
     private val featureDispatchWait: (Long) -> Unit = { Thread.sleep(it) },
-    private val receiverManufacturerAndModel: () -> Pair<String?, String?>? = { null },
 ) {
 
     private val running = AtomicBoolean(false)
@@ -347,26 +334,16 @@ class CarLifeHuClient(
     /** 最近一次发出 98311 的时刻（[android.os.SystemClock.uptimeMillis]）。 */
     private var lastEncInitAt = 0L
 
-    /**
-     * 我们向引擎**申请**的编码分辨率（98311 的 width/height 字段）。
-     *
-     * 与 [videoWidth]/[videoHeight]（引擎 65544 回显的确认值）分开存：申请值是「想要多少」，
-     * 回显值是「引擎说它给多少」，两者在降档时不等（申请 1972×520 实编 1280×720）。
-     * 分开存还有个诊断价值：日志里 `申请 … / 确认 …` 一眼看出引擎是否降档，从而判断
-     * 车机黑屏是「画布不对」还是「码流不对」。
-     */
-    @Volatile
-    private var requestedWidth = initialWidth.coerceAtLeast(320)
-
-    @Volatile
-    private var requestedHeight = initialHeight.coerceAtLeast(180)
+    /** HU_INFO 和每次 98311 均使用固定 Q4 画布。引擎回显及 SPS 只更新各自的观测值。 */
+    private val requestedWidth = Q4HeadUnit.canvas.first
+    private val requestedHeight = Q4HeadUnit.canvas.second
 
     /** 引擎 65544 回显的**确认编码值**（初始 = 申请值，之后只由回显覆盖）。 */
     @Volatile
-    private var videoWidth = initialWidth.coerceAtLeast(320)
+    private var videoWidth = requestedWidth
 
     @Volatile
-    private var videoHeight = initialHeight.coerceAtLeast(180)
+    private var videoHeight = requestedHeight
 
     @Volatile
     private var videoFps = requestedFps.coerceIn(15, 60)
@@ -375,12 +352,7 @@ class CarLifeHuClient(
     @Volatile
     private var connectType = initialConnectType.coerceIn(1, 8)
 
-    /**
-     * 本次会话的首条 98311 是否已经发出（所有模式共用的闸门）。
-     *
-     * 未发出之前，[setRequestedResolution] **只更新申请值、不立刻重发**——否则那条
-     * 300ms 热更新会绕过首轮的配置发送与本地间隔（见 [orderedInit] 注释）。
-     */
+    /** 本次会话的首条 98311 是否已经发出（所有模式共用的闸门）。 */
     @Volatile
     private var firstInitSent = false
 
@@ -416,13 +388,7 @@ class CarLifeHuClient(
     /** 已记录过的未处理控制消息 id（避免刷屏）。 */
     private val unknownLogged = HashSet<Int>()
 
-    /**
-     * 从 SPS 解析出的**码流真实分辨率**（0 = 还没解析到）。
-     *
-     * 触摸坐标必须以它为基准：`98311` 申请值、`65544` 回包值都只是「谈好的档位」，
-     * 引擎可能按白名单降档编码（申请 1412×654 实际仍编 1280×720），拿谈好的值做缩放
-     * 会让车机点哪儿都偏。
-     */
+    /** 从 SPS 解析出的码流真实分辨率（0 = 还没解析到）。 */
     @Volatile
     private var streamWidth = 0
 
@@ -437,17 +403,11 @@ class CarLifeHuClient(
      * 语义是「引擎说它会给多少」，但**不等于码流真实尺寸**：引擎会把非白名单申请降档
      * （申请 1972×520 回 1280×720），也可能沿用上一轮编码器而回一个已过时的值
      * （2026-11-04 奥迪 3810：回 1280×720，SPS 却是 1412×654）。所以它只作诊断与
-     * 兜底用——VideoConfig 声明的画布以**车机画布**为准（`VideoSender.canvasSize`），
-     * 码流真实尺寸以 SPS 为准（[videoSize]）。
+     * 兜底用，码流真实尺寸以 SPS 为准（[videoSize]）。
      */
     val negotiatedSize: Pair<Int, Int> get() = videoWidth to videoHeight
 
-    /**
-     * 触摸坐标映射基准：优先 SPS 真实值，其次协商档位。
-     *
-     * **只给触摸用**。视频声明绝不能换成 SPS 值——车机是按自己画布建解码器/surface 的，
-     * 声明跟码流走会让画布对不上（2026-10-25 真机复测已证明会出画面异常，已回滚）。
-     */
+    /** 视频尺寸优先使用 SPS 真实值，其次使用协商档位。 */
     val videoSize: Pair<Int, Int>
         get() {
             val sw = streamWidth
@@ -458,20 +418,14 @@ class CarLifeHuClient(
     /** 当前视频分辨率是否已由 SPS 确认（诊断用）。 */
     val videoSizeConfirmed: Boolean get() = streamWidth > 0 && streamHeight > 0
 
-    /**
-     * 用**会话缓存下来的 SPS** 预置触摸基准。
-     *
-     * 引擎只在那一个 IDR 里带 SPS，若本客户端是在它之后才接上的（重连/晚启动），
-     * 光靠后续码流可能很久都解析不到 SPS，触摸就会一直用协商档位当基准。
-     * 这时用上层缓存的 SPS 立刻校准，触摸从第一下就是准的。
-     */
+    /** 尚未从当前视频通道取得 SPS 时，用缓存的 SPS 预置码流尺寸。 */
     fun seedSps(annexB: ByteArray) {
         if (streamWidth > 0) return
         val sps = H264Sps.parseAnnexB(annexB) ?: return
         if (!isPlausibleSize(sps.first, sps.second)) return
         streamWidth = sps.first
         streamHeight = sps.second
-        log("CARLIFE: 触摸基准取自缓存 SPS ${sps.first}x${sps.second}")
+        log("CARLIFE: 码流尺寸取自缓存 SPS ${sps.first}x${sps.second}")
         onStreamSize(sps.first, sps.second)
     }
 
@@ -786,15 +740,8 @@ class CarLifeHuClient(
 
             CarLifeProtocol.MD_INFO -> {
                 log("CARLIFE: 收到手机设备信息（${payload.size}B）")
-                // display 报**车机画布**（requested），不是引擎回显值（video）。
-                // 用 video 的坏处：引擎一旦把 1412×654 降档成 1280×720，回显值就变成 720p，
-                // 我们再把 720p 当「车机屏幕尺寸」告诉引擎，等于给它一个自我确认的错前提
-                // （而且这条 HU_INFO 比 AirPlay /info 更早到，首轮尤其关键）。
-                val receiver = receiverManufacturerAndModel()
-                val informed = send(
-                    CarLifeProtocol.HU_INFO,
-                    CarLifeProtocol.deviceInfo("${requestedWidth}x$requestedHeight", receiver?.first, receiver?.second),
-                )
+                // 两种启动顺序均在首个 HU_INFO 声明相同的车机信息。
+                val informed = send(CarLifeProtocol.HU_INFO, CarLifeProtocol.deviceInfo())
                 synchronized(this) {
                     if (informed) deviceInfoReceived = true
                     // 主动起播不依赖 CarPlay 或 65617，保留已有预连接路径。
@@ -1095,7 +1042,7 @@ class CarLifeHuClient(
                 lastFrameAt = android.os.SystemClock.uptimeMillis()
                 reinitCount = 0
                 windowFrames++
-                // 关键帧里带 SPS：解析出码流真实分辨率，触摸坐标以它为准。
+                // 从 SPS 读取实际码流尺寸，不回写 Q4 申请画布。
                 // 只在 I 帧上做（20fps 下很稀疏），开销可忽略。
                 if (length > 32 && (isSpsCandidate(payload) || (streamWidth == 0 && videoFrameCount < 300))) {
                     val sps = H264Sps.parseAnnexB(payload)?.takeIf { isPlausibleSize(it.first, it.second) }
@@ -1248,7 +1195,7 @@ class CarLifeHuClient(
 
     /** Called on the owning CarLife scope, never on the AirPlay event reader. */
     internal fun requestSourceKeyFrame(isCurrent: () -> Boolean): Boolean {
-        // Share the HU's actual init history with startup, resolution and recovery paths.
+        // Share the HU's actual init history with startup and recovery paths.
         // A source IDR/retirement invalidates isCurrent and cancels this pending request.
         val deadline = encoderInitClock() + ENCODER_INIT_DEDUPE_MS
         var notedWait = false
@@ -1275,37 +1222,6 @@ class CarLifeHuClient(
             catch (_: InterruptedException) { Thread.currentThread().interrupt(); return false }
         }
         return false
-    }
-
-    /**
-     * 车机连上后更新**申请**分辨率，并重新下发 98311 让引擎按新车机画布编码。
-     *
-     * 时机：AirPlay SETUP 拿到车机真实分辨率（如奥迪 MIB3 的 1412×654）后调用。
-     * 引擎内部有白名单/默认档位决策，非标准分辨率可能仍降回 1280×720——这是引擎
-     * 侧限制，不是本侧能强制的；但申请车机真实值至少能让引擎「尝试」按车机匹配。
-     *
-     * **只改申请值，不改确认值**：视频声明（[negotiatedSize]）必须跟引擎真实编码走，
-     * 不能被尚未经引擎确认的车机画布值污染（见 [requestedWidth] 字段注释）。
-     *
-     * 幂等：宽高未变时跳过（避免车机 1s 轮询重复触发重发 98311 打断推流）。
-     */
-    @Synchronized
-    fun setRequestedResolution(width: Int, height: Int) {
-        val w = width.coerceAtLeast(320)
-        val h = height.coerceAtLeast(180)
-        if (w == requestedWidth && h == requestedHeight) return
-        log("CARLIFE: 车机分辨率申请更新 ${requestedWidth}x$requestedHeight → ${w}x$h")
-        requestedWidth = w
-        requestedHeight = h
-        if (!running.get()) return
-        if (shouldDeferHotResend(firstInitSent)) {
-            // 这条热更新原本在 300ms 内发送，可能绕过首轮特征发送与本地间隔。
-            // 所有模式都只改申请值，
-            // 由握手线程在配置发送及本地间隔后带着新值发首条 98311。
-            log("CARLIFE: 首条 98311 尚未发出——本次申请随它一起下发（不抢先定档）")
-            return
-        }
-        resendEncInit()
     }
 
     /** 0x68008 由 9340 的触摸线程和手势串行写出。返回值表示是否入队。 */
@@ -1456,10 +1372,8 @@ class CarLifeHuClient(
             scheduleFirstEncoderInit()
             return false // force 也不能绕过首轮门禁；由唯一推进器续发。
         }
-        val width = requestedWidth
-        val height = requestedHeight
         val fps = videoFps
-        val sig = "${width}x${height}@$fps"
+        val sig = "${requestedWidth}x${requestedHeight}@$fps"
         val now = encoderInitClock()
         if (!force && sig == lastEncInitSig && now - lastEncInitAt < ENCODER_INIT_DEDUPE_MS) {
             runCatching { log("PATH-DIAG: encoderInit hu=${System.identityHashCode(this)} decision=DEDUPE force=$force previousAttemptAgeMs=${now - lastEncInitAt}") }
@@ -1467,7 +1381,7 @@ class CarLifeHuClient(
             return false
         }
         val previousAttemptAt = lastEncInitAt
-        val sent = send(CarLifeProtocol.HU_VIDEO_ENC_INIT, buildEncoderInfo(width, height, fps))
+        val sent = send(CarLifeProtocol.HU_VIDEO_ENC_INIT, buildEncoderInfo(fps))
         runCatching { log("PATH-DIAG: encoderInit hu=${System.identityHashCode(this)} decision=ATTEMPT force=$force previousAttemptAgeMs=${if (previousAttemptAt > 0) now - previousAttemptAt else null} durationMs=${encoderInitClock() - now} sent=$sent; not source-IDR confirmation") }
         if (sent) {
             lastEncInitSig = sig
@@ -1483,10 +1397,10 @@ class CarLifeHuClient(
      * 集中在一处，保证首次申请、重建、看门狗重发三条路径的字段完全一致——
      * 之前四处各自拼 `videoEncoderInfo(w,h,fps)`，新增字段时极易漏改其中一两条。
      */
-    private fun buildEncoderInfo(width: Int, height: Int, fps: Int): ByteArray =
+    private fun buildEncoderInfo(fps: Int): ByteArray =
         CarLifeProtocol.videoEncoderInfo(
-            width,
-            height,
+            requestedWidth,
+            requestedHeight,
             fps,
             needAdapterScreen = needAdapterScreen,
             saveArea = saveArea,
@@ -1589,14 +1503,12 @@ class CarLifeHuClient(
                                 channel.rate = rate
                                 channel.channels = channelsOf(channelConfig)
                                 log("CARLIFE: TTS 音频格式宣告 ${channel.rate}Hz ${channel.channels}ch（导航播报通道）")
-                                onTtsFormat(channel.rate, channel.channels)
                             }
                         } else if (length > 0) {
                             if (channel.rate <= 0) {
                                 channel.rate = CarLifeProtocol.TTS_DEFAULT_RATE
                                 channel.channels = 1
                                 log("CARLIFE: TTS 未宣告格式——按 ${channel.rate}Hz 单声道处理（发送端会重采样）")
-                                onTtsFormat(channel.rate, channel.channels)
                             }
                             ttsPackets++
                             if (ttsPackets == 1L) {
@@ -2069,11 +1981,6 @@ class CarLifeHuClient(
             for (type in 1..8) if (type != start) out += type
             return out.toIntArray()
         }
-
-        /** 所有模式的热更新都让位于唯一首轮推进器。 */
-        internal fun shouldDeferHotResend(
-            firstInitSent: Boolean,
-        ): Boolean = !firstInitSent
 
         /**
          * 连续重发时的最大间隔（毫秒）。

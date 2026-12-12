@@ -10,11 +10,8 @@ import io.github.shaonialife.carptocar.airplay.AirPlayClient
 import io.github.shaonialife.carptocar.airplay.PairVerifyClient
 import io.github.shaonialife.carptocar.airplay.PairingGate
 import io.github.shaonialife.carptocar.airplay.PairingMemory
-import io.github.shaonialife.carptocar.audio.AudioProfile
-import io.github.shaonialife.carptocar.audio.AudioProfileMemory
 import io.github.shaonialife.carptocar.audio.AudioSender
 import io.github.shaonialife.carptocar.audio.NavigationAudioSender
-import io.github.shaonialife.carptocar.audio.AudioTuning
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.BtSessionGate
@@ -36,7 +33,6 @@ import io.github.shaonialife.carptocar.input.TouchReports
 import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.VirtualLauncher
 import io.github.shaonialife.carptocar.launcher.settings.AppOrientationCompat
-import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.media.MediaSessionsState
 import io.github.shaonialife.carptocar.media.toCarPlayNowPlaying
 import io.github.shaonialife.carptocar.media.NotificationAccess
@@ -51,7 +47,6 @@ import io.github.shaonialife.carptocar.net.WifiSavedNetworks
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
 import io.github.shaonialife.carptocar.protocol.ProtocolGeneration
 import io.github.shaonialife.carptocar.service.CarPlayService
-import io.github.shaonialife.carptocar.service.ProcFreeze
 import io.github.shaonialife.carptocar.ui.ScreenDimmer
 import io.github.shaonialife.carptocar.util.WorkEpoch
 import io.github.shaonialife.carptocar.util.Bg
@@ -60,7 +55,6 @@ import io.github.shaonialife.carptocar.util.ConnectStage
 import io.github.shaonialife.carptocar.util.DebugFileLog
 import io.github.shaonialife.carptocar.util.SessionTrace
 import io.github.shaonialife.carptocar.util.SysShell
-import io.github.shaonialife.carptocar.video.StreamFps
 import io.github.shaonialife.carptocar.video.VideoCanvasMode
 import io.github.shaonialife.carptocar.video.VideoSender
 import java.text.SimpleDateFormat
@@ -537,35 +531,6 @@ object SessionController {
             notifyConnectionStatusChanged()
         }
 
-    // ---- 「显示」运行时生效值（会话建立时快照；英雄卡展示运行时值而非偏好值）----
-
-
-    /**
-     * 本会话目标帧率：车机 `/info displays[0].maxFPS` 有值就跟随，没声明按 60
-     * （判定见 [StreamFps]）。会话建立前是 60，SETUP 之后才是最终值。
-     */
-    @Volatile
-    var activeTargetFps: Int = StreamFps.DEFAULT_FPS
-
-    // ---- 本会话分辨率（英雄卡 / 显示卡片展示，均为会话建立时的快照）----
-
-    /** 车机通告的屏幕宽（`/info displays[0].widthPixels`；0 = 还没连过）。 */
-    @Volatile
-    var activeCarWidth: Int = 0
-
-    /** 车机通告的屏幕高。 */
-    @Volatile
-    var activeCarHeight: Int = 0
-
-    /**
-     * 车机分辨率是否真的来自车机。
-     *
-     * false = 车机没回 `/info` displays，[activeCarWidth]/[activeCarHeight] 是手机横屏兜底值，
-     * UI 必须照实标注——把兜底值当车机参数展示，会让人误判「车机就是竖屏/小屏」。
-     */
-    @Volatile
-    var activeCarResolutionFromCar: Boolean = false
-
     /** 本会话真正上线的码流宽（直通模式下取 CarLife 引擎实际编码尺寸）。 */
     @Volatile
     var activeStreamWidth: Int = 0
@@ -593,52 +558,7 @@ object SessionController {
     @Volatile
     var currentHiddenSource: HiddenDisplaySource? = null
 
-    /** 当前会话的共享密钥与接收端地址：投影授权晚于连接时，动态补启音频用。 */
-    @Volatile
-    var currentSharedSecret: ByteArray? = null
-
-    @Volatile
-    var currentAudioHost: String? = null
-
-    /** 本次会话是否在车机侧播放声音（2026-10-24 起默认恒 true，不再有开关）。 */
-    @Volatile
-    var audioEnabledForSession: Boolean = true
-
-    /**
-     * 「开启声音（兼容档）」：候选里把非 media 档（compatibility 等）排前面。
-     * 2026-10-19 Honda HFT 实测——media 档只声明 44.1k，该车机音频通路只吃得下 48k，
-     * 走默认档会「上线几秒后整车机拆链」。
-     */
-    @Volatile
-    var audioPreferCompat: Boolean = false
-
-    /** 本轮真正用上的音频档位（拆链归因与记忆回写用；null = 本次没有音频）。 */
-    @Volatile
-    private var activeAudioProfile: AudioProfile? = null
-
-    /** 音频档位记忆的键（车机身份文本，见 [AirPlayClient.receiverIdentity]）。 */
-    @Volatile
-    private var activeAudioReceiverKey: String = ""
-
-    /** 音频通道真正开始推流的时刻（uptimeMillis）；0 = 未开始。 */
-    @Volatile
-    private var activeAudioStartedAt: Long = 0L
-    @Volatile private var activeAudioHadInput = false
-
-    /**
-     * 音频「存活窗口」（ms）：超过它才认为该档位可用。
-     * 依据 2026-10-19 实测：拆链发生在音频起流后 6.5s；取 20s 留足车机音频通路初始化
-     * 与首个欠载周期的余量。
-     */
-    private const val AUDIO_PROFILE_PROBE_MS = 20_000L
-
-    /**
-     * RECORD 之后等 iAP2 控制会话就绪的上限（ms）。
-     *
-     * 4580（AUDI 3810 / DELPHI MIB3）的 HMI 要等 `required IAP2 information` 齐了
-     * 才激活 CarPlay；在那之前收到的 RECORD 它不认，表现为「会话全绿、屏幕全黑」。
-     * 正常车机走到 RECORD 时链路早已 NORMAL，这条分支根本不会进。
-     */
+    /** 首次 RECORD 早于 iAP2 就绪时，保留 Q4 补激活窗口。 */
     private const val MIB3_REACTIVATE_WAIT_MS = 2_500L
 
     /**
@@ -1907,8 +1827,6 @@ object SessionController {
         videoSender = null
         // 暗幕/常亮随会话收掉（本方法在每轮配对起步也会执行，新一轮推流起来后会重新置位）
         ScreenDimmer.setSessionActive(false)
-        currentSharedSecret = null
-        currentAudioHost = null
         currentHiddenSource?.release()
         currentHiddenSource = null
         TouchRouter
@@ -1931,24 +1849,6 @@ object SessionController {
         // 协议一致性汇总：放在最后一行，拆链原因与问题清单一前一后，反馈日志时最上面、
         // 最下面各有一条结论，不用翻中间过程。
         flushProtocolAudit("会话退役")
-    }
-
-    /** 会话已建立且投影就绪、但音频尚未启动时，动态补启（投影授权晚于连接的场景）。 */
-    @Synchronized
-    fun maybeStartAudioNow(context: Context) {
-        val client =
-            currentClient ?: run {
-                appendLog("MODE: 投屏已就绪（当前无会话——下次连接时自动启用音频）")
-                return
-            }
-        val secret = currentSharedSecret
-        if (secret == null) {
-            appendLog("MODE: 明文会话（未配对）无共享密钥——不补启音频")
-            return
-        }
-        if (audioSender?.isRunning == true) return
-        appendLog("MODE: 会话进行中，动态补启音频通道…")
-        startAudioChannel(context, client, secret, currentAudioHost)
     }
 
     /**
@@ -2999,7 +2899,7 @@ object SessionController {
      *
      * @return 音频通道是否真正启动（调用方据此决定是否补发 RECORD 激活新加入的流）
      */
-    fun startAudioChannel(
+    private fun startAudioChannel(
         context: Context,
         client: AirPlayClient,
         sharedSecret: ByteArray?,
@@ -3017,58 +2917,13 @@ object SessionController {
         }
         val lease = audioEpoch.capture(client) ?: return false
         return try {
-            // 车机身份 → 只用于「本车机哪些音频档位踩过雷」的持久化记忆。
-            val identity = client.receiverIdentity()
-            // 音频封装参数已定案（见 AudioTuning），不再提供切换
-            val tuning = AudioTuning.RAW_SPF
-            var entry = AudioProfileMemory.load(context.applicationContext, identity)
-            if (entry.disabled) {
-                // 以前「全部档位都导致拆链」会自动退成只推视频，并要用户去弹窗里手点
-                // 「清除记忆」。Q4 现在优先尝试原生 48k PCM，历史拒绝结论需要重新验证，
-                // 旧结论不再可信：用户既然主动选了「开启声音」，就直接清记忆重试。
-                AudioProfileMemory.clearAll(context.applicationContext)
-                entry = AudioProfileMemory.load(context.applicationContext, identity)
-                appendLog("AUDIO: 本车机（$identity）有「全部档位拆链」的旧记忆，已自动清除并重试")
+            val audio = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.AUDIO_SETUP) {
+                client.setupQ4MediaAudio(sharedSecret)
             }
-            val candidates = client.audioCandidates(preferCompat = audioPreferCompat)
-            val ordered = AudioProfileMemory.order(candidates, entry, preferNativePcm = !audioPreferCompat)
-            if (ordered.isEmpty()) {
-                appendLog("AUDIO: 没有可用音频档位（候选=${candidates.map { it.label }}）——仅推视频")
-                return false
-            }
-            appendLog(
-                "AUDIO: 音频档位候选=${ordered.map { it.label }}" +
-                    "（本车机记忆：${AudioProfileMemory.describe(entry)}；" +
-                    "封装=${tuning.detail}）",
-            )
-            // SETUP 失败不会扰动会话（车机只是不接这条流的请求），所以本会话内就把候选
-            // 试完，不必等下一次连接。这一点对当前场景很关键：102/AAC-LC 与 100/PCM 是
-            // 两条完全不同的通路，前者不被接受时应当立刻退到后者，而不是让用户白连一次。
-            var chosen: AudioProfile? = null
-            var streamInfo: AirPlayClient.AudioStreamInfo? = null
-            for (candidate in ordered) {
-                val result = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.AUDIO_SETUP) { client.runAudioStream(sharedSecret, candidate, tuning) }
-                if (!audioEpoch.isCurrent(lease)) return false
-                if (result != null) {
-                    chosen = candidate
-                    streamInfo = result
-                    break
-                }
-                // SETUP 被拒不等于「车机不兼容」：可能只是资源仲裁/网络抖动，
-                // 不能据此把整台车机的音频判死（置 disabled 只认「拆链」证据）。
-                AudioProfileMemory.recordRejected(
-                    context.applicationContext,
-                    identity,
-                    candidate.key,
-                    ordered.map { it.key }.toSet(),
-                    markExhausted = false,
-                )
-                appendLog("AUDIO: 档位 ${candidate.label} 协商失败——本会话继续试下一档")
-            }
-            val profile = chosen
-            val audio = streamInfo
-            if (profile == null || audio == null) {
-                appendLog("AUDIO: 全部候选档位协商失败（共 ${ordered.size} 档）——本次仅推视频")
+            if (!audioEpoch.isCurrent(lease)) return false
+            if (audio == null) {
+                appendLog("AUDIO: 主路 48 kHz PCM 未建立，继续视频")
+                uiHintSink?.invoke("主路音频未建立，继续投屏")
                 return false
             }
             val sender =
@@ -3079,32 +2934,21 @@ object SessionController {
                     log = { line -> appendLog(line) },
                     context = context.applicationContext,
                     sampleRate = audio.sampleRate,
-                    codec = profile.codec,
-                    streamType = profile.streamType,
-                    adtsFrames = tuning.adts,
-                    // 同步包目标端口：车机在 SETUP 应答里下发。缺了它就没有 RTP↔NTP 锚点，
-                    // 接收端只能「按到达时刻猜」，严格的实现干脆不排播（2026-10-20 实测）。
                     controlPort = audio.controlPort,
                 )
-            installAudio(lease, sender) {
-                activeAudioProfile = profile
-                activeAudioHadInput = false
-                activeAudioReceiverKey = identity
-                activeAudioStartedAt = android.os.SystemClock.uptimeMillis()
-            }
+            installAudio(lease, sender)
         } catch (error: Exception) {
             appendLog("AUDIO: 通道启动异常 - ${error.message}")
             false
         }
     }
 
-    private fun installAudio(lease: SessionEpoch.Lease, candidate: AudioSender, state: () -> Unit): Boolean {
+    private fun installAudio(lease: SessionEpoch.Lease, candidate: AudioSender): Boolean {
         if (!audioEpoch.isCurrent(lease) || !candidate.startPassthrough()) { candidate.stop(); return false }
         var previous: AudioSender? = null
         val installed = audioEpoch.commit(lease) {
             previous = audioSender
             audioSender = candidate
-            state()
         }
         if (installed) previous?.stop() else candidate.stop()
         return installed
@@ -3114,7 +2958,6 @@ object SessionController {
         var previous: AudioSender? = null
         var previousNavigation: NavigationAudioSender? = null
         val detach = {
-            activeAudioHadInput = activeAudioHadInput || audioSender?.hasRealInput == true
             previous = audioSender; audioSender = null
             previousNavigation = navigationAudioSender; navigationAudioSender = null
         }
@@ -3125,94 +2968,21 @@ object SessionController {
 
     internal fun routeQ4NavigationAudio(
         pcm: ByteArray, size: Int, rate: Int, channels: Int, bits: Int, source: Any, generation: Int, type: Int,
-    ): Boolean {
-        if (currentClient?.receiverIdentity() != "DELPHI AUDI 3162") return false
-        if (type != 0x40003) return true
+    ) {
+        val client = currentClient ?: return
+        if (type != 0x40003) return
         val sender = navigationAudioSender
-        if (sender != null) {
+        if (sender != null && !sender.isClosed) {
             sender.offer(pcm, size, rate, channels, bits, source, generation)
-        } else if (loggedNavigationUnavailable.compareAndSet(false, true)) {
-            appendLog("ALT-AUDIO-PROBE: dropped 9241 PCM because 101 is not active, bytes=$size")
+        } else {
+            // 协商中尚无发送器，不能提前判失败。只在实际有独立语音时提示已知结果。
+            val reason = if (sender != null) "导航发送器已停止" else client.navigationUnavailableReason
+            if (reason != null && currentClient === client && loggedNavigationUnavailable.compareAndSet(false, true)) {
+                appendLog("ALT-AUDIO-PROBE: dropped 9241 PCM because 101 is not active, reason=$reason bytes=$size")
+                uiHintSink?.invoke("独立导航语音不可用，$reason")
+            }
         }
-        return true
     }
-
-    /**
-     * 会话结束时的**音频拆链归因**（2026-10-19 Honda HFT / Alpine 实测新增）。
-     *
-     * 现象：选了「视频+音频」后会话能建立、视频也正常，但音频起流约 6s 后车机把整条
-     * AirPlay 会话拆掉（`EVENT: 读取结束 - Connection reset`），只推视频则稳定。
-     * 车机侧不会告诉我们「哪一档音频不兼容」，只能用存活时间反推：
-     *  - 音频起流后**没跑满** [AUDIO_PROFILE_PROBE_MS] 就整链被拆 → 判该档位不兼容，
-     *    记入本车机名单（全部档位都被判死则置 disabled，下次直接只推视频）；
-     *  - 跑满了 → 记为该档位可用，下次连接直接首选。
-     *
-     * 注意只在「确实起过音频」时归因；纯视频会话结束不做任何记忆改写。
-     */
-    private fun attributeAudioTeardown() {
-        val profile = activeAudioProfile ?: return
-        val startedAt = activeAudioStartedAt
-        val identity = activeAudioReceiverKey
-        // 冻结过就别怪音频档（2026-11-06 实车）：冻结期间不送帧、不回 keepAlive，车机按超时
-        // 撤会话，和档位毫无关系。旧实现只看「存活 < 20s」就记名单，把刚提到首选的 48K AAC
-        // 永久排到队尾，界面还会弹「该档位导致断开」——一次 3 秒冻结就能毁掉后续所有选档。
-        val nowUptime = android.os.SystemClock.uptimeMillis()
-        if (ProcFreeze.suspect(nowUptime)) {
-            appendLog(
-                "AUDIO: 会话在进程冻结后 ${ProcFreeze.sinceLast(nowUptime) / 1000}s 被拆——" +
-                    "不归因到音频档 ${profile.label}（冻结期间不回 keepAlive，车机按超时撤会话；" +
-                    "档位记忆保持不变）",
-            )
-            activeAudioProfile = null
-            activeAudioStartedAt = 0L
-            return
-        }
-        val lived = if (startedAt > 0) android.os.SystemClock.uptimeMillis() - startedAt else -1L
-        val hadInput = activeAudioHadInput || audioSender?.hasRealInput == true
-        activeAudioHadInput = false
-        // 本轮记忆很快失效：下次连接重新按最新记忆选档
-        activeAudioProfile = null
-        activeAudioStartedAt = 0L
-        if (startedAt == 0L || identity.isBlank()) return
-        if (!hadInput) {
-            appendLog("AUDIO: 档位 ${profile.label} 存活 ${lived / 1000}s，但没有真实 PCM 输入；仅协商/静音保活，不记录成功或不兼容")
-            return
-        }
-        val ctx = appContext?.applicationContext
-        if (lived >= AUDIO_PROFILE_PROBE_MS) {
-            AudioProfileMemory.recordWorking(ctx, identity, profile.key)
-            appendLog("AUDIO: 档位 ${profile.label} 存活 ${lived / 1000}s 且收到真实 PCM——记录传输候选可用；不代表已确认车内可听")
-            return
-        }
-        val allKeys = audioCandidateKeys(identity)
-        AudioProfileMemory.recordRejected(ctx, identity, profile.key, allKeys)
-        val after = AudioProfileMemory.load(ctx, identity)
-        appendLog(
-            "AUDIO: ⚠ 档位 ${profile.label} 起流 ${lived / 1000}s 后整条会话被车机拆掉——" +
-                "判定为本车机不兼容档位（已记入名单）。" +
-                if (after.disabled) {
-                    "全部档位均不兼容：下次连接将自动只推视频（车机侧无声音）。"
-                } else {
-                    "下次点「启动连接」会自动换用下一档；也可直接选「开启声音（兼容档）」。"
-                },
-        )
-        uiHintSink?.invoke(
-            if (after.disabled) {
-                "音频不兼容，下次连接仅传画面"
-            } else {
-                "音频断开，重连时自动切换档位"
-            },
-        )
-    }
-
-    /** 该车机上「所有可能用到的档位键」——用于判断是否已全部试穿。 */
-    private fun audioCandidateKeys(identity: String): Set<String> =
-        runCatching {
-            val client = currentClient ?: return@runCatching emptySet()
-            val preferred = client.audioCandidates(preferCompat = audioPreferCompat).map { it.key }
-            val alternate = client.audioCandidates(preferCompat = !audioPreferCompat).map { it.key }
-            (preferred + alternate).toSet()
-        }.getOrDefault(emptySet())
 
     /**
      * 端点补全：优先吸收 mDNS 解析出的地址，再决定是否等待/兜底。
@@ -4193,8 +3963,6 @@ object SessionController {
                         )
                         if (client.pairingTerminal) {
                             // 把「画面能用、但为什么没声音」写在连接当场，而不是等用户来问。
-                            // 旧日志对这类会话的说法是「加密 SETUP 被拒（403）」/「弹窗里没勾声音」，
-                            // 两条都是假线索（1.1.2 起 `audioEnabledForSession` 默认就是 true）。
                             appendLog(
                                 "AIRPLAY: ⚠ 本会话无共享密钥（车机拒绝配对）：画面正常，**音频与触摸不可用**。" +
                                     "要恢复声音需在车机侧删掉本机的配对记录后重连",
@@ -4264,14 +4032,6 @@ object SessionController {
                             }
                             phaseHint = "正在协商画面参数"
                             connectBudget.enter(ConnectStage.FIRST_FRAME)
-                            // 记录会话凭据：投影授权晚于连接时用于动态补启音频。
-                            // 用 client.currentEndpoint 而非 effectiveEndpoint：配对期间
-                            // mDNS 刷新过端点时，真正连上的是 client 里的地址（2026-10-18：
-                            // 0x4301 的定长 IP 字段带 NUL，mDNS 给的是干净地址，取旧值
-                            // 会让视频端口/keepAlive 用脏地址 → 一律解析失败）。
-                            currentSharedSecret = sessionKey
-                            currentAudioHost =
-                                client.activeHost ?: EndpointHosts.candidates(client.currentEndpoint.ipAddresses).firstOrNull()
                             val hidProfiles = HidReportProfiles()
                             val touchGeneration = CarLifeHijack.beginTouchInput()
                             val touchContext = context.applicationContext
@@ -4415,7 +4175,7 @@ object SessionController {
                                             }
                                         voiceKey.onSiriAction(
                                             action,
-                                            sendStopOnRelease = client.receiverIdentity() != "DELPHI AUDI 3162",
+                                            sendStopOnRelease = false,
                                         )
                                     }
 
@@ -4458,44 +4218,6 @@ object SessionController {
                                         )
                                 }
                             }
-                            // 「半握手」判定（2026-11-02 MBUX 两轮实测）：
-                            // SETUP 回了 200，但 /info 一条 displays 都没给、事件通道还连不上——
-                            // 车机只是答应了前半段，后面什么都不通。此时按手机屏幕尺寸
-                            // 兜一个画布硬推没有任何意义（屏上不会出现画面，触摸也没通路），
-                            // 只会把「连不上」演成「连上了但黑屏」。
-                            //
-                            // 前提是**确实有事件口可连**：接收端压根没下发 eventPort 时
-                            // `connectEventChannel` 是「没试过」而不是「连不上」，把它当证据
-                            // 会误判一台本来能用的车（这类固件正是画布兜底要照顾的对象）。
-                            val eventChannelRejected = setup.eventPort != 0 && !eventChannelOk
-                            if (!setup.displayFromCar && eventChannelRejected) {
-                                appendLog(
-                                    "AIRPLAY: ⚠ 车机侧 CarPlay 服务半握手——SETUP 回了 200，" +
-                                        "但 /info 无 displays 且事件口连不上（端口 ${setup.eventPort}）",
-                                )
-                                appendLog(
-                                    "AIRPLAY: 本轮不再按手机尺寸兜底硬推——请重启车机侧 CarPlay" +
-                                        "（中控把 CarPlay 关掉再打开，或熄火重上电）后重连",
-                                )
-                                phaseHint = "CarPlay 异常，请重启车机"
-                                uiHintSink?.invoke(
-                                    "请在车机上重启 CarPlay 后重试",
-                                )
-                                runCatching { client.close() }
-                                return@run
-                            }
-                            if (!setup.displayFromCar) {
-                                appendLog(
-                                    "AIRPLAY: ⚠ /info 没有 displays——画布按本机横屏兜底，" +
-                                        "比例与触摸映射都可能不准（事件口" +
-                                        when {
-                                            eventChannelOk -> "已连上，先按兜底画布继续"
-                                            setup.eventPort == 0 -> "接收端未下发，先按兜底画布继续"
-                                            else -> "也没连上"
-                                        } +
-                                        "）",
-                                )
-                            }
                             if (!eventChannelOk) {
                                 appendLog(
                                     "AIRPLAY: ⚠ 事件通道未建立——触摸/车机媒体键/资源仲裁本轮都收不到" +
@@ -4504,11 +4226,7 @@ object SessionController {
                             }
                             // 资源声明（must）：真车对未声明资源的屏幕流 SETUP 直接 400
                             client.assertModes()
-                            // HID 输入模式武装：/info hidDevices（奥迪字符串 "0"/"1"，触摸="1"）。
-                            // display features=0x08（高保真触摸）已声明，缺这步车机不发 hidSendReport。
-                            setup.hidDeviceUuids.forEach { uuid ->
-                                client.sendHidSetInputMode(uuid, mode = 0)
-                            }
+                            client.declareInputMode(setup.hidDeviceUuids)
                             val screen = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.SCREEN_SETUP) { client.runScreenStream(sessionKey, setup.displayUuid) }
                             if (screen != null) {
                                 // 地址取 client 真正连通的那个（配对期间可能被 mDNS 刷新过）：
@@ -4522,9 +4240,6 @@ object SessionController {
                                     client.startKeepAlive(host, setup.keepAlivePort!!)
                                 }
                                 client.startFeedbackLoop()
-                                // iAP 隧道（type-130）：车机→手机的 iAP2 数据（触摸 HID 载体）。
-                                // 建立失败不阻塞会话（触摸不可用但视频照常）。
-                                client.runIapTunnel(sessionKey)
                                 // 关键时序（2026-10-17 奥迪定谳）：屏幕 SETUP 后必须尽快连上
                                 // dataPort——车机有 ~2s 看门狗。音频 SETUP 实测要 ~2.1s，
                                 // 若排在前面，端口连接迟到即触发车机 reset 控制通道
@@ -4535,64 +4250,16 @@ object SessionController {
                                 var pendingVideoH = 0
                                 var pendingVideoDensity = 0
                                 if (host != null) {
-                                    // 车机画布向下对齐偶数（H.264 要求）：虚拟屏/合成器/编码器
-                                    // 三方必须同一尺寸，故在源头对齐（VideoSender 内另有兜底）
-                                    val streamW =
-                                        (setup.displayWidth.coerceAtLeast(320) / 2) * 2
-                                    val streamH =
-                                        (setup.displayHeight.coerceAtLeast(180) / 2) * 2
-                                    // 目标帧率：车机 `/info displays[0].maxFPS` 说了算，
-                                    // 车机没声明按 60（判定见 video/StreamFps.kt）。
-                                    val sessionTargetFps = StreamFps.resolve(setup.maxFps)
-                                    activeTargetFps = sessionTargetFps
-                                    // 合成器出帧节奏跟着走：attach 时按 60 建（那时还没
-                                    // SETUP），车机上限要到这一刻才知道。不同步的话
-                                    // 多出来的帧会白白送去编码再丢掉。
-                                    VirtualLauncher.setStreamFps(sessionTargetFps)
-                                    // 记录「车机通告分辨率」原值：英雄卡与「显示」卡片要如实
-                                    // 展示车机画布与实际码流尺寸。
-                                    activeCarWidth = setup.displayWidth
-                                    activeCarHeight = setup.displayHeight
-                                    activeCarResolutionFromCar = setup.displayFromCar
-                                    // 触摸坐标从车机通告视图映射到本地画布，保留尺寸对齐后的映射。
-                                    TouchRouter
-                                        .setCoordinateScale(
-                                            setup.displayWidth,
-                                            setup.displayHeight,
-                                            streamW,
-                                            streamH,
-                                        )
-                                    // CarLife 劫持链路用自己的坐标映射（车机视图 → 手机视频），
-                                    // 这里只需把车机通告的视图尺寸交给它
-                                    CarLifeHijack.setViewSize(setup.displayWidth, setup.displayHeight)
-                                    // 同时把车机真实分辨率转给 CarLife 引擎（98311 width/height），
-                                    // 让引擎按车机画布编码——取代此前写死的 1920×1080 白申请。
-                                    // 只转「车机真正通告过」的画布：displayFromCar=false 是手机
-                                    // 横屏兜底的假画布，转过去会让引擎按手机尺寸编码，还会被
-                                    // CarCanvasMemory 当成车机画布记下来，越记越偏。
-                                    if (setup.displayFromCar) {
-                                        CarLifeHijack.setRequestedResolution(
-                                            setup.displayWidth,
-                                            setup.displayHeight,
-                                        )
-                                    }
+                                    val carCanvas = Q4HeadUnit.canvas
+                                    val (streamW, streamH) = carCanvas
+                                    val sessionTargetFps = Q4HeadUnit.MAX_FPS
+                                    TouchRouter.setCoordinateScale(streamW, streamH, streamW, streamH)
+                                    CarLifeHijack.setViewSize(streamW, streamH)
                                     pendingVideoW = streamW
                                     pendingVideoH = streamH
-                                    // dock 屏密度随画布短边等比（设计基准 1160×540@420dpi，
-                                    // 见 design/launcher-proto.html：dock 48dp=126px）：高分辨率
-                                    // 车机（测试台 2320×1080=2×）下 dock 文字/图标与奥迪同比例
-                                    // 放大——此前固定 420dpi，dock 相对画布减半显小（2026-10-17）。
-                                    // 上限 4×（4K 级画布）。
-                                    pendingVideoDensity =
-                                        (420f * minOf(streamW, streamH) / 540f)
-                                            .toInt()
-                                            .coerceIn(120, 1680)
-                                    // 直通模式下码流分辨率由 CarLife 决定（默认 1280×720，引擎
-                                    // 白名单还会把非标尺寸降档）：这里的构造值只是**兜底**，
-                                    // VideoConfig 真正声明的是车机画布（见 canvasSize），
-                                    // 不能用码流尺寸反过来改写声明——那会让车机按比屏幕小的
-                                    // 画布建解码器，整屏黑（2026-11-04 奥迪 3810 实测）。
-                                    val hijackMode = context != null && CarLifeHijack.isEnabled(context)
+                                    pendingVideoDensity = (420f * streamH / 540f).toInt()
+                                    // 固定申请 Q4 画布。实际 SPS 尺寸仍由 CarLife 提供。
+                                    val hijackMode = CarLifeHijack.isEnabled(context)
                                     val streamOutW: Int
                                     val streamOutH: Int
                                     if (hijackMode) {
@@ -4607,47 +4274,8 @@ object SessionController {
                                     // 英雄卡与「显示」卡片显示的就是它，不是申请值。
                                     activeStreamWidth = streamOutW
                                     activeStreamHeight = streamOutH
-                                    appendLog(
-                                        "DISPLAY: 车机 ${setup.displayWidth}×${setup.displayHeight}" +
-                                            (if (setup.displayFromCar) {
-                                                "（/info 通告）"
-                                            } else {
-                                                "（车机未通告·手机横屏兜底）"
-                                            }) +
-                                            " → 流 ${streamOutW}×${streamOutH}" +
-                                            "@${sessionTargetFps}fps（${StreamFps.describe(setup.maxFps)}）",
-                                    )
-                                    if (streamOutW != streamW || streamOutH != streamH) {
-                                        appendLog(
-                                            "DISPLAY: 码流尺寸由 CarLife 引擎决定（申请 " +
-                                                "${streamW}×$streamH，建链时刻 ${streamOutW}×$streamOutH）" +
-                                                "——引擎收到车机分辨率后会重建编码器，实际尺寸以界面显示为准",
-                                        )
-                                    }
-                                    // 落盘：下次还没连上时，界面也能显示「上次车机分辨率」，
-                                    // 而不是一片空白（用户问的就是「分辨率能不能从车机端看到」）。
-                                    appContext?.let { ctx ->
-                                        DisplayPrefs.recordSession(
-                                            ctx,
-                                            setup.displayWidth,
-                                            setup.displayHeight,
-                                            setup.displayFromCar,
-                                            streamOutW,
-                                            streamOutH,
-                                        )
-                                    }
+                                    appendLog("DISPLAY: Q4 ${streamW}×$streamH @${sessionTargetFps}fps，源 ${streamOutW}×$streamOutH")
                                     appendLog("VIDEO: VideoConfig 画布声明 = ${VideoCanvasMode.describe()}")
-                                    // 车机画布（/info 通告值）：既是「声明画布」模式的 params[1]，
-                                    // 也是「分离声明」模式的视口（params[3]/params[4]）。
-                                    val carCanvas: Pair<Int, Int>? =
-                                        if (setup.displayFromCar &&
-                                            setup.displayWidth > 0 &&
-                                            setup.displayHeight > 0
-                                        ) {
-                                            setup.displayWidth to setup.displayHeight
-                                        } else {
-                                            null
-                                        }
                                     // 断线重连时重新接管，已取消或被替换的 SETUP 不能再拉起车联。
                                     if (hijackMode && !mutate { CarLifeHijack.prewarm(context, ::appendLog) }) return@run
                                     videoSender =
@@ -4657,36 +4285,14 @@ object SessionController {
                                             frameCipher = screen.cipher,
                                             width = streamOutW,
                                             height = streamOutH,
-                                            noticeSize = if (hijackMode) io.github.shaonialife.carptocar.carlife.CarCanvasMemory.DEFAULT else null,
+                                            noticeSize = if (hijackMode) carCanvas else null,
                                             targetFps = sessionTargetFps,
                                             log = { line -> appendLog(line) },
                                             onRunningChanged = ::notifyConnectionStatusChanged,
-                                            keepAliveWithStats = setup.keepAliveSendStatsAsBody,
-                                            // VideoConfig 头声明的画布 = 车机 /info 通告的画布。
-                                            // 真车按它建解码器与 surface，与画布不符就黑屏
-                                            // （2026-11-04 奥迪 3810：画布 1412×654、直通码流
-                                            // 被引擎降档成 1280×720，照码流声明 → 整屏黑）。
-                                            canvasSize =
-                                                if (!VideoCanvasMode.sizeFromCanvas) {
-                                                    // 分离声明模式：params[1] 交给码流尺寸（见下方 liveSize），
-                                                    // 画布改由 viewAreaSize 走 40/44 那两个字段。
-                                                    null
-                                                } else {
-                                                    carCanvas?.let { size -> { size } }
-                                                },
-                                            // 视口（params[3] 原点 / params[4] 宽高）= 车机画布。
-                                            // 4580 的解析器把「解码尺寸」和「贴图尺寸」分开读，
-                                            // 所以码流只能 720p 时，正确做法是让视口仍是 1412×654
-                                            // 由车机缩放，而不是把解码尺寸改成画布值（会与 SPS 打架）。
-                                            viewAreaSize =
-                                                if (VideoCanvasMode.writeViewport) {
-                                                    carCanvas?.let { size -> { size } }
-                                                } else {
-                                                    null
-                                                },
-                                            // 直通模式：码流实际尺寸（98311 上报值），**仅作兜底**——
-                                            // 没有画布信息时才用它；有画布时不能用，否则画布会被
-                                            // 码流带偏（同理见 canvasSize 注释）。
+                                            keepAliveWithStats = true,
+                                            suppressStaleIdleIdr = client.q4.suppressStaleIdleIdr,
+                                            canvasSize = if (VideoCanvasMode.sizeFromCanvas) ({ carCanvas }) else null,
+                                            viewAreaSize = if (VideoCanvasMode.writeViewport) ({ carCanvas }) else null,
                                             liveSize =
                                                 if (hijackMode) {
                                                     { CarLifeHijack.videoSize }
@@ -4713,9 +4319,6 @@ object SessionController {
                                                 appContext?.let { ctx ->
                                                     AppOrientationCompat.resetAllAsync(ctx, ::appendLog)
                                                 }
-                                                // 音频拆链归因：起过音频却很快被拆 → 记下该档位
-                                                // 不兼容，下次连接自动换档（见 attributeAudioTeardown）。
-                                                attributeAudioTeardown()
                                             },
                                         )
                                     // 先连端口（车机看门狗），编码器等 RECORD 后再启动
@@ -4730,13 +4333,7 @@ object SessionController {
                                 //   屏幕 SETUP → 连数据端口 → RECORD → 起编码器（出帧）→ 音频 SETUP
                                 // 音频 SETUP 失败只丢声音，视频会话保持。
                                 var activationRecorded = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) { client.record() }
-                                // 4580（AUDI 3810 / DELPHI MIB3）：车机 HMI 要等 iAP2 控制会话
-                                // （链路 NORMAL + MFi 应答）就绪才激活 CarPlay——固件
-                                // `CCarPlayTestController` 在那之前一直是
-                                // "Waiting for required IAP2 information"，此时收到的 RECORD 它不认，
-                                // 现场就是「会话全绿、码流在送、屏幕全黑」。
-                                //
-                                // 正常车机走到这里链路早已 NORMAL → 整段跳过，行为零变化。
+                                // 保留控制会话晚到时的资源重新声明和补 RECORD。
                                 if (!client.controlSessionReady) {
                                     phaseHint = "等待车机控制认证"
                                     appendLog("MIB3: RECORD 时 iAP2 控制会话尚未就绪——等它就绪后补一次激活")
@@ -4744,9 +4341,7 @@ object SessionController {
                                         appendLog("MIB3: 控制会话已就绪 → 重新声明主屏资源并补发 RECORD")
                                         client.assertModes()
                                         activationRecorded = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) { client.record() }
-                                        setup.hidDeviceUuids.forEach { uuid ->
-                                            client.sendHidSetInputMode(uuid, mode = 0)
-                                        }
+                                        client.declareInputMode(setup.hidDeviceUuids)
                                     } else {
                                         appendLog(
                                             "MIB3: ${MIB3_REACTIVATE_WAIT_MS}ms 内控制会话仍未就绪" +
@@ -4827,20 +4422,8 @@ object SessionController {
                                         CarLifeHijack.onActualStreamSize = { w, h ->
                                             activeStreamWidth = w
                                             activeStreamHeight = h
-                                            appContext?.let { ctx ->
-                                                DisplayPrefs.updateLastStream(ctx, w, h)
-                                            }
-                                            val negotiated = activeCarWidth > 0 &&
-                                                (w != activeCarWidth || h != activeCarHeight)
-                                            appendLog(
-                                                "DISPLAY: 实际码流 ${w}×$h" +
-                                                    if (negotiated) {
-                                                        "（引擎降档，车机画布 " +
-                                                            "${activeCarWidth}×${activeCarHeight}）"
-                                                    } else {
-                                                        ""
-                                                    },
-                                            )
+                                                val (width, height) = Q4HeadUnit.canvas
+                                                appendLog("DISPLAY: 实际码流 ${w}×$h，Q4 画布 ${width}×$height")
                                         }
                                         // attach 之前取累计送达基准：「本次会话有没有送出过帧」以它为准。
                                         // 缓存回放（FirstFramePolicy）会在这里之后立刻 +N 帧，
@@ -4882,30 +4465,29 @@ object SessionController {
                                     )
                                 }
                                 val audioStarted = startAudioChannel(context, client, sessionKey, host)
-                                if (audioStarted) {
-                                    val q4 = currentClient === client && client.receiverIdentity() == "DELPHI AUDI 3162"
-                                    val useNavigation = q4 && controlReady && activeAudioProfile?.key == "100|media|32768|PCM"
-                                    if (q4 && !useNavigation) {
-                                        appendLog("ALT-AUDIO-PROBE: 101 skipped, controlReady=$controlReady media=${activeAudioProfile?.key}")
+                                if (!audioStarted) client.navigationUnavailableReason = "主音频未启动"
+                                if (audioStarted && currentClient === client) {
+                                    if (!controlReady) {
+                                        client.navigationUnavailableReason = "控制会话未就绪"
+                                        appendLog("ALT-AUDIO-PROBE: 101 skipped, controlReady=false")
                                     }
-                                    val navigationLease = if (useNavigation) audioEpoch.capture(client) else null
+                                    val navigationLease = if (controlReady) audioEpoch.capture(client) else null
                                     val alternate = if (navigationLease != null && sessionKey != null) {
                                         client.setupQ4AlternateAudio(sessionKey)
                                     } else {
                                         null
                                     }
-                                    // 流在 RECORD 之后加入：AirPlay 语义要求再发一次 RECORD
-                                    // 把新流纳入已激活的会话。缺这一步时车机对 SETUP 回 200
-                                    // 并给 dataPort，但不会真正播放（2026-10-17 奥迪实测：
-                                    // 音频包持续发送、采集内容非零，车机无声）。
+                                    // P3873 可以在追加 SETUP 时启动接收线程，车内出声仍涉及平台路由。
+                                    // 沿用已验证的追加激活顺序，保持 101 在 RECORD 成功之后启动。
                                     appendLog("AUDIO: 音频流已加入——补发 RECORD 激活（流后加入会话）")
                                     val recorded = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) { client.record() }
-                                    if (useNavigation) {
+                                    if (controlReady) {
                                         appendLog("ALT-AUDIO-PROBE: SETUP accepted=${alternate != null}, RECORD accepted=$recorded")
                                     }
+                                    if (!recorded && alternate != null) client.navigationUnavailableReason = "导航 RECORD 未通过"
                                     if (recorded && alternate != null && navigationLease != null && host != null) {
                                         audioEpoch.commit(navigationLease) {
-                                            val ducking = client.navigationPromptDucking(alternate.latencyMs)
+                                            val ducking = client.navigationPromptDucking(client.q4.restoreDelayMs(alternate.latencyMs))
                                             navigationAudioSender = NavigationAudioSender(host, alternate, ::appendLog, ducking).also { it.start() }
                                         }
                                     }
@@ -4916,7 +4498,6 @@ object SessionController {
                                 appendLog(
                                     "AIRPLAY: 主屏流 SETUP 失败——本轮不会有画面（事件口" +
                                         (if (eventChannelOk) "已连上" else "不通") +
-                                        "、/info " + (if (setup.displayFromCar) "有 displays" else "无 displays") +
                                         "）；若反复如此请在车机上重启 CarPlay",
                                 )
                                 phaseHint = "车机拒绝画面连接，请重试"

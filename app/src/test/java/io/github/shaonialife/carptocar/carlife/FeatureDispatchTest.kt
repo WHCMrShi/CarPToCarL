@@ -16,7 +16,6 @@ class FeatureDispatchTest {
     private class Harness(
         ordered: Boolean = true,
         matched: Boolean = true,
-        receiverManufacturerAndModel: () -> Pair<String?, String?>? = { null },
     ) {
         var waited = 0L
         var now = 100L
@@ -47,7 +46,6 @@ class FeatureDispatchTest {
             requestedFps = 60,
             encoderInitClock = { now }, keyFrameWait = { now += it },
             featureDispatchWait = { waited += it; onWait?.invoke() },
-            receiverManufacturerAndModel = receiverManufacturerAndModel,
         )
         init {
             running().set(true)
@@ -154,8 +152,9 @@ class FeatureDispatchTest {
             assertFalse(h.initialize(force = true))
             assertEquals(listOf(CarLifeProtocol.HU_INFO), h.commands)
             val device = CarLifeProtobuf.parse(h.packets.single().copyOfRange(8, h.packets.single().size))
-            assertNull(device.bytes(13))
-            assertNull(device.bytes(14))
+            assertEquals("1412x654", device.bytes(8)?.decodeToString())
+            assertEquals("DELPHI", device.bytes(13)?.decodeToString())
+            assertEquals("AUDI 3162", device.bytes(14)?.decodeToString())
             h.setField("connectionAttempts", 3)
             h.receive(CarLifeProtocol.MD_VERSION_MATCH, byteArrayOf(8, 1))
             h.awaitInit()
@@ -165,18 +164,6 @@ class FeatureDispatchTest {
             assertEquals(3, statistics.int(5))
             assertEquals(1, statistics.int(6))
             assertNotNull(statistics.int(7))
-        } finally { h.stop() }
-    }
-
-    @Test fun deviceInfoIncludesAlreadyAvailableReceiverMetadata() {
-        val h = Harness(matched = false) { "Audi" to "MMI" }
-        try {
-            h.receive(CarLifeProtocol.MD_INFO)
-            val packet = h.packets.single()
-            val device = CarLifeProtobuf.parse(packet.copyOfRange(8, packet.size))
-            assertEquals("Audi", device.bytes(13)?.decodeToString())
-            assertEquals("MMI", device.bytes(14)?.decodeToString())
-            assertEquals(listOf(CarLifeProtocol.HU_INFO), h.commands)
         } finally { h.stop() }
     }
 
@@ -281,17 +268,29 @@ class FeatureDispatchTest {
         } finally { h.stop() }
     }
 
-    @Test fun latestCarPlayCanvasIsUsedAtomicallyBeforeFirstInitWithoutEarlyResend() {
+    @Test fun encoderReplyCannotChangeQ4DeviceOrRecoveryCanvas() {
         val h = Harness()
-        h.onWait = {
-            h.hu.setRequestedResolution(1600, 720)
-            assertFalse(h.commands.contains(CarLifeProtocol.HU_VIDEO_ENC_INIT))
-        }
         try {
             h.startAndAwaitInit()
-            val packet = h.packets.single { ByteBuffer.wrap(it, 4, 4).int == CarLifeProtocol.HU_VIDEO_ENC_INIT }
-            assertArrayEquals(CarLifeProtocol.videoEncoderInfo(1600, 720, 60, needAdapterScreen = true),
-                packet.copyOfRange(8, packet.size))
+            h.receive(CarLifeProtocol.MD_VIDEO_ENC_INIT, CarLifeProtocol.videoEncoderInfo(1280, 720, 20))
+            assertEquals(1280 to 720, h.hu.negotiatedSize)
+            h.receive(CarLifeProtocol.MD_INFO)
+            assertTrue(h.initialize(force = true))
+
+            val displays = h.packets.filter { ByteBuffer.wrap(it, 4, 4).int == CarLifeProtocol.HU_INFO }
+            assertEquals(2, displays.size)
+            for (packet in displays) {
+                val device = CarLifeProtobuf.parse(packet.copyOfRange(8, packet.size))
+                assertEquals("1412x654", device.bytes(8)?.decodeToString())
+            }
+            val inits = h.packets.filter { ByteBuffer.wrap(it, 4, 4).int == CarLifeProtocol.HU_VIDEO_ENC_INIT }
+            assertEquals(2, inits.size)
+            for ((packet, fps) in inits.zip(listOf(60, 20))) {
+                assertArrayEquals(
+                    CarLifeProtocol.videoEncoderInfo(1412, 654, fps, needAdapterScreen = true),
+                    packet.copyOfRange(8, packet.size),
+                )
+            }
         } finally { h.stop() }
     }
 

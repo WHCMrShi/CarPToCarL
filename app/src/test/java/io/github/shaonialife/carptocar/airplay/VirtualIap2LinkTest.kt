@@ -11,7 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * MIB3 WiFi 隧道握手（VirtualIap2Link 服务端 × 裸引擎扮演车机客户端）。
+ * MIB3 Wi-Fi iAP2 握手（VirtualIap2Link 服务端 × 裸引擎扮演车机客户端）。
  *
  * 时序即 AADisplay 以 Frida 抓到的真机行为：手机 arm（发一次 detect）→ 车机 SYN →
  * 手机 SYN|ACK →（链路 NORMAL）手机 0x1D00 → 车机 0x1D01 → 手机 0x1D02+0xAA00 →
@@ -47,7 +47,11 @@ class VirtualIap2LinkTest {
         io.github.shaonialife.carptocar.iap2.AccessoryDeclaration.reset()
     }
 
-    private class Harness(private val legacyFileSession: Boolean = false, log: (String) -> Unit = {}) {
+    private class Harness(
+        private val legacyFileSession: Boolean = false,
+        respondToFirstMarker: Boolean = false,
+        log: (String) -> Unit = {},
+    ) {
         private var legacySynSent = false
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
@@ -67,11 +71,11 @@ class VirtualIap2LinkTest {
                     controlSent.add(it)
                     allControl.add(it)
                 },
-                tunnelWriter = { null },
                 // 关闭节拍线程：测试内确定性驱动（无重传干扰）
                 alive = { false },
                 nowMillis = { clock },
                 nowPlayingProvider = { nowPlaying },
+                respondToFirstMarker = respondToFirstMarker,
                 onAuthenticationFailure = { authenticationFailures++ },
                 onAuthenticationComplete = { authenticationCompletions++ },
             )
@@ -323,6 +327,85 @@ class VirtualIap2LinkTest {
         h.link.onCarBytes(Iap2LinkEngine.MARKER)
         assertTrue(h.controlSent.isEmpty())
         assertTrue(h.eventSent.isEmpty())
+    }
+
+    @Test
+    fun q4FirstCompleteMarkerAfterDetectStartsOneControlRound() {
+        val h = Harness(respondToFirstMarker = true)
+        val marker = Iap2LinkEngine.MARKER
+        h.link.begin()
+        h.link.onCarBytes(marker)
+        assertTrue(h.controlSent.isEmpty())
+        h.link.armMib3()
+        h.link.onCarBytes(marker.copyOf(5))
+        h.link.onCarBytes(marker + byteArrayOf(0))
+        repeat(2) { h.link.onCarBytes(marker.copyOf().apply { this[lastIndex] = 0 }) }
+        assertEquals(listOf(marker.toList()), h.controlSent.map { it.toList() })
+
+        h.link.onCarBytes(marker.copyOf())
+        assertEquals(2, h.controlSent.size)
+        val round = h.controlSent.last()
+        assertTrue(round.copyOfRange(0, marker.size).contentEquals(marker))
+        assertEquals(0x80, round[marker.size + 4].toInt() and 0xc0)
+        h.link.onCarBytes(marker)
+        assertEquals(2, h.controlSent.size)
+        assertTrue(h.eventSent.isEmpty())
+
+        // 用对端引擎验证完整 SYN 和原会话表能完成协商并启动控制会话。
+        h.car.enterNegotiating()
+        h.linkToCar()
+        h.carToLink()
+        assertEquals(Iap2LinkEngine.State.NORMAL, h.car.state)
+        assertEquals(listOf(0x1D00), h.controlFrames().map { it.second })
+    }
+
+    @Test
+    fun q4MarkerDoesNotRestartAnAlreadySynchronizedLink() {
+        val h = Harness(respondToFirstMarker = true)
+        h.link.armMib3()
+        h.car.start(0) // marker 与 SYN 同块到达，直接走原来的响应方路径。
+        h.exchangeUntilNormal()
+        assertEquals(Iap2LinkEngine.State.NORMAL, h.car.state)
+        assertEquals(listOf(0x1D00), h.controlFrames().map { it.second })
+        val before = h.allControl.size
+        repeat(2) {
+            h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS
+            h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        }
+        assertEquals(before, h.allControl.size)
+    }
+
+    @Test
+    fun q4LateMarkerWhileAwaitingFinalAckDoesNotRestartNegotiation() {
+        val h = Harness(respondToFirstMarker = true)
+        h.link.armMib3()
+        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.car.start(0)
+        h.carToLink()
+        val echo = h.controlSent.last()
+        assertEquals(0xc0, echo[4].toInt() and 0xc0)
+        val before = h.controlSent.size
+        h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS
+        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        assertEquals(before, h.controlSent.size)
+    }
+
+    @Test
+    fun q4FirstMarkerUsesExistingRetryIntervalAndRoundLimit() {
+        val h = Harness(respondToFirstMarker = true)
+        h.link.armMib3()
+        repeat(VirtualIap2Link.MAX_CONTROL_SYN_ROUNDS) { round ->
+            h.link.onCarBytes(Iap2LinkEngine.MARKER)
+            h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS - 1
+            h.link.onCarBytes(Iap2LinkEngine.MARKER)
+            assertEquals(2 + round, h.controlSent.size)
+            h.clock++
+        }
+        repeat(2) {
+            h.link.onCarBytes(Iap2LinkEngine.MARKER)
+            h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS
+        }
+        assertEquals(1 + VirtualIap2Link.MAX_CONTROL_SYN_ROUNDS, h.controlSent.size)
     }
 
     /**

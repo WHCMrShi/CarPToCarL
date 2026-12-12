@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.Q4HeadUnit
+
 import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.util.ConnectionResources
 
@@ -55,23 +57,10 @@ object CarLifeHijack {
     /** 上次探测结论（一行汇总），便于事后查看而不必翻日志。 */
     private const val KEY_CONNECT_TYPE_PROBE_RESULT = "carlife_connect_type_probe_result"
 
-    /**
-     * 首轮初始化顺序（默认开）：**98386 确认之后**才发第一条 98311。
-     *
-     * 2026-11-04 实证：唯一拿到 1412×654 的那次会话（13:18:53），第一条 98311 是在
-     * 引擎确认 98386 之后 0.45s 才发的；另外三次（11:20 / 13:09 / 13:35）都是热更新
-     * 路径的 98311 抢在 98386 之前 300ms 发出，引擎当场按白名单定档 1280×720。
-     * 关掉这个开关即回到「先 98311 再 98386」的老顺序，用于对照实验。
-     */
+    /** 首轮始终先发 98386 再发 98311，开关只选择本地等待节奏。 */
     private const val KEY_ORDERED_INIT = "carlife_ordered_init"
 
-    /**
-     * 会话稳定后的二次初始化（默认开）。
-     *
-     * 首条 98311 往往早于引擎创建编码器，引擎只把它记成「申请值」、实际仍按默认档编
-     * （65544 会原样回申请值，看着像成功，SPS 却还是 1280x720）。首帧之后补一次
-     * 98386→98311，引擎在已有编码器上重建，尺寸才真的变。关掉即回到「只发一次」。
-     */
+    /** 会话稳定后是否补发 98386 和 98311。实际编码尺寸仍以 SPS 为准。 */
     private const val KEY_SETTLE_REINIT = "carlife_settle_reinit"
 
     /**
@@ -150,17 +139,6 @@ object CarLifeHijack {
     /** 当前合并音频输出；生命周期线程更新，数据线程读取。 */
     @Volatile
     private var audioSink: CarLifeAudioSink? = null
-
-    /**
-     * TTS（导航播报）专用 sink。
-     *
-     * 为什么不复用 [audioSink]：TTS 是**独立音频流**（9241 端口），采样率常是 16k 单声道，
-     * 而且不能套用「音乐暂停 → 丢残留 PCM」的联动——导航恰恰多在音乐暂停时播报。
-     * 两者各自 configure，共用同一个 [io.github.shaonialife.carptocar.audio.AudioSender]
-     * （feedPcm 逐包带采样率，由发送端重采样到 48k 立体声）。
-     */
-    @Volatile
-    private var ttsSink: CarLifeAudioSink? = null
 
     /** 最近一条 CarLife 媒体信息（0x10035，歌名/歌手/封面）。供 iAP2 0x5001 转发。 */
     @Volatile
@@ -243,41 +221,12 @@ object CarLifeHijack {
     @Volatile
     private var logSink: ((String) -> Unit)? = null
 
-    /** 车机通告的视图尺寸（触摸报文坐标系），由会话建立时写入。 */
+    /** 会话的触摸坐标系，独立于 98311 申请尺寸和源 SPS 的实际编码尺寸。 */
     @Volatile
     private var viewW = 0
 
     @Volatile
     private var viewH = 0
-
-    /**
-     * 车机真实分辨率（编码分辨率申请）。
-     *
-     * 缓存原因见 [setRequestedResolution]：AirPlay SETUP 早于 CarLife 握手完成，
-     * 若只转发给当时还不存在的 client 会丢失。0 表示未收到过车机通告。
-     */
-    @Volatile
-    private var requestedW = 0
-
-    @Volatile
-    private var requestedH = 0
-
-    /**
-     * 首轮 `98311` 直接使用 Q4 固定画布（[CarCanvasMemory.DEFAULT]）。
-     *
-     * 引擎只在创建编码器之前认 98311 的宽高，而 CarLife+ 端口一开我们就得握手
-     * （此时还没连车机、拿不到 `/info` 画布），首轮必然早于画布到达。所以只能用
-     * Q4 已知的画布抢在引擎建编码器之前把值报对，首次安装和升级后的行为一致。
-     */
-    @Volatile
-    private var initialCanvasW = CarCanvasMemory.DEFAULT.first
-
-    @Volatile
-    private var initialCanvasH = CarCanvasMemory.DEFAULT.second
-
-    /** prewarm 时拿到的应用上下文，用于落盘「车机画布」（见 [setRequestedResolution]）。 */
-    @Volatile
-    private var appContext: android.content.Context? = null
 
     /** 触摸按下状态（HID 只给 down 布尔，需要自己合成 DOWN/MOVE/UP）。 */
     private val touchState = TouchPressState()
@@ -486,13 +435,8 @@ object CarLifeHijack {
         mediaArtworkEncodingCache = io.github.shaonialife.carptocar.media.ArtworkEncodingCache()
         logSink = log
         val app = context.applicationContext
-        appContext = app
-        // Q4 固定预置优先于旧缓存，避免升级后沿用此前的 720p 或其他车辆尺寸。
-        initialCanvasW = CarCanvasMemory.DEFAULT.first
-        initialCanvasH = CarCanvasMemory.DEFAULT.second
-        log(
-            "CARLIFE: Q4 首轮画布 $initialCanvasW×$initialCanvasH（固定预置，不依赖缓存或 CarPlay 时序）",
-        )
+        val (canvasWidth, canvasHeight) = Q4HeadUnit.canvas
+        log("CARLIFE: Q4 固定申请画布 $canvasWidth×$canvasHeight（含重连）")
         resetTouchState()
         touchCount = 0
         observedMaxX = 0
@@ -744,8 +688,6 @@ object CarLifeHijack {
         activeSourceEvidence = null
         audioSink?.stop()
         audioSink = null
-        ttsSink?.stop()
-        ttsSink = null
         resetTouchState()
         worker?.interrupt()
         worker = null
@@ -776,13 +718,10 @@ object CarLifeHijack {
                 logSink?.invoke("CARLIFE: 等待本机车联引擎监听 7240")
             }
             val sink: CarLifeAudioSink
-            val naviSink: CarLifeAudioSink
             synchronized(this) {
                 if (scope.isClosed) return
                 sink = CarLifeAudioSink(logSink ?: {})
-                naviSink = CarLifeAudioSink(logSink ?: {}, speech = true)
                 audioSink = sink
-                ttsSink = naviSink
             }
             // CarLife mixes music/navigation/prompts; no music-pause gate on this stream.
             val mediaState = CarLifeNowPlayingState()
@@ -810,14 +749,12 @@ object CarLifeHijack {
                 onStreamSize = { w, h -> if (!scope.isClosed) onActualStreamSize?.invoke(w, h) },
                 onAudioFormat = { rate, channels -> if (!scope.isClosed) sink.configure(rate, channels) },
                 onAudioPcm = { pcm, size -> if (!scope.isClosed) routeAudio(sink, pcm, size) },
-                // Q4 routes 9241 exclusively to type 101. Other receivers use the media sink.
-                onTtsFormat = { rate, channels -> if (!scope.isClosed) naviSink.configure(rate, channels) },
+                // 9241 独立语音只进 101。媒体 PCM 仍由上面的 onAudioPcm 处理。
                 onTtsPcm = { pcm, size, rate, channels, bits, generation, type ->
                     if (!scope.isClosed) {
-                        val handled = SessionController.routeQ4NavigationAudio(
+                        SessionController.routeQ4NavigationAudio(
                             pcm, size, rate, channels, bits, sourceIdentity, generation, type,
                         )
-                        if (!handled) routeAudio(naviSink, pcm, size)
                     }
                 },
                 onAudioGate = { active -> if (!scope.isClosed && nowPlayingState === mediaState) {
@@ -841,24 +778,10 @@ object CarLifeHijack {
                 settleReinit = settleReinit,
                 onProbeResult = { line ->
                     logSink?.invoke("CARLIFE: [探测] $line")
-                    appContext
-                        ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        ?.edit()
-                        ?.putString(KEY_CONNECT_TYPE_PROBE_RESULT, line)
-                        ?.apply()
-                },
-                // 首轮申请值 = Q4 固定画布 1412×654。
-                // 引擎只在建编码器之前认这个值，早报才能让它按车机画布编码；等 AirPlay
-                // `/info` 到了再改（setRequestedResolution）已经晚了，引擎只回一个确认值、
-                // 码流尺寸不动（2026-11-04 奥迪 3810：申请 1412×654 实编 1280×720 → 整屏黑）。
-                // 之后拿到的真实画布仍由 setRequestedResolution 覆盖并落盘。
-                initialWidth = initialCanvasW,
-                initialHeight = initialCanvasH,
-                receiverManufacturerAndModel = {
-                    val owner = io.github.shaonialife.carptocar.SessionController.currentClient
-                    owner?.receiverManufacturerAndModel()?.takeIf {
-                        !scope.isClosed && io.github.shaonialife.carptocar.SessionController.currentClient === owner
-                    }
+                    app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_CONNECT_TYPE_PROBE_RESULT, line)
+                        .apply()
                 },
             )
             val cleanup = AutoCloseable { hu.stop() }
@@ -899,13 +822,7 @@ object CarLifeHijack {
             }
             if (adopted) {
                 announcedWait = false
-                // SETUP 先于 client 创建的边界（requestedW/H 已缓存车机画布）：把它回放为
-                // 「申请值」，让引擎尝试按车机画布编码；确认值（videoWidth）仍由引擎回显，
-                // 不受影响。
-                if (requestedW > 0 && requestedH > 0) {
-                    hu.setRequestedResolution(requestedW, requestedH)
-                }
-                // 会话建立前缓存过 SPS：立刻用它校准触摸基准，别等下一帧关键帧。
+                // 源的 SPS 可能早于会话接入。补齐视频尺寸观测，触摸仍走视图坐标系。
                 spsPps?.let { hu.seedSps(it) }
                 // CarPlay 会话仍在、CarLife 换了一轮（引擎掉线重连 / 用户重开「无线连接」）：
                 // 车机手里的 avcC 与参考帧都是上一轮的，必须让视频层重发 VideoConfig、
@@ -941,8 +858,6 @@ object CarLifeHijack {
             }
             sink.stop()
             if (audioSink === sink) audioSink = null
-            naviSink.stop()
-            if (ttsSink === naviSink) ttsSink = null
             if (warmScope === scope) {
                 hasVideo = false
                 hasDeliveredVideo = false
@@ -1198,36 +1113,6 @@ object CarLifeHijack {
     ) {
         viewW = width
         viewH = height
-    }
-
-    /**
-     * 车机连上后把真实屏幕分辨率转给 CarLife 引擎，让它按车机画布编码。
-     *
-     * 与 [setViewSize] 的区别：这里写的是**编码分辨率申请**（98311 width/height），
-     * 而 setViewSize 写的是**触摸坐标映射**用的车机视图尺寸。两者通常同源
-     * （都来自 AirPlay SETUP 的 displayWidth/Height），但语义不同，分开命名避免混淆。
-     *
-     * **必须缓存**：AirPlay SETUP（此时调用本方法）通常早于 CarLife 握手完成（workerLoop
-     * 里 client 才创建），此前的实现 `client?.setRequestedResolution(...)` 在 client 为 null
-     * 时把分辨率直接丢了，导致 98311 永远报默认 1280×720、画面被拉伸（2026-10-25 实测）。
-     * 现在缓存下来，client 创建时作为 initialWidth/Height 传入。
-     *
-     * **同时落盘**（[CarCanvasMemory]）：下次开机 CarLife 端口先开、`/info` 后到，
-     * 只有记住上次画布才能让引擎在**建编码器之前**就用对尺寸——这条链路晚一步就救不回来。
-     * 只记车机真正通告过的画布：调用方只在 `displayFromCar == true` 时调本方法。
-     */
-    fun setRequestedResolution(
-        width: Int,
-        height: Int,
-    ) {
-        requestedW = width
-        requestedH = height
-        if (CarCanvasMemory.remember(appContext, width, height)) {
-            logSink?.invoke(
-                "CARLIFE: 已记录车机画布 ${width}×$height（Q4 首轮预置 1412×654）",
-            )
-        }
-        client?.setRequestedResolution(width, height)
     }
 
     /**

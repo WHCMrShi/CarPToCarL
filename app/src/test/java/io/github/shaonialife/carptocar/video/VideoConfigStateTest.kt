@@ -13,6 +13,7 @@ class VideoConfigStateTest {
     private val sps = byteArrayOf(0,0,0,1,0x67,66,0,30,1)
     private val pps = byteArrayOf(0,0,0,1,0x68,1)
     private val idr = byteArrayOf(0,0,0,1,0x65,1)
+    private val pFrame = byteArrayOf(0, 0, 0, 1, 0x61, 1)
     private class Output : ByteArrayOutputStream() {
         var configs = 0
         var fail = false
@@ -26,8 +27,17 @@ class VideoConfigStateTest {
         }
         override fun flush() { onFlush?.invoke() }
     }
-    private fun sender(out: Output, clock: () -> Long = { 1_000L }): VideoSender {
-        val s = VideoSender("127.0.0.1", 5000, StreamFrameCipher.ChaCha(ByteArray(32)),1412,654,log={},uptimeMillis=clock)
+    private fun sender(
+        out: Output,
+        suppress: Boolean = false,
+        withStats: Boolean = false,
+        log: (String) -> Unit = {},
+        clock: () -> Long = { 1_000L },
+    ): VideoSender {
+        val s = VideoSender(
+            "127.0.0.1", 5000, StreamFrameCipher.ChaCha(ByteArray(32)), 1412, 654,
+            log = log, uptimeMillis = clock, keepAliveWithStats = withStats, suppressStaleIdleIdr = suppress,
+        )
         val socket = object : java.net.Socket() { override fun getOutputStream() = out }
         VideoSender::class.java.getDeclaredField("socket").apply { isAccessible = true }.set(s,socket)
         assertTrue(s.startPassthrough())
@@ -35,6 +45,12 @@ class VideoConfigStateTest {
     }
     private fun field(s: VideoSender, name: String): Any? =
         VideoSender::class.java.getDeclaredField(name).apply { isAccessible = true }.get(s)
+    private fun idleTick(s: VideoSender, out: Output) {
+        for (method in listOf("maybeSendKeepAlive", "maybeResendIdleFrame")) {
+            VideoSender::class.java.getDeclaredMethod(method, java.io.OutputStream::class.java)
+                .apply { isAccessible = true }.invoke(s, out)
+        }
+    }
     private fun config(s: VideoSender, bytes: ByteArray, out: Output) {
         VideoSender::class.java.getDeclaredMethod("sendConfigFromNals", List::class.java, java.io.OutputStream::class.java, String::class.java, Boolean::class.javaPrimitiveType)
             .apply { isAccessible = true }.invoke(s,AnnexBNals.split(bytes),out,"test",true)
@@ -143,6 +159,78 @@ class VideoConfigStateTest {
                 assertEquals(1L, field(s, "idleResendCount"))
                 assertEquals(2L, s.framesSentTotal)
             }
+        } finally { s.stop() }
+    }
+
+    @Test fun q4KeepsNoticeAndLatestIdrButDoesNotReplayAnOlderPictureOverSourceVideo() {
+        var now = 1_000L
+        val out = Output()
+        val s = sender(out, suppress = true, withStats = true) { now }
+        try {
+            synchronized(requireNotNull(field(s, "submissionLock"))) {
+                assertTrue(s.pushNotice(listOf("waiting")) { _, _, _ -> NoticeFrameEncoder.NoticeFrame(sps + pps, idr) })
+                now += 1_100
+                idleTick(s, out)
+                assertEquals(2L, s.framesSentTotal)
+                assertTrue(s.submitSourceH264(sps + pps + idr, true))
+                assertTrue(s.submitSourceH264(pFrame, false))
+                repeat(2) {
+                    val before = out.size()
+                    now += 1_100
+                    idleTick(s, out)
+                    val wire = out.toByteArray()
+                    assertEquals(5, wire[before + 4].toInt())
+                    assertTrue(wire.size > before + 128)
+                    assertEquals(4L, s.framesSentTotal)
+                }
+                assertTrue(s.submitSourceH264(pFrame, false))
+                s.onSourceRestart("new-source")
+                assertFalse(s.submitSourceH264(pFrame, false))
+                assertTrue(s.submitSourceH264(sps + pps + idr, true))
+                now += 1_100
+                idleTick(s, out)
+                assertEquals(7L, s.framesSentTotal)
+                // CarLife 的回放缓存可能把 SPS 开头的非 IDR 也标为关键帧。
+                assertTrue(s.submitSourceH264(sps + pps + pFrame, true))
+                now += 1_100
+                idleTick(s, out)
+                assertEquals(8L, s.framesSentTotal)
+            }
+        } finally { s.stop() }
+    }
+
+    @Test fun oldIdleReplayRemainsWhenOptedOutOrTheReceiverUsesEmptyKeepAlive() {
+        for (withStats in listOf(true, false)) {
+            var now = 1_000L
+            val out = Output()
+            val s = sender(out, suppress = !withStats, withStats = withStats) { now }
+            try {
+                synchronized(requireNotNull(field(s, "submissionLock"))) {
+                    assertTrue(s.submitSourceH264(sps + pps + idr, true))
+                    assertTrue(s.submitSourceH264(pFrame, false))
+                    now += 1_100
+                    idleTick(s, out)
+                    assertEquals(3L, s.framesSentTotal)
+                }
+            } finally { s.stop() }
+        }
+    }
+
+    @Test fun sourceSpsLevelMismatchIsReportedOnceWithoutChangingAvcc() {
+        // Baseline 3.0，89×41 宏块，裁掉右侧 12 像素和下方 2 像素。
+        val sourceSps = byteArrayOf(0, 0, 0, 1, 0x67, 66, 0, 30, -12, 2, -56, 41, -13, -46)
+        val logs = mutableListOf<String>()
+        val out = Output()
+        val s = sender(out, log = { logs += it })
+        try {
+            assertTrue(s.submitSourceH264(sourceSps + pps + idr, true))
+            s.onSourceRestart("new-source")
+            assertTrue(s.submitSourceH264(sourceSps + pps + idr, true))
+            val warning = logs.single { it.contains("MaxFS=") }
+            assertTrue(warning.contains("1412x654") && warning.contains("3649") && warning.contains("MaxFS=1620"))
+            val wire = out.toByteArray()
+            assertEquals(30, wire[128 + 3].toInt())
+            assertArrayEquals(sourceSps.copyOfRange(4, sourceSps.size), wire.copyOfRange(136, 136 + sourceSps.size - 4))
         } finally { s.stop() }
     }
 

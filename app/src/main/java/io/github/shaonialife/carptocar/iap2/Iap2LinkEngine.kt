@@ -148,17 +148,6 @@ class Iap2LinkEngine(
     /** 采纳的对端 sync 载荷（协商回显/诊断用）。 */
     private var adoptedSynchronization: SynchronizationPayload? = null
 
-    /**
-     * 隧道（type-130）协商模式。DiPlay 的隧道链路引擎（Iap2LinkEngine.openTunnel，
-     * initiateNegotiation=true）有两个硬性期望（2026-08 字节级对照源码）：
-     *  1. 收到「ACK 但尚未收到对端 SYN」时立即判链路失败（die）——因此回显必须**先于**
-     *     裸 ACK 发出（回显帧 control=SYN|ACK 自带确认位，一帧即可完成对端协商）；
-     *  2. 其隧道为零 ACK 模式（maxRetransmissions=0/maxAcknowledgements=0），不会回
-     *     任何 ACK——等待「对端 ACK」完成协商会死锁，回显即视为协商完成。
-     * 默认 false：蓝牙（RFCOMM/事件通道）路径语义不变（Audi 需 ACK+回显、等最终 ACK）。
-     */
-    var echoFirst: Boolean = false
-
     /** 诊断：首次采纳对端会话表时回调（打印对端提议的会话表，便于真车排查）。 */
     var onPeerSynchronizationAdopted: ((SynchronizationPayload) -> Unit)? = null
 
@@ -501,16 +490,11 @@ class Iap2LinkEngine(
         }
         if (control and CONTROL_SYNCHRONIZE != 0) {
             val sync = SynchronizationPayload.decode(payload ?: ByteArray(0))
-            // echoFirst 模式下即使本引擎已 NORMAL 也继续处理对端 SYN 重发：对端引擎
-            // （DiPlay openTunnel）只从 TCP 读，若其 SYN 到达时我方隧道尚未建立，
-            // 首次回显会走错通道；其 500ms 的 SYN 重发让我们在隧道就绪后补上回显
-            // （parseAvailable 的帧扫描会丢弃重发中的 FF55 marker，无副作用）。
-            //
             // **只有纯 SYN（不带 ACK 位）才回 SYN|ACK**：SYN|ACK 说明对端在回应我们的
             // 发起方 SYN，属于「它已应答」的信号（见下方 ACK 分支），再回一条就会形成
             // 双方互回 SYN|ACK 的无限乒乓（单测暴露：两个引擎互相喂帧时协商永不收敛）。
             val isPureSyn = (control and CONTROL_ACKNOWLEDGEMENT) == 0
-            if (sync != null && isPureSyn && (state == State.NEGOTIATING || echoFirst)) {
+            if (sync != null && isPureSyn && state == State.NEGOTIATING) {
                 val firstAdoption = adoptedSynchronization == null
                 peerSynchronization = sync
                 adoptPeerTimings(sync)
@@ -537,7 +521,7 @@ class Iap2LinkEngine(
                 // 响应方（未发过 SYN）回显即视为协商完成：对端见到 SYN|ACK 后即认为
                 // 链路可用（MIB3 真机 iPhone 发完 SYN|ACK 立即发 0x1D00，不等 ACK）；
                 // 发起方仍等对端 ACK/数据（原语义）
-                if (echoFirst || !originatedSyn) completeNegotiationIfPending(nowMillis)
+                if (!originatedSyn) completeNegotiationIfPending(nowMillis)
             } else if (sync != null &&
                 !isPureSyn &&
                 adoptedSynchronization == null &&

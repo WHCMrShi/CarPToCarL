@@ -2,15 +2,10 @@ package io.github.shaonialife.carptocar.airplay
 
 import android.content.Context
 import android.os.SystemClock
-import io.github.shaonialife.carptocar.audio.AudioCodec
 import io.github.shaonialife.carptocar.audio.NavigationPromptDucking
-import io.github.shaonialife.carptocar.audio.AudioProfile
 import io.github.shaonialife.carptocar.audio.AudioSender
-import io.github.shaonialife.carptocar.audio.AudioTuning
+import io.github.shaonialife.carptocar.Q4HeadUnit
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
-import io.github.shaonialife.carptocar.iap2.Iap2Csm
-import io.github.shaonialife.carptocar.iap2.Iap2LinkPacket
-import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.net.EndpointHosts
 import io.github.shaonialife.carptocar.util.ConnectionResources
@@ -173,9 +168,9 @@ class AirPlayClient(
     /** pair-verify 之后启用：所有后续 RTSP 报文整体加密封装。 */
     private var cipher: ControlCipher? = null
 
-    /** 握手阶段缓存的 /info（音频协商用：audioType/格式/延迟按车机声明选）。 */
-    @Volatile
-    private var negotiatedInfo: Map<*, *>? = null
+    internal val q4 = Q4Adaptation.load(context)
+
+    @Volatile internal var navigationUnavailableReason: String? = null
 
     // ---- 对外流程 ----
 
@@ -868,13 +863,10 @@ class AirPlayClient(
             owned.add(resources)
             socket?.let(owned::add)
             eventCommandSocket?.let(owned::add)
-            iapTunnel?.socket?.let(owned::add)
             iapLink?.let(owned::add)
             socket = null
-            negotiatedInfo = null
             eventCommandSocket = null
             eventCommandCipher = null
-            iapTunnel = null
             iapLink = null
             cipher = null
             activeHost = null
@@ -920,13 +912,11 @@ class AirPlayClient(
         controlIapTx.shutdownNow()
     }
 
-    /**
-     * 声明 HID 输入模式（hidSetInputMode，FromDevice 方向——手机→车机的触摸启用命令）。
-     * 对照 catplay CommandHidSetInputMode {hidInputMode u8, uuid string}；
-     * uuid 为 /info hidDevices[].uuid 的十六进制串（DiPlay sendHidReport 同款 uid.toString(16)）。
-     * 奥迪 display features=0x08（高保真触摸）+ hidDevices 齐备，触摸无报文的最大嫌疑
-     * 是缺这一步武装。
-     */
+    /** P3873 的处理器只更新文本输入状态，不按 UUID 激活触摸。保留每个阶段的模式声明。 */
+    internal fun declareInputMode(uuids: List<String>) {
+        q4.inputDevices(uuids).forEach { sendHidSetInputMode(it, mode = 0) }
+    }
+
     fun sendHidSetInputMode(
         deviceUuidHex: String,
         mode: Int = 0,
@@ -1211,49 +1201,15 @@ class AirPlayClient(
             log("AIRPLAY: SETUP 应答不是字典")
             return null
         }
-        // 拉取主显示屏参数（跟随接收端屏幕方向；横屏车机应推横屏画面，触摸坐标也按此对齐）
-        // 这一路**不能静默失败**：/info 挂掉意味着显示屏几何、HID 设备（触摸）、音频能力
-        // 全部退回写死值。2026-10-20 宝马 iD9 就是在这里静默失败，日志只剩
-        // `hidDevices uuids=[]` / `displayUuid=null` 两个结果，看不到原因。
-        var infoRoot: Map<*, *>? = null
+        // 画布与音频配置固定。显示 UUID、HID 描述符和蓝牙标识取自当前会话。
         val infoMap = loadInfoWithDiagnostics()
         if (!checkSetupOwner(setupGeneration, "after-info")) return null
-        infoRoot = infoMap
-        // 候选屏全表。旧实现写死 `displays[0]`——多屏车机（大连屏/仪表）若先声明副屏，
-        // 画面就被推到那块屏上，比例与触摸坐标全错，而日志里看不出选错了。
-        // 选择规则与「只在车机声明 type 时才排序」的兼容性说明见 CarDisplayGeometry。
-        val screens = CarDisplayGeometry.screens(infoMap)
-        val selected = CarDisplayGeometry.select(screens)
-        if (screens.size > 1) {
-            log(
-                "AIRPLAY: /info 共 ${screens.size} 块屏候选：${CarDisplayGeometry.describe(screens)}" +
-                    " → 选中 displays[${selected?.index}]",
-            )
-        }
-        // 车机分辨率：`displays[].widthPixels/heightPixels`。宽容解析见 CarDisplayGeometry——
-        // 这里一旦静默落空，整条链路（流画布 / 虚拟屏 / CarLife 98311 / 触摸映射）就全部
-        // 按手机分辨率跑，画面比例当场错，所以成功与失败都必须落一条日志。
-        val carDisplay = selected?.let(CarDisplayGeometry::sizeOf)
-        val fallbackDisplay = phoneFallbackSize()
-        if (carDisplay == null) {
-            log(
-                "AIRPLAY: 车机未通告显示屏（/info displays 缺失或宽高非法）→ 兜底 " +
-                    "${fallbackDisplay.first}×${fallbackDisplay.second}（手机横屏尺寸；车机侧可能拉伸/黑边）；" +
-                    "HID 设备为空 → 车机不会发 hidSendReport（触摸不可用）",
-            )
-        } else {
-            log(
-                "AIRPLAY: 车机显示屏 ${carDisplay.text}（${carDisplay.source}）" +
-                    if (screens.size > 1) "，${screens.size} 块候选中的主屏" else "",
-            )
-        }
-        // /info 全量转储：找奥迪私有的数据流 UUID（type-130 的 clientTypeUUID 候选）、
-        // HID 设备描述（触摸）、以及任何我们没实现的能力声明
-        // uuid 原样保留（奥迪发字符串 "0"/"1"，DiPlay 用整数——hidSetInputMode 原样回传）
+        val display = (infoMap?.get("displays") as? List<*>)?.firstOrNull() as? Map<*, *>
+        val displayUuid = display?.get("uuid") as? String
         val parsedHidUuids = ArrayList<String>()
         // uuid → HID 描述符（媒体键记录需按下标取 Usage，触摸记录不需要但一并留存）
         val parsedHidDescriptors = HashMap<String, ByteArray>()
-        infoRoot?.let { root ->
+        infoMap?.let { root ->
             val summarizedLists = setOf("displays", "audioFormats", "audioLatencies")
             val summary =
                 root.entries.joinToString("; ") { (key, value) ->
@@ -1293,30 +1249,15 @@ class AirPlayClient(
                 timingPort = portOf(root["timingPort"]),
                 keepAlivePort = root["keepAlivePort"]?.let(::portOf)?.takeIf { it != 0 },
                 enabledFeatures = (root["enabledFeatures"] as? List<*>)?.map { it.toString() }.orEmpty(),
-                displayWidth = carDisplay?.width ?: fallbackDisplay.first,
-                displayHeight = carDisplay?.height ?: fallbackDisplay.second,
-                // 来源标记：UI 要据此区分「车机通告的」与「手机兜底的」，
-                // 后者意味着车机没执行 /info，画面比例与触摸都可能不准。
-                displayFromCar = carDisplay != null,
-                // /info 主屏的显示屏 UUID（真实 iPhone 会把它回填进屏幕流 SETUP）。
-                // 取**选中那块屏**的 uuid，不是 displays[0] 的——多屏车机上两者不是一回事，
-                // 车机会校验这个 uuid 与它下发的一致性。
-                displayUuid = selected?.uuid,
-                // 0 = 车机没声明。**不能兜成 30**：以前这里写 `?: 30`，凭空给一个
-                // 「车机要求 30fps」的画像，下游再也分不清「车机要 30」和「车机什么都没说」。
-                // 目标帧率的判定是「车机说了跟车机、没说按 60」（见 video/StreamFps.kt），
-                // 兜底值必须在源头保留「未声明」这一个状态。参考 CarVeX 的参数决策：
-                // 取「接收端声明」与「宿主能力」的较小值，未声明就别替它编一个。
-                maxFps = selected?.maxFps ?: 0,
+                displayUuid = displayUuid,
                 hidDeviceUuids = parsedHidUuids,
                 hidDescriptors = parsedHidDescriptors,
-                // 奥迪 MMI 0000 声明 true：屏幕流 keepAlive 用 opcode=5 带 bplist 统计体
-                keepAliveSendStatsAsBody = (infoRoot?.get("keepAliveSendStatsAsBody") as? Boolean) == true,
             )
         synchronized(connectionLock) {
             if (!checkSetupOwner(setupGeneration, "publish")) return null
-            negotiatedInfo = infoMap
+            navigationUnavailableReason = null
         }
+        log("Q4: ${q4.description()}")
         bluetoothDisableSession = BluetoothDisableSession(
             deviceId,
             (infoMap?.get("bluetoothIDs") as? List<*>)?.any {
@@ -1328,10 +1269,7 @@ class AirPlayClient(
         log(
             "AIRPLAY: ✓ SETUP 完成 eventPort=${info.eventPort} timingPort=${info.timingPort} " +
                 "keepAlive=${info.keepAlivePort ?: "无"} features=${info.enabledFeatures} " +
-                "display=${info.displayWidth}x${info.displayHeight}@" +
-                (if (info.maxFps > 0) "${info.maxFps}fps" else "车机未声明fps") +
-                (if (info.displayFromCar) "" else "（车机未通告·手机兜底）") +
-                " displayUuid=${info.displayUuid}",
+                "display=${Q4HeadUnit.display} displayUuid=${info.displayUuid}",
         )
         return info
     }
@@ -1377,8 +1315,7 @@ class AirPlayClient(
      * 隧道 CSM）。万一副连接让车机把主会话拆了，我们就丢掉整轮证据。延后探测即使出事，
      * 也能带着完整日志回来定位。
      *
-     * 探到 HID 设备就立刻补发 `hidSetInputMode`——触摸可能当场生效（显示屏几何本轮已定，
-     * 改不了，但输入通路可以不重建会话就补上）。
+     * 探到 HID 设备时补发输入模式。本轮显示屏几何保持不变。
      */
     private fun scheduleSideProbe(delayMillis: Long = 25_000) {
         val owner = socket ?: return
@@ -1401,8 +1338,8 @@ class AirPlayClient(
                     log("AIRPLAY: 侧信道 /info 成功但车机未声明 HID 设备 → 触摸不走 AirPlay HID 通路")
                     return@start
                 }
-                log("AIRPLAY: 侧信道拿到 HID 设备 $uuids → 补发 hidSetInputMode（触摸可能立即生效）")
-                uuids.forEach { uuid -> runCatching { sendHidSetInputMode(uuid, mode = 0) } }
+                log("AIRPLAY: 侧信道拿到 HID 设备 → 补发 hidSetInputMode")
+                runCatching { declareInputMode(uuids) }
         }
     }
 
@@ -1507,36 +1444,13 @@ class AirPlayClient(
         val timingPort: Int,
         val keepAlivePort: Int?,
         val enabledFeatures: List<String>,
-        /** 主显示屏参数（/info displays[0]，跟随接收端当前屏幕方向）。 */
-        val displayWidth: Int,
-        val displayHeight: Int,
-        /**
-         * 宽高是否真的来自车机（/info displays[0]）。
-         *
-         * false = 车机没通告、按手机横屏兜底——此时「车机分辨率」无从谈起，
-         * UI 必须照实标注，不能把兜底值当成车机参数展示。
-         */
-        val displayFromCar: Boolean = false,
         val displayUuid: String?,
-        /**
-         * 车机声明的解码帧率上限（`/info displays[0].maxFPS`）。
-         *
-         * **0 = 车机没声明**，不是「0fps」。目标帧率由 `video/StreamFps.kt` 判定：
-         * 有值跟随、0 按 60 声明。
-         */
-        val maxFps: Int,
-        /** /info hidDevices[].uuid 列表（0=触摸、1=旋钮；DiPlay 同款编号）。 */
         val hidDeviceUuids: List<String> = emptyList(),
         /**
          * uuid → HID 描述符。媒体键（Consumer Control）的 Array 报告字节是 Usage 数组下标，
          * 必须解析描述符才能得到正确映射（奥迪实测：按下「下一首」收 0x05=usages[5]=0xB5）。
          */
         val hidDescriptors: Map<String, ByteArray> = emptyMap(),
-        /**
-         * `/info.keepAliveSendStatsAsBody`：屏幕流 keepAlive 帧是否携带统计体
-         * （true → opcode=5 + bplist；false → opcode=2 空帧）。奥迪 3315 为 true。
-         */
-        val keepAliveSendStatsAsBody: Boolean = false,
     )
 
     /** 屏幕流协商结果。 */
@@ -1546,283 +1460,6 @@ class AirPlayClient(
         /** 帧加密方式：ChaCha20（已配对）或 AES-128-CTR（未配对会话）。 */
         val cipher: StreamFrameCipher,
     )
-
-    /**
-     * iAP 隧道（type-130 DataStream，对照 DiPlay IapTunnel）：现代 CarPlay 的 iAP2
-     * EA 数据通道——**车机→手机的 iAP2 消息（含触摸 HID）走这条加密 TCP**，
-     * 手机→车机走事件通道 iAPSendMessage 命令（[sendIap]）。
-     * 线格式：ChaCha 帧（2B LE 长度作 AAD + 密文 + 16B tag，nonce=8B LE 计数器，
-     * 密钥 = HKDF(shared, "DataStream-Salt$seed", "DataStream-Output-Encryption-Key")）
-     * ⊃ APTransportPackage（4B BE 总长，32B 头，偏移 16 处 type="comm"）→ body = iAP2 消息。
-     */
-    inner class IapTunnelClient(
-        val socket: Socket,
-        private val readKey: ByteArray,
-        private val logPrefix: String = "TUNNEL",
-        private val writeKey: ByteArray = readKey,
-    ) {
-        private var messageCount = 0
-        private val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
-
-        private val writeLock = Any()
-        private var writeCounter = 0L
-        private var writeFailureLogged = false
-
-        /** 「一次写出里含多帧」只在首轮记一行：常态是否合并，一眼能看出来。 */
-        @Volatile
-        private var splitLogged = false
-
-        /**
-         * 手机→接收端方向（隧道）写入：DiPlay 的隧道链路引擎**只从 TCP socket 读**
-         * （AirPlayIapTunnelStream 的 inbound=IapTunnel/TCP，outbound=事件通道），
-         * 因此发送端必须把 iAP2 链路字节以「ChaCha 帧（2B LE 长度作 AAD + 密文 + 16B tag）
-         * ⊃ APTransportPackage（4B BE 总长、偏移 16 处 type="comm"）」写进该 socket。
-         * 密钥与读取方向同源（OUTPUT 标签 = 手机→接收端方向，2026-08 对照源码确认）。
-         * 返回是否写出（socket 关闭/异常返回 false，调用方仅记录一次）。
-         */
-        fun writeIapBytes(bytes: ByteArray): Boolean {
-            if (socket.isClosed || !socket.isConnected || bytes.isEmpty()) return false
-            // **一帧一个传输单元**：链路引擎的输出缓冲里常常连着好几帧（SYN 标记 + 应答 +
-            // 数据帧），合成一个包写出去会让按「一次传输一个 iAP2 包」解析的接收端错位，
-            // 表现为投屏中途随机卡死（依据见 [Iap2LinkPacket.splitFrames]）。
-            // 切不开时 splitFrames 原样返回一个元素，行为与旧实现一致。
-            val frames = Iap2LinkPacket.splitFrames(bytes)
-            if (frames.size <= 1) return writeIapPackage(bytes)
-            if (!splitLogged) {
-                splitLogged = true
-                log("$logPrefix: 输出缓冲含 ${frames.size} 帧 → 已按帧拆成 ${frames.size} 个传输单元")
-            }
-            for (frame in frames) {
-                if (!writeIapPackage(frame)) return false
-            }
-            return true
-        }
-
-        /** 把一段链路字节封成**一个** comm 包写出（[writeIapBytes] 的单包实现）。 */
-        private fun writeIapPackage(bytes: ByteArray): Boolean {
-            if (socket.isClosed || !socket.isConnected) return false
-            return try {
-                val size = TUNNEL_PACKAGE_HEADER_BYTES + bytes.size
-                val plain = ByteArray(size)
-                plain[0] = (size ushr 24).toByte()
-                plain[1] = (size ushr 16).toByte()
-                plain[2] = (size ushr 8).toByte()
-                plain[3] = size.toByte()
-                plain[16] = 'c'.code.toByte()
-                plain[17] = 'o'.code.toByte()
-                plain[18] = 'm'.code.toByte()
-                plain[19] = 'm'.code.toByte()
-                bytes.copyInto(plain, TUNNEL_PACKAGE_HEADER_BYTES)
-                val aad =
-                    byteArrayOf(
-                        (size and 0xFF).toByte(),
-                        ((size ushr 8) and 0xFF).toByte(),
-                    )
-                // 计数器自增必须与写 socket 同锁：ChaCha nonce 乱序 = 对端解密失败
-                synchronized(writeLock) {
-                    val sealed =
-                        AirPlayCrypto.chachaSeal(
-                            writeKey,
-                            AirPlayCrypto.nonce64(writeCounter++),
-                            plain,
-                            aad,
-                        )
-                    val output = socket.getOutputStream()
-                    output.write(aad)
-                    output.write(sealed)
-                    output.flush()
-                }
-                writeFailureLogged = false
-                true
-            } catch (error: IOException) {
-                if (!writeFailureLogged) {
-                    writeFailureLogged = true
-                    log("$logPrefix: 写出失败 - ${error.message}")
-                }
-                false
-            }
-        }
-
-        fun startReading() {
-            val scope = resources
-            scope.start("iap-tunnel-reader") {
-                var pending = ByteArray(0)
-                var plaintext = ByteArray(0)
-                val buffer = ByteArray(16 * 1024)
-                try {
-                    val input = socket.getInputStream()
-                    while (!scope.isClosed && socket.isClosed == false) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        pending += buffer.copyOf(count)
-                        val decrypted = decryptFrames(pending)
-                        pending = decrypted.second
-                        plaintext += decrypted.first
-                        plaintext = parsePackages(plaintext)
-                    }
-                    log("$logPrefix: 通道关闭（EOF），共 $messageCount 条 iAP2 消息")
-                } catch (error: IOException) {
-                    log("$logPrefix: 读取结束 - ${error.message}")
-                }
-            }
-        }
-
-        /** ChaCha 帧解密（与 ControlCipher 同帧格式，独立计数器/密钥）。 */
-        private fun decryptFrames(buffer: ByteArray): Pair<ByteArray, ByteArray> {
-            val output = ArrayList<ByteArray>()
-            var offset = 0
-            while (buffer.size - offset >= 2) {
-                val length = (buffer[offset].toInt() and 0xFF) or ((buffer[offset + 1].toInt() and 0xFF) shl 8)
-                val frameLength = 2 + length + 16
-                if (buffer.size - offset < frameLength) break
-                val aad = buffer.copyOfRange(offset, offset + 2)
-                val sealed = buffer.copyOfRange(offset + 2, offset + frameLength)
-                val plain =
-                    AirPlayCrypto.chachaOpen(
-                        readKey,
-                        AirPlayCrypto.nonce64(tunnelReadCounter++),
-                        sealed,
-                        aad,
-                    )
-                output += plain
-                offset += frameLength
-            }
-            val rest = buffer.copyOfRange(offset, buffer.size)
-            return if (output.isEmpty()) ByteArray(0) to rest else output.reduce { a, b -> a + b } to rest
-        }
-
-        /** APTransportPackage 解析：4B BE 总长，32B 头，偏移 16 type="comm" → body=iAP2。 */
-        private fun parsePackages(buffer: ByteArray): ByteArray {
-            var offset = 0
-            while (buffer.size - offset >= 32) {
-                val size =
-                    ((buffer[offset].toInt() and 0xFF) shl 24) or
-                        ((buffer[offset + 1].toInt() and 0xFF) shl 16) or
-                        ((buffer[offset + 2].toInt() and 0xFF) shl 8) or
-                        (buffer[offset + 3].toInt() and 0xFF)
-                if (size < 32 || buffer.size - offset < size) break
-                val messageType = String(buffer, offset + 16, 4, Charsets.US_ASCII)
-                if (messageType == "comm") {
-                    onIapBytes(buffer, offset + TUNNEL_PACKAGE_HEADER_BYTES, size - TUNNEL_PACKAGE_HEADER_BYTES)
-                }
-                offset += size
-            }
-            return buffer.copyOfRange(offset, buffer.size)
-        }
-
-        private fun onIapBytes(bytes: ByteArray, offset: Int, length: Int) {
-            for (frame in parser.offer(bytes, offset, length)) {
-                messageCount++
-                // 保留隧道里的 HID 等消息供诊断，每帧只格式化一次自己的正文前缀。
-                if (frame.messageId != 0 || messageCount <= 20 || messageCount % 100 == 0) {
-                    log(
-                        "$logPrefix: iAP2 msg #$messageCount id=0x${frame.messageId.toString(16)} " +
-                            "(${Iap2MessageIds.nameOf(frame.messageId)}) body=${frame.body.size}B " +
-                            "hex=${hexPrefix(frame.body, 53)}",
-                    )
-                }
-                SessionTrace.csm(SessionTrace.Dir.RX, "airplay-iap", frame.messageId, frame.body)
-            }
-        }
-
-        private var tunnelReadCounter = 0L
-    }
-
-    /**
-     * SETUP type-130 iAP 隧道并连接车机 dataPort。失败返回 null（会话继续，触摸不可用）。
-     * 手机→车机方向用 [sendIap]（事件通道 iAPSendMessage）。
-     */
-    fun runIapTunnel(sessionKey: ByteArray?): IapTunnelClient? {
-        // 隧道 socket 用 DataStream 密钥加密，未配对会话没有共享密钥可派生 → 跳过。
-        if (sessionKey == null) {
-            log("TUNNEL: 未配对会话没有共享密钥——跳过 iAP 隧道（触摸不可用）")
-            return null
-        }
-        val owner = socket ?: return null
-        val scope = scopeFor(owner) ?: return null
-        val host = receiverHost() ?: return null
-        val seed = (System.currentTimeMillis() % 0x7FFF_FFFFL) + 1L
-        val connectionId = java.security.SecureRandom().nextLong() and Long.MAX_VALUE or 1L
-        val body =
-            BinaryPlist.encode(
-                linkedMapOf(
-                    "streams" to
-                        listOf(
-                            linkedMapOf<String, Any?>(
-                                "type" to 130L,
-                                "clientTypeUUID" to IAP_DATASTREAM_UUID,
-                                "seed" to seed,
-                                "streamConnectionID" to connectionId,
-                            ),
-                        ),
-                ),
-            )
-        val response =
-            try {
-                request("SETUP", "/", body, contentType = "application/x-apple-binary-plist")
-            } catch (error: IOException) {
-                log("TUNNEL: SETUP 失败 - ${error.message}")
-                return null
-            }
-        val (statusLine, responseBody) = response
-        if (!statusLine.contains("200")) {
-            log("TUNNEL: SETUP 应答 [$statusLine]（响应头：${response.diagnosticHead}）")
-            return null
-        }
-        val root =
-            try {
-                BinaryPlist.parse(responseBody) as? Map<*, *>
-            } catch (_: IllegalArgumentException) {
-                null
-            } ?: run {
-                log("TUNNEL: SETUP 应答解析失败")
-                return null
-            }
-        val streams = root["streams"] as? List<*>
-        val stream = streams?.firstOrNull() as? Map<*, *>
-        val dataPort = ((stream?.get("dataPort") as? Long) ?: 0L).toInt() and 0xFFFF
-        if (dataPort == 0) {
-            log("TUNNEL: SETUP 应答无 dataPort（streams=$streams）")
-            return null
-        }
-        val key =
-            AirPlayCrypto.hkdfSha512(
-                sessionKey,
-                "DataStream-Salt$seed".toByteArray(Charsets.US_ASCII),
-                "DataStream-Output-Encryption-Key".toByteArray(Charsets.US_ASCII),
-            )
-        val tcp =
-            try {
-                Socket()
-            } catch (error: IOException) {
-                return null
-            }
-        if (!scope.own(tcp)) return null
-        return try {
-            tcp.tcpNoDelay = true
-            tcp.connect(java.net.InetSocketAddress(host, dataPort), 5_000)
-            log("TUNNEL: ✓ iAP 隧道已建立 $host:$dataPort（seed=$seed）")
-            val client = IapTunnelClient(tcp, key)
-            synchronized(connectionLock) {
-                if (!owns(owner, scope)) { tcp.close(); return null }
-                iapTunnel = client
-            }
-            client.startReading()
-            client
-        } catch (error: IOException) {
-            log("TUNNEL: TCP 连接失败 - ${error.message}")
-            runCatching { tcp.close() }
-            null
-        }
-    }
-
-    /**
-     * 隧道客户端引用（DiPlay 形态）：事件通道虚拟链路（[VirtualIap2Link]）的**出站方向**
-     * 必须写进 type-130 TCP（DiPlay 的隧道链路引擎只从 TCP 读；其出站走事件通道，
-     * 与我们被动接收一致）。无隧道（Audi 事件通道形态）时出站继续走事件通道 [sendIap]。
-     */
-    @Volatile
-    private var iapTunnel: IapTunnelClient? = null
 
     private var sendIapCount = 0
 
@@ -1850,10 +1487,7 @@ class AirPlayClient(
 
     // ---- 事件通道上的虚拟 iAP2 链路 ----
     //
-    // 奥迪实测（2026-10-11）：车机通过 iAPSendMessage 发来 iAP2 链路层 marker
-    // （ff 55 02 00 ee 10）——它在事件通道上开了一条虚拟 iAP2 链路（type-130 TCP
-    // 被车机拒绝：200 但无 dataPort）。EA 数据（触摸 HID）走这条链路。
-    // 复用 [io.github.shaonialife.carptocar.iap2.Iap2LinkEngine] 完成握手与帧收发。
+    // P3873 不支持 type 130。实际链路在事件通道收包，在控制通道发包。
 
     @Volatile
     private var iapLink: VirtualIap2Link? = null
@@ -1919,9 +1553,9 @@ class AirPlayClient(
                     log = { line -> log(line) },
                     sendEventIap = ::sendIap,
                     sendControlIap = ::postControlIap,
-                    tunnelWriter = { iapTunnel },
                     alive = { resources === scope && !scope.isClosed && socket?.isClosed == false },
                     nowPlayingProvider = { nowPlayingSource?.invoke() },
+                    respondToFirstMarker = q4.firstMarker,
                     onAuthenticationFailure = {
                         scope.start("airplay-mfi-failure") {
                             if (owner != null) failMfiIfCurrent(owner, scope, generation)
@@ -1991,7 +1625,6 @@ class AirPlayClient(
      */
     private fun armMib3VirtualLink() {
         if (cipher == null) return
-        if (iapTunnel != null) return // DiPlay 隧道形态：不需要（也不该）布防
         obtainIapLink().armMib3()
     }
 
@@ -2093,7 +1726,7 @@ class AirPlayClient(
         val dataPort: Int,
         val controlPort: Int,
         val streamKey: ByteArray,
-        /** 协商出的采样率（Hz）：按车机声明选择，AudioSender 必须用同一值采集。 */
+        /** 两路 PCM 均为 48 kHz。 */
         val sampleRate: Int = 48_000,
         val latencyMs: Long = 0L,
     )
@@ -2101,9 +1734,6 @@ class AirPlayClient(
     /**
      * 端口解析：plist 端口是 u16，但部分固件按 2 字节有符号整数编码（>32767 读出为负），
      * 所以先取低 16 位再返回。
-     *
-     * **不能**借 [CarDisplayGeometry.positiveInt]：那个函数带 8192 上限（防分辨率字段
-     * 解析错位），而 TCP 数据端口常态在 49152 以上，套上去会全变 0，视频口直接连不上。
      */
     private fun portOf(value: Any?): Int {
         val raw =
@@ -2115,40 +1745,12 @@ class AirPlayClient(
         return raw and 0xFFFF
     }
 
-    /**
-     * 车机没通告显示屏时的画布兜底：手机屏幕的**横屏**尺寸（长边为宽）。
-     *
-     * 旧代码写死 1080×2320——那是手机的**竖屏**分辨率，当成车机画布用必然比例全错
-     * （画面转 90° 或被车机拉伸）。车机屏幕绝大多数是横向，按手机长边当宽至少能给出
-     * 一个同数量级、同画幅比例的画布。注意这只是兜底，`displayFromCar=false` 时
-     * UI 会明确标注，不能当成车机真实分辨率。
-     */
-    private fun phoneFallbackSize(): Pair<Int, Int> {
-        val metrics = context?.resources?.displayMetrics
-        val a = metrics?.widthPixels ?: 0
-        val b = metrics?.heightPixels ?: 0
-        if (a <= 0 || b <= 0) return 1280 to 720
-        val wide = maxOf(a, b) / 2 * 2
-        val short = minOf(a, b) / 2 * 2
-        return wide to short
-    }
-
     private companion object {
-        /** 主屏视频流类型（对照接收端 STREAM_TYPE_MAIN_SCREEN；100 是音频、130 是数据/iAP 隧道）。 */
+        /** 主屏视频流类型。 */
         const val SCREEN_STREAM_TYPE = 110L
 
         /** 主音频流类型（DiPlay STREAM_TYPE_MAIN_AUDIO；PCM 通路）。 */
         const val AUDIO_STREAM_TYPE = 100L
-
-        /**
-         * 高质量主音频流类型（catplay `StreamType::MainHighAudio`）。
-         *
-         * 部分车机（2026-10-20 Honda HFT / Alpine 8A250-30A 实测）的**真媒体通路**在这条：
-         * `type=102 media` 只声明 AAC-LC，而 `type=100 media` 只声明 PCM——往 100 推 PCM
-         * 时车机 SETUP 回 200、给 dataPort，却不消费（`/feedback` 的 sampleTime 恒 0），
-         * 约 6.5s 后把整条会话拆掉。
-         */
-        const val AUDIO_STREAM_TYPE_MAIN_HIGH = 102L
 
         /** 音频格式位：PCM 48000Hz 16bit 立体声（catplay AudioFormat 定义 1<<15）。 */
         const val AUDIO_FORMAT_PCM_48K_STEREO = 1L shl 15
@@ -2159,47 +1761,7 @@ class AirPlayClient(
         /** AAC-LC 44100Hz 立体声（1<<22；catplay `AAC_LC_44100_STEREO`）。 */
         const val AUDIO_FORMAT_AAC_LC_44K_STEREO = 1L shl 22
 
-        /** AAC-LC 48000Hz 立体声（1<<23；catplay `AAC_LC_48000_STEREO`）。 */
-        const val AUDIO_FORMAT_AAC_48K_STEREO = 1L shl 23
-
-        /**
-         * 媒体音频通道的 audioType（真 iPhone 媒体音频走这条）。
-         * 具体选哪个由 [negotiateAudio] 按车机 /info 的 audioFormats 决定——这里只是
-         * 「有 media 档时优先」的判据与其在 /info 缺失时的协议基线值。
-         */
-        const val AUDIO_TYPE_MEDIA = "media"
-
         private const val AUDIO_TYPE_TELEPHONY = "telephony"
-
-        /**
-         * 音频延迟兜底值（ms）：车机 /info 的 audioLatencies 里没给 outputLatencyMicros 时用。
-         * catplay 注释：AirPlay 推流最低 250ms 才稳定（clamp 32..2000）——兜底取 250。
-         */
-        const val AUDIO_LATENCY_FALLBACK_MS = 250L
-
-        /**
-         * AirPlay RTP 音频的压缩类型（SETUP 的 `ct` 字段）。
-         *
-         * 取值对照 AirPlay RTP 音频规范（UxPlay / shairport 的 `ct` 枚举）：0=unknown、
-         * 1=PCM、2=ALAC、4=AAC-LC、8=AAC-ELD。我们只产出 PCM 与 AAC-LC 两种。
-         *
-         * 只在音频 SETUP 被拒后的重试版里发（见 [runAudioStream]）：老车机忽略这个字段，
-         * 但真 iPhone 一定带，严格实现可能因为它缺失直接 400。
-         */
-        private fun compressionTypeOf(codec: AudioCodec): Long =
-            when (codec) {
-                AudioCodec.PCM -> 1L
-                AudioCodec.AAC_LC -> 4L
-            }
-
-        /** 车机音量 ≤ 这个值（dB）视为静音位（AirPlay 里 -144 约等于全静音）。 */
-        private const val MUTE_THRESHOLD_DB = -100f
-
-        /** 检测到静音位时抬到的音量（dB，0=最大；-25 属于中等偏小，不至于炸响）。 */
-        private const val SAFE_VOLUME_DB = -25.0f
-
-        /** 解析 `volume: -12.345678` 这类文本参数。 */
-        private val VOLUME_REGEX = Regex("volume:\\s*(-?[0-9.]+)")
 
         /**
          * SETUP 里的 iPhone 能力清单（接收端按「车机支持 ∩ 提议」计算 enabledFeatures，
@@ -2262,12 +1824,6 @@ class AirPlayClient(
         /** 屏幕流延迟（catplay c2a car_manager 实测值）。 */
         private const val SCREEN_LATENCY_MS = 25L
 
-        /** iAP DataStream 的 clientTypeUUID（DiPlay IAP_DATASTREAM_UUID，真 iPhone 同款）。 */
-        private const val IAP_DATASTREAM_UUID = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
-
-        /** 隧道 APTransportPackage 头长（4B BE 总长 + 12B 保留 + 4B type="comm" + 12B 保留）。 */
-        private const val TUNNEL_PACKAGE_HEADER_BYTES = 32
-
         /** RTSP 报文头结束分隔符与头部字段正则（请求/应答两条重组路径共用，勿再内联）。 */
         private val HEAD_SEPARATOR = "\r\n\r\n".toByteArray(Charsets.US_ASCII)
 
@@ -2291,397 +1847,75 @@ class AirPlayClient(
         }
     }
 
-    /**
-     * SETUP：协商主音频流（type 100，RTP over UDP）。
-     *
-     * 线格式与视频同族但传输不同：接收端在应答里开 **UDP** dataPort/controlPort，
-     * 手机把 PCM 帧按 [AudioSender] 的格式发过去。密钥 = HKDF(shared,
-     * "DataStream-Salt<音频 connId>", "DataStream-Output-Encryption-Key")。
-     *
-     * 字段按 catplay 发送端（`StreamDescriptionAudio::new`）对齐：
-     *  - `audioLatencyMs` 必填（接收端会读；漏发会让严格实现拆会话）
-     *  - `audioType` **按车机 /info 声明协商**（见 [negotiateAudio]）：媒体音频优先
-     *    `media` 通道；曾经写死 `compatibility` 时车机接受 SETUP、给端口、照收包，
-     *    但不接入播放通路（无声）——这是 2026-10-17 的主根因之一
-     *  - `streamConnectionID` 用随机正 i64（catplay 同款 `rand::random::<u64>()`）：时间戳
-     *    余数在短时间重连时会撞号
-     *  - 不额外 GET /info（实测多花 ~2.5s；/info 已在握手阶段拉过并缓存复用）
-     *
-     * 格式：优先 PCM 48k 立体声（bit15），车机只声明 44.1k 时退 bit11；采样率下发给
-     * [AudioSender] 保持一致。
-     */
-    fun runAudioStream(
-        sharedSecret: ByteArray,
-        profile: AudioProfile,
-        tuning: AudioTuning = AudioTuning.RAW_SPF,
-        /**
-         * 麦克风上行：>0 = 把**我们自己的 UDP 端口**写进这条流的 `dataPort`，
-         * 车机会把麦克风音频推到该端口（见 [MicUplink]）。0 = 纯下行（默认，行为不变）。
-         */
-        micPort: Int = 0,
-    ): AudioStreamInfo? {
-        // 档位由调用方按「车机 /info 声明的候选 + 本车机历史记忆」选定后传进来：
-        // 同一台车机上不同 audioType 档位的可用性完全不同（见 AudioProfile 注释），
-        // 单档失败就换下一档，而不是每次连接都盲试同一档。
-        val negotiation = profile
-        // 随机正 i64：BinaryPlist 按有符号整数编码，掩掉符号位避免负数
+    /** Q4 P3873 的两个下行 PCM 流。主路和辅路的请求字段不同，端口由本次 SETUP 分配。 */
+    internal fun setupQ4MediaAudio(sharedSecret: ByteArray): AudioStreamInfo? =
+        setupPcm(sharedSecret, AUDIO_STREAM_TYPE, q4.mediaMs)
+
+    internal fun setupQ4AlternateAudio(sharedSecret: ByteArray): AudioStreamInfo? {
+        navigationUnavailableReason = null
+        return setupPcm(sharedSecret, 101L, q4.navigationMs)
+    }
+
+    private fun setupPcm(sharedSecret: ByteArray, type: Long, latencyMs: Long): AudioStreamInfo? {
+        val media = type == AUDIO_STREAM_TYPE
+        val tag = if (media) "AUDIO" else "ALT-AUDIO-PROBE"
+        fun failed(reason: String): AudioStreamInfo? {
+            log("$tag: SETUP type=$type $reason")
+            if (!media) navigationUnavailableReason = reason
+            return null
+        }
+
+        val host = receiverHost() ?: return failed("未取得车机地址")
         val connectionId = (SecureRandom().nextLong() and Long.MAX_VALUE).coerceAtLeast(1L)
-        // spf 取值：AAC 一帧 1024 采样；PCM 与发送端每包 352 帧保持一致
-        val spfValue =
-            tuning.spf?.let {
-                if (profile.codec == AudioCodec.AAC_LC) it.toLong() else AudioSender.SAMPLES_PER_PACKET.toLong()
-            }
-        log(
-            "AIRPLAY: 音频协商 → audioType=${profile.audioType} " +
-                "format=0x${profile.formatBit.toString(16)} ${profile.sampleRate}Hz " +
-                "latency=${profile.latencyMs}ms（档位=${profile.label}，" +
-                "封装=${tuning.detail}，codec=${profile.codec.name}，" +
-                // 实际发出去的 spf：以前只打 tuning.detail（写死 1024），PCM 档其实发的是
-                // 352，日志里看着像"PCM 也用 1024"，排障时误导过。
-                "实际 spf=${spfValue ?: "不声明"}）",
+        val stream = linkedMapOf<String, Any>(
+            "type" to type,
+            "streamConnectionID" to connectionId,
+            "audioFormat" to if (media) AUDIO_FORMAT_PCM_48K_STEREO else (1L shl 14),
         )
-        // 请求体做两版（差别只在末尾的 ct/sr）。**默认发不带的那版**：
-        // 奥迪/别克/宝马这些已跑通的车机第一次就 200，永远走不到重试，
-        // 这次改动对它们零影响；ID7（Cinemo 组件）三档全 400 才需要第二版。
-        fun buildAudioBody(withCodecFields: Boolean): ByteArray =
-            BinaryPlist.encode(
-                linkedMapOf(
-                    "streams" to
-                        listOf(
-                            linkedMapOf<String, Any?>().apply {
-                                put("type", profile.streamType)
-                                put("streamConnectionID", connectionId)
-                                put("audioFormat", negotiation.formatBit)
-                                put("audioType", negotiation.audioType)
-                                put("audioLatencyMs", negotiation.latencyMs)
-                                // 麦克风上行（2026-11-08 修订）：真 iPhone 要麦时的做法不是另开一路
-                                // input=true 的流，而是把**自己的输入端口**写进主音频流的 dataPort
-                                // （shilapi/xcertplay 接收端的原话：input port，而非 downlink category，
-                                // 才是「手机请求麦克风」的信号）。车机看到有效端口就往这里推麦。
-                                // 端口方向与下行相反：这条我们只收不发。
-                                if (micPort > 0) put("dataPort", micPort.toLong())
-                                // 与 catplay 发送端（StreamDescriptionAudio::new）逐字段对齐：
-                                // input = 这条流是不是**麦克风上行**（车机 → 手机）：
-                                // 默认仅协商下行音频。
-                                // supportsRTPPacketRedundancy=false（我们不打包冗余帧）。
-                                // 缺这两个布尔时部分严格实现的接收端会按「未声明=不支持」处理，
-                                // 在音频通路初始化阶段就放弃该流。
-                                put("input", negotiation.isInput)
-                                put("supportsRTPPacketRedundancy", false)
-                                put("supportsHighAccuracyTimestamps", tuning.highAccuracyTimestamps)
-                                // spf = 每包样本帧数：AAC 一帧 1024，PCM 走 352。
-                                // 2026-10-20 Honda 实测：不声明 spf 时车机照样收包并按 44.1k
-                                // 实时消费，但喇叭无声——「按固定 SPF 排播」的实现需要这个值。
-                                spfValue?.let { put("spf", it) }
-                                // ct = 压缩类型、sr = 采样率：真 iPhone 的音频 SETUP 一定带这两个，
-                                // 我们此前一直没发（老车机忽略，严格的实现可能直接 400）。
-                                // 只在重试版里出现，避免改变已通过车机的首次请求。
-                                if (withCodecFields) {
-                                    put("ct", compressionTypeOf(negotiation.codec))
-                                    put("sr", negotiation.sampleRate.toLong())
-                                }
-                            },
-                        ),
-                ),
+        if (media) stream["audioType"] = "media"
+        stream["audioLatencyMs"] = latencyMs
+        if (media) {
+            stream["input"] = false
+            stream["supportsRTPPacketRedundancy"] = false
+            stream["supportsHighAccuracyTimestamps"] = false
+            stream["spf"] = AudioSender.SAMPLES_PER_PACKET.toLong()
+        }
+        val body = BinaryPlist.encode(linkedMapOf("streams" to listOf(stream)))
+        log("$tag: SETUP type=$type PCM48 s16 channels=${if (media) 2 else 1} latencyMs=$latencyMs")
+        val started = requestClock()
+        return try {
+            val (status, response) = request(
+                "SETUP",
+                "rtsp://$host:${endpoint.airPlayPort}/",
+                body,
+                timeoutMillis = if (media) 8_000 else 3_000,
+                contentType = "application/x-apple-binary-plist",
             )
-        val host = endpoint.ipAddresses.firstOrNull() ?: "receiver"
-        val startedAt = SystemClock.uptimeMillis()
-        var statusLine: String
-        var responseBody: ByteArray
-        var usedCodecFields = false
-        try {
-            val first =
-                request(
-                    "SETUP",
-                    "rtsp://$host:${endpoint.airPlayPort}/",
-                    buildAudioBody(false),
-                    // 8s：奥迪音频 SETUP 实测可能耗时 ~2.7s（车机侧资源仲裁）；异步读线程
-                    // 保证等待期间 feedback 心跳照常发送，长等待不再触发车机看门狗
-                    timeoutMillis = 8_000,
-                    contentType = "application/x-apple-binary-plist",
-                )
-            statusLine = first.statusLine
-            responseBody = first.body
-            if (!statusLine.contains("200")) {
-                // 400 = 请求体被拒（不是"格式不匹配"）。先按真 iPhone 的字段补齐再发一次：
-                // ct（压缩类型）/ sr（采样率）是标准字段，缺了可能被严格实现直接否掉。
-                log(
-                    "AIRPLAY: 音频 SETUP 被拒 [$statusLine]——按真 iPhone 的写法补齐 " +
-                        "ct=${compressionTypeOf(negotiation.codec)} sr=${negotiation.sampleRate} 后重试一次",
-                )
-                val retryStartedAt = SystemClock.uptimeMillis()
-                val retry =
-                    request(
-                        "SETUP",
-                        "rtsp://$host:${endpoint.airPlayPort}/",
-                        buildAudioBody(true),
-                        timeoutMillis = 8_000,
-                        contentType = "application/x-apple-binary-plist",
-                    )
-                statusLine = retry.statusLine
-                responseBody = retry.body
-                usedCodecFields = true
-                log(
-                    "AIRPLAY: 音频 SETUP 重试往返 ${SystemClock.uptimeMillis() - retryStartedAt}ms [$statusLine]" +
-                        (if (statusLine.contains("200")) "（补齐 ct/sr 后通过）" else "（补齐 ct/sr 仍被拒）"),
-                )
-            }
-        } catch (error: IOException) {
-            log("AIRPLAY: 音频流协商失败 - ${error.message}")
-            return null
-        }
-        log(
-            "AIRPLAY: 音频 SETUP 往返 ${SystemClock.uptimeMillis() - startedAt}ms [$statusLine]" +
-                (if (usedCodecFields) "（带 ct/sr 的重试版）" else ""),
-        )
-        if (!statusLine.contains("200")) {
-            log("AIRPLAY: 音频流协商应答 [$statusLine]")
-            return null
-        }
-        val root =
-            try {
-                BinaryPlist.parse(responseBody) as? Map<*, *>
-            } catch (error: IllegalArgumentException) {
-                null
-            } ?: run {
-                log("AIRPLAY: 音频流协商应答解析失败")
-                return null
-            }
-        val streams =
-            root["streams"] as? List<*> ?: run {
-                log("AIRPLAY: 音频流协商应答缺少 streams")
-                return null
-            }
-        // 应答里认**自己那条流**：同时存在媒体流与通话流时（通话中媒体流还活着，
-        // 或切换瞬间两条并存），type 完全一样（都是 100/102），只按 type 取会拿到
-        // 上一条流的 dataPort —— 包发到别人的端口上，症状是「SETUP 成功、车机全静音」。
-        // 先按 streamConnectionID 精确匹配，回显缺失时才退回 type（旧固件行为）。
-        val byConnectionId =
-            streams
-                .firstOrNull { entry ->
-                    val map = entry as? Map<*, *> ?: return@firstOrNull false
-                    (map["streamConnectionID"] as? Number)?.toLong() == connectionId
-                } as? Map<*, *>
-        val audio: Map<*, *> =
-            byConnectionId
-                ?: streams
-                    .firstOrNull { entry ->
-                        ((entry as? Map<*, *>)?.get("type") as? Long) == profile.streamType
-                    } as? Map<*, *>
-                ?: run {
-                    log("AIRPLAY: 音频流被拒绝（streams=$streams）")
-                    return null
-                }
-        if (byConnectionId == null) {
-            log("AIRPLAY: 应答未回显 streamConnectionID，按 type=${profile.streamType} 取流（多流并存时可能取错）")
-        }
-        val dataPort = portOf(audio["dataPort"])
-        if (dataPort == 0) {
-            log("AIRPLAY: 音频流未返回 dataPort（$audio）")
-            return null
-        }
-        val streamKey =
-            AirPlayCrypto.hkdfSha512(
+            val elapsed = requestClock() - started
+            val code = status.split(' ').getOrNull(1)
+            if (code != "200") return failed("车机拒绝音频 SETUP（$code，${elapsed}ms）")
+            val reply = BinaryPlist.parse(response) as? Map<*, *>
+            val audio = (reply?.get("streams") as? List<*>)
+                ?.filterIsInstance<Map<*, *>>()
+                ?.singleOrNull {
+                    (it["type"] as? Number)?.toLong() == type &&
+                        (it["streamConnectionID"] as? Number)?.toLong() == connectionId
+                } ?: return failed("车机应答未匹配本次音频流")
+            val port = portOf(audio["dataPort"])
+            if (port == 0) return failed("车机未分配音频端口")
+            val controlPort = portOf(audio["controlPort"])
+            val streamKey = AirPlayCrypto.hkdfSha512(
                 sharedSecret,
                 "DataStream-Salt$connectionId".toByteArray(Charsets.US_ASCII),
                 "DataStream-Output-Encryption-Key".toByteArray(Charsets.US_ASCII),
             )
-        log(
-            "AIRPLAY: ✓ 音频流协商成功（type=${profile.streamType} ${negotiation.audioType} " +
-                "format=0x${negotiation.formatBit.toString(16)} ${negotiation.sampleRate}Hz " +
-                "latency=${negotiation.latencyMs}ms）" +
-                "dataPort=$dataPort controlPort=${portOf(audio["controlPort"])} connId=$connectionId" +
-                (if (micPort > 0) " 已声明麦克风上行 micPort=$micPort" else "") +
-                " 全字段=$audio",
-        )
-        // 音频通路已建好，但「车机在收数据、喇叭没声」还剩一种很常见的原因：
-        // 接收端的 AirPlay 音量处于静音位（-144dB）——真 iPhone 会主动 SET_PARAMETER
-        // volume。这里先查一次（顺带把值记进日志），查到静音位就抬到 -25dB。
-        probeAndFixVolume(host)
-        return AudioStreamInfo(
-            streamConnectionId = connectionId,
-            dataPort = dataPort,
-            controlPort = portOf(audio["controlPort"]),
-            streamKey = streamKey,
-            sampleRate = negotiation.sampleRate,
-        )
-    }
-
-    /**
-     * 查询并纠正接收端音量（AirPlay 的 `GET_PARAMETER`/`SET_PARAMETER` + `volume`）。
-     *
-     * 为什么需要（2026-10-20 Honda 实测）：AAC-LC 通路建好后车机**在实时消费样本**
-     * （`/feedback` 的 `sampleTime` 按 44.1k 走），但喇叭全静音。真 iPhone 在会话里
-     * 会主动下发 `SET_PARAMETER volume`；接收端的 AirPlay 增益若停留在静音位
-     * （-144dB），表现就正好是「数据在流、声音没有」。
-     *
-     * 这里只做两件事：① 把车机当前音量记进日志（这是判断「静音位」的直接证据）；
-     * ② 若确实处于静音位（≤[MUTE_THRESHOLD_DB]），抬到 [SAFE_VOLUME_DB]。
-     * 查询失败/车机不支持都不影响主链路。
-     */
-    private fun probeAndFixVolume(host: String) {
-        val url = "rtsp://$host:${endpoint.airPlayPort}/"
-        val volume: Float? =
-            try {
-                val (status, body) =
-                    request(
-                        "GET_PARAMETER",
-                        url,
-                        "volume".toByteArray(Charsets.US_ASCII),
-                        timeoutMillis = 4_000,
-                        contentType = "text/parameters",
-                    )
-                val text = body.toString(Charsets.UTF_8).trim()
-                log("AIRPLAY: 车机音量查询 $status body=${text.take(160)}")
-                VOLUME_REGEX
-                    .find(text)
-                    ?.groupValues
-                    ?.get(1)
-                    ?.toFloatOrNull()
-            } catch (error: Exception) {
-                log("AIRPLAY: 车机音量查询失败 - ${error.message}（忽略，不影响音频流）")
-                null
-            }
-        // 查得到且不在静音位：尊重车机当前音量，不再覆盖。
-        if (volume != null && volume > MUTE_THRESHOLD_DB) return
-        // 查不到（Honda 实测返回 501 Not Implemented）时也要下发一次：
-        // 原来的实现直接 return，等于整个会话从没设置过接收端音量——若车机 AirPlay
-        // 增益停在静音位，症状就是「数据在流、喇叭无声」，而我们连日志都拿不到。
-        try {
-            val payload = String.format(java.util.Locale.US, "volume: %.6f", SAFE_VOLUME_DB)
-            val (status, body) =
-                request(
-                    "SET_PARAMETER",
-                    url,
-                    payload.toByteArray(Charsets.US_ASCII),
-                    timeoutMillis = 4_000,
-                    contentType = "text/parameters",
-                )
-            log(
-                if (volume == null) {
-                    "AIRPLAY: 车机不支持音量查询 → 仍下发音量 $SAFE_VOLUME_DB dB（$status ${body.size}B）"
-                } else {
-                    "AIRPLAY: 车机音量在静音位（$volume dB）→ 已设为 $SAFE_VOLUME_DB dB（$status ${body.size}B）"
-                },
-            )
-        } catch (error: Exception) {
-            log("AIRPLAY: 设置车机音量失败 - ${error.message}")
+            log("$tag: SETUP type=$type accepted=true dataPort=$port controlPort=$controlPort elapsedMs=$elapsed")
+            AudioStreamInfo(connectionId, port, controlPort, streamKey, latencyMs = latencyMs)
+        } catch (error: IOException) {
+            failed("音频 SETUP 通信失败（${error.javaClass.simpleName}）")
+        } catch (error: IllegalArgumentException) {
+            failed("音频 SETUP 应答无效")
         }
-    }
-
-    /**
-     * 按车机 `/info` 的 audioFormats / audioLatencies 生成**候选音频档位**（有序）。
-     *
-     * 与旧实现（只返回一个「协商结果」）的差别（2026-10-19 Honda HFT 实测）：
-     * 车机常常「接受某档位的 SETUP、给 dataPort、照收 UDP 包，但内部音频通路起不来」，
-     * 几秒后整条会话被拆。因此调用方必须能**换档重试**，这里返回全部合法档位。
-     *
-     * 规则：
-     *  1. 只取 `type=100`（主音频）；
-     *  2. 每个 `audioType` 档位按自己的 `audioOutputFormats` 位图匹配 PCM 格式
-     *     （48k 立体声 bit15 优先，其次 44.1k 立体声 bit11）；
-     *  3. 排序：默认 `media` 档优先（真 iPhone 媒体音频通路，奥迪实测唯一能出声的档）；
-     *     [preferCompat]=true 时反过来把非 media（compatibility 等）排前面——
-     *     部分车机 media 档只声明 44.1k 且其音频通路只吃 48k，只能用兼容档；
-     *  4. 延迟取该 (type, audioType) 在 audioLatencies 的 outputLatencyMicros，
-     *     取不到用 [AUDIO_LATENCY_FALLBACK_MS]。
-     * 拿不到 /info 时回退协议基线（media + PCM48k + 250ms），与改动前一致。
-     */
-    fun audioCandidates(preferCompat: Boolean = false): List<AudioProfile> {
-        val baseline =
-            listOf(
-                AudioProfile(AUDIO_TYPE_MEDIA, AUDIO_FORMAT_PCM_48K_STEREO, 48_000, AUDIO_LATENCY_FALLBACK_MS),
-            )
-        val info = negotiatedInfo ?: return baseline
-        val declared =
-            (info["audioFormats"] as? List<*>)
-                ?.mapNotNull { it as? Map<*, *> }
-                .orEmpty()
-        if (declared.isEmpty()) {
-            log("AIRPLAY: 车机 /info 未声明 audioFormats → 按协议基线尝试")
-            return baseline
-        }
-
-        // AAC-LC 保留为回退候选。Q4 优先走已声明的 PCM，避免 48k 音源重采样和编码。
-        val aac = mutableListOf<AudioProfile>()
-        // 音频档位优先 48K AAC：CarLife 恒输出 48K PCM（MAX_RATE=48000），若选 44.1K AAC
-        // 会被迫做一次 48K→44.1K 重采样，双晶振时钟域漂移在播放数分钟后累计成卡顿
-        // （Audi Q4 3873 实车稳定复现：music 3~5 分钟开始逐渐卡顿）。把 48K 排前面，
-        // 绝大多数同时声明两种 AAC 的车机直接走零重采样通路。
-        val aacOptions =
-            listOf(
-                Triple(AUDIO_STREAM_TYPE_MAIN_HIGH, AUDIO_FORMAT_AAC_48K_STEREO, 48_000),
-                Triple(AUDIO_STREAM_TYPE_MAIN_HIGH, AUDIO_FORMAT_AAC_LC_44K_STEREO, 44_100),
-                Triple(AUDIO_STREAM_TYPE, AUDIO_FORMAT_AAC_48K_STEREO, 48_000),
-                Triple(AUDIO_STREAM_TYPE, AUDIO_FORMAT_AAC_LC_44K_STEREO, 44_100),
-            )
-        aacOptions.forEach { (streamType, bit, rate) ->
-            declared
-                .filter { ((it["type"] as? Number)?.toLong()) == streamType }
-                .forEach { channel ->
-                    val output = (channel["audioOutputFormats"] as? Number)?.toLong() ?: 0L
-                    if ((output and bit) == 0L) return@forEach
-                    val audioType = (channel["audioType"] as? String)?.lowercase() ?: return@forEach
-                    // 媒体音频只走 media 档；compatibility/default 是提示音/兼容场景
-                    if (audioType != AUDIO_TYPE_MEDIA) return@forEach
-                    aac +=
-                        AudioProfile(
-                            audioType = audioType,
-                            formatBit = bit,
-                            sampleRate = rate,
-                            latencyMs = latencyFor(info, audioType, streamType),
-                            streamType = streamType,
-                            codec = AudioCodec.AAC_LC,
-                        )
-                }
-        }
-
-        // ---- 2) PCM 通路（只存在于 type=100）----
-        val formats = declared.filter { ((it["type"] as? Number)?.toLong()) == AUDIO_STREAM_TYPE }
-        val pcm = mutableListOf<AudioProfile>()
-        // 只考虑「媒体类」档位：车机还会声明 telephony / speechRecognition / alert 等档，
-        // 它们位图里同样有 PCM48k，但把媒体流推进语音/提示音通路只会得到怪声或无声。
-        // media / compatibility / default 这三档是收发两端都当作媒体通路的档位。
-        val mediaTypes =
-            formats.filter { channel ->
-                val type = (channel["audioType"] as? String)?.lowercase()
-                type == AUDIO_TYPE_MEDIA || type == "compatibility" || type == "default"
-            }
-        val pool = mediaTypes.ifEmpty { formats }
-        // 外层按格式（48k → 44.1k），内层按车机声明顺序：同档位时 48k 自然排在前面
-        listOf(AUDIO_FORMAT_PCM_48K_STEREO to 48_000, AUDIO_FORMAT_PCM_44K_STEREO to 44_100)
-            .forEach { (bit, rate) ->
-                pool.forEach { channel ->
-                    val output = (channel["audioOutputFormats"] as? Number)?.toLong() ?: 0L
-                    if ((output and bit) == 0L) return@forEach
-                    val type = (channel["audioType"] as? String)?.lowercase() ?: return@forEach
-                    pcm += AudioProfile(type, bit, rate, latencyFor(info, type, AUDIO_STREAM_TYPE))
-                }
-            }
-        // 媒体档最优先；其余按 compatibility → default 的熟悉度排序（组内保持 48k 先）
-        val priority = { type: String ->
-            when {
-                type == AUDIO_TYPE_MEDIA && !preferCompat -> 0
-                type == "compatibility" && !preferCompat -> 1
-                type == "compatibility" && preferCompat -> 0
-                type == AUDIO_TYPE_MEDIA && preferCompat -> 2
-                else -> 3
-            }
-        }
-        // 「兼容档」= 强制走 PCM 旧通路（跳过 AAC）：AAC-LC 在某些车机上会被 SETUP 直接
-        // 拒掉，留一个人工入口，免得自动候选每次都先撞一次墙。
-        val ordered =
-            pcm.sortedBy { priority(it.audioType) } +
-                (if (preferCompat) emptyList() else aac.distinctBy { it.key })
-        if (ordered.isEmpty()) {
-            log(
-                "AIRPLAY: 车机未声明可用的 AAC-LC / PCM 立体声格式" +
-                    "（共 ${declared.size} 档）→ 仍按基线尝试",
-            )
-            return baseline
-        }
-        log("AIRPLAY: 音频候选（按偏好）=${ordered.map { it.label }}")
-        return ordered.distinctBy { it.key }
     }
 
     /**
@@ -2794,74 +2028,6 @@ class AirPlayClient(
         }
     }
 
-    /** Negotiate the Q4's independently advertised Alternate Audio stream. */
-    internal fun setupQ4AlternateAudio(sharedSecret: ByteArray): AudioStreamInfo? {
-        val streamType = 101L
-        val pcm48kMono = 1L shl 14
-        val info = negotiatedInfo ?: return null
-        val declared = (info["audioFormats"] as? List<*>)
-            .orEmpty()
-            .filterIsInstance<Map<*, *>>()
-            .any { entry ->
-                (entry["type"] as? Number)?.toLong() == streamType &&
-                    entry["audioType"] == "default" &&
-                    (((entry["audioOutputFormats"] as? Number)?.toLong() ?: 0L) and pcm48kMono) != 0L
-            }
-        if (!declared) {
-            log("ALT-AUDIO-PROBE: skipped (101/default/PCM48 mono absent from /info)")
-            return null
-        }
-
-        val connectionId = (SecureRandom().nextLong() and Long.MAX_VALUE).coerceAtLeast(1L)
-        val latencyMs = latencyFor(info, "default", streamType)
-        val description = linkedMapOf(
-            "type" to streamType,
-            "streamConnectionID" to connectionId,
-            "audioFormat" to pcm48kMono,
-            "audioLatencyMs" to latencyMs,
-        )
-        val body = BinaryPlist.encode(linkedMapOf("streams" to listOf(description)))
-        val host = endpoint.ipAddresses.firstOrNull() ?: return null
-        log("ALT-AUDIO-PROBE: SETUP type=101 format=0x${pcm48kMono.toString(16)} PCM48 mono s16 latencyMs=$latencyMs")
-        return try {
-            val (status, response) = request(
-                "SETUP",
-                "rtsp://$host:${endpoint.airPlayPort}/",
-                body,
-                timeoutMillis = 3_000,
-                contentType = "application/x-apple-binary-plist",
-            )
-            val stream = if (status.split(' ').getOrNull(1) == "200") {
-                val reply = BinaryPlist.parse(response) as? Map<*, *>
-                (reply?.get("streams") as? List<*>)
-                    ?.filterIsInstance<Map<*, *>>()
-                    ?.singleOrNull { entry ->
-                        (entry["type"] as? Number)?.toLong() == streamType &&
-                            (!entry.containsKey("streamConnectionID") ||
-                                (entry["streamConnectionID"] as? Number)?.toLong() == connectionId)
-                    }
-            } else {
-                null
-            }
-            val dataPort = portOf(stream?.get("dataPort"))
-            val controlPort = portOf(stream?.get("controlPort"))
-            log("ALT-AUDIO-PROBE: $status, alternateDataPort=$dataPort controlPort=$controlPort accepted=${dataPort > 0}")
-            if (dataPort == 0) return null
-            val streamKey = AirPlayCrypto.hkdfSha512(
-                sharedSecret,
-                "DataStream-Salt$connectionId".toByteArray(Charsets.US_ASCII),
-                "DataStream-Output-Encryption-Key".toByteArray(Charsets.US_ASCII),
-            )
-            AudioStreamInfo(connectionId, dataPort, controlPort, streamKey, latencyMs = latencyMs)
-        } catch (error: IOException) {
-            log("ALT-AUDIO-PROBE: SETUP failed (${error.message})")
-            null
-        } catch (error: IllegalArgumentException) {
-            log("ALT-AUDIO-PROBE: invalid SETUP response (${error.message})")
-            null
-        }
-    }
-
     internal fun navigationPromptDucking(latencyMs: Long): NavigationPromptDucking {
         val scope = resources
         return NavigationPromptDucking(latencyMs) { duck ->
@@ -2888,45 +2054,6 @@ class AirPlayClient(
                 if (attempted) null else false
             }
         }
-    }
-
-    /** 该 (type, audioType) 档位声明的输出延迟（ms）；无有效值用兜底。 */
-    private fun latencyFor(
-        info: Map<*, *>,
-        audioType: String,
-        streamType: Long = AUDIO_STREAM_TYPE,
-        input: Boolean = false,
-    ): Long {
-        val key = if (input) "inputLatencyMicros" else "outputLatencyMicros"
-        val declaredMs =
-            (info["audioLatencies"] as? List<*>)
-                ?.mapNotNull { it as? Map<*, *> }
-                ?.firstOrNull {
-                    ((it["type"] as? Number)?.toLong()) == streamType &&
-                        (it["audioType"] as? String)?.lowercase() == audioType
-                }?.let { (it[key] as? Number)?.toLong() }
-                ?.takeIf { it > 0 }
-                ?.let { it / 1000 }
-        // 下限 250ms：车机声明的 outputLatencyMicros 只是它自己的输出延迟（实测 35ms），
-        // 拿它当端到端缓冲会让 WiFi 抖动直接变成欠载。catplay 对 AirPlay 镜像同样是
-        // `max(声明值, 250ms)`。
-        return declaredMs?.coerceAtLeast(AUDIO_LATENCY_FALLBACK_MS) ?: AUDIO_LATENCY_FALLBACK_MS
-    }
-
-    /**
-     * 车机身份文本（音频档位记忆的键来源）：只用 /info 里稳定的 model + manufacturer，
-     * 蓝牙名/固件串会随重连变化，不能进键。
-     */
-    fun receiverIdentity(): String {
-        val info = negotiatedInfo ?: return "unknown"
-        val manufacturer = (info["manufacturer"] as? String).orEmpty().trim()
-        val model = (info["model"] as? String).orEmpty().trim()
-        return "$manufacturer $model".trim().ifBlank { "unknown" }
-    }
-
-    internal fun receiverManufacturerAndModel(): Pair<String?, String?>? {
-        val info = negotiatedInfo ?: return null
-        return (info["manufacturer"] as? String) to (info["model"] as? String)
     }
 
     /**
@@ -3369,7 +2496,6 @@ class AirPlayClient(
                     else resources.also {
                         it.release(newSocket)
                         resources = ConnectionResources().also { next -> next.own(newSocket) }
-                        negotiatedInfo = null
                         socket = newSocket
                         activeAddress = address
                         activeHost = addressLiteral(address)

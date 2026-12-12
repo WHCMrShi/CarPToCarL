@@ -36,7 +36,7 @@ class RtspControlLoopbackTest {
         fun controlSocket(): Socket =
             AirPlayClient::class.java.getDeclaredField("socket").apply { isAccessible = true }.get(client) as Socket
 
-        fun readCSeq(method: String): Int {
+        fun readCSeq(method: String, onBody: (ByteArray) -> Unit = {}): Int {
             val head = StringBuilder()
             while (!head.endsWith("\r\n\r\n")) {
                 val byte = input.read()
@@ -46,13 +46,15 @@ class RtspControlLoopbackTest {
             val text = head.toString()
             assertTrue(text.startsWith("$method "))
             val length = text.substringAfter("Content-Length: ").substringBefore("\r").toInt()
-            assertEquals(length, input.readNBytes(length).size)
+            val body = input.readNBytes(length)
+            assertEquals(length, body.size)
+            onBody(body)
             return text.substringAfter("CSeq: ").substringBefore("\r").toInt()
         }
 
-        fun respond(cseq: Int, status: String, marker: String) {
-            val text = "RTSP/1.0 $status\r\nCSeq: $cseq\r\nX-Probe: $marker\r\nContent-Length: 0\r\n\r\n"
-            peer.getOutputStream().write(text.toByteArray())
+        fun respond(cseq: Int, status: String, marker: String, body: ByteArray = byteArrayOf()) {
+            val text = "RTSP/1.0 $status\r\nCSeq: $cseq\r\nX-Probe: $marker\r\nContent-Length: ${body.size}\r\n\r\n"
+            peer.getOutputStream().write(text.toByteArray() + body)
         }
 
         fun assertNoPending() {
@@ -88,14 +90,69 @@ class RtspControlLoopbackTest {
     @Test fun reversedSetupRepliesKeepTheirOwnRejectionHeaders() = Fixture().use { f ->
         val screen = f.calls.submit<Boolean> { f.client.runScreenStream(null, "test") == null }
         val first = f.readCSeq("SETUP")
-        val tunnel = f.calls.submit<Boolean> { f.client.runIapTunnel(ByteArray(32)) == null }
+        val other = f.calls.submit<Boolean> { f.client.runScreenStream(null, "other") == null }
         val second = f.readCSeq("SETUP")
-        f.respond(second, "403 Forbidden", "tunnel")
+        f.respond(second, "403 Forbidden", "other")
         f.respond(first, "400 Bad Request", "screen")
-        assertTrue(tunnel.get(3, TimeUnit.SECONDS))
+        assertTrue(other.get(3, TimeUnit.SECONDS))
         assertTrue(screen.get(3, TimeUnit.SECONDS))
-        assertTrue(f.logs.single { it.startsWith("TUNNEL: SETUP 应答 [RTSP/1.0 403") }.contains("X-Probe: tunnel"))
+        assertTrue(f.logs.single { it.startsWith("AIRPLAY: 流协商应答 [RTSP/1.0 403") }.contains("X-Probe: other"))
         assertTrue(f.logs.single { it.startsWith("AIRPLAY: 流协商应答 [RTSP/1.0 400") }.contains("X-Probe: screen"))
+        f.assertNoPending()
+    }
+
+    @Test fun q4PcmUsesFixedFormatsWithoutReceiverNameOrCapabilityLookup() = Fixture().use { f ->
+        val negotiation = f.calls.submit {
+            val secret = ByteArray(32)
+            val main = checkNotNull(f.client.setupQ4MediaAudio(secret))
+            assertEquals(7070, main.dataPort)
+            assertEquals(0, main.controlPort)
+            assertEquals(200L, main.latencyMs)
+            val nav = checkNotNull(f.client.setupQ4AlternateAudio(secret))
+            assertEquals(7071, nav.dataPort)
+            assertEquals(200L, nav.latencyMs)
+            assertTrue(f.client.record())
+        }
+        for (type in listOf(100L, 101L)) {
+            var connectionId = 0L
+            val cseq = f.readCSeq("SETUP") { body ->
+                val request = BinaryPlist.parse(body) as Map<*, *>
+                val stream = (request["streams"] as List<*>).single() as Map<*, *>
+                connectionId = stream["streamConnectionID"] as Long
+                assertTrue(connectionId > 0)
+                assertEquals(type, stream["type"])
+                assertEquals(200L, stream["audioLatencyMs"])
+                assertEquals(if (type == 100L) 0x8000L else 0x4000L, stream["audioFormat"])
+                if (type == 100L) {
+                    assertEquals("media", stream["audioType"])
+                    assertEquals(352L, stream["spf"])
+                    assertEquals(false, stream["supportsHighAccuracyTimestamps"])
+                    assertEquals(false, stream["input"])
+                } else {
+                    assertFalse(stream.containsKey("audioType"))
+                    assertFalse(stream.containsKey("spf"))
+                }
+            }
+            val reply = mapOf("type" to type, "streamConnectionID" to connectionId, "dataPort" to 6970L + type)
+            f.respond(cseq, "200 OK", "pcm", BinaryPlist.encode(mapOf("streams" to listOf(reply))))
+        }
+        f.respond(f.readCSeq("RECORD"), "200 OK", "activation")
+        negotiation.get(3, TimeUnit.SECONDS)
+        f.assertNoPending()
+    }
+
+    @Test fun rejectedMainAndMismatchedAlternateDoNotRetryOrSelectAnotherProfile() = Fixture().use { f ->
+        val result = f.calls.submit {
+            check(f.client.setupQ4MediaAudio(ByteArray(32)) == null)
+            check(f.client.setupQ4AlternateAudio(ByteArray(32)) == null)
+            assertTrue(f.client.record())
+        }
+        f.respond(f.readCSeq("SETUP"), "400 Bad Request", "main")
+        val wrongId = mapOf("type" to 101L, "streamConnectionID" to 0L, "dataPort" to 7071L)
+        f.respond(f.readCSeq("SETUP"), "200 OK", "alt", BinaryPlist.encode(mapOf("streams" to listOf(wrongId))))
+        f.respond(f.readCSeq("RECORD"), "200 OK", "still-open")
+        result.get(3, TimeUnit.SECONDS)
+        assertTrue(f.client.navigationUnavailableReason!!.contains("未匹配"))
         f.assertNoPending()
     }
 

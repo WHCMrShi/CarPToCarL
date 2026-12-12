@@ -302,8 +302,6 @@ class AudioSender(
         if (running.get()) silencePolicy.engineStopped()
     }
     fun endIdleFill() { silencePolicy.resumed() }
-    private val realInputSeen = AtomicBoolean(false)
-    val hasRealInput: Boolean get() = realInputSeen.get()
     private val continuity = AudioContinuityWindow()
     // 仅供诊断。由消费线程和保活线程在发送锁下更新，跨统计窗口保留。
     private var inPcmSilence = false
@@ -431,7 +429,6 @@ class AudioSender(
         if (size <= 0 || size > srcPcm.size) return
         val admitted = ingress?.offer(srcPcm, size, if (srcRate > 0) srcRate else sampleRate, if (srcChannels == 1) 1 else 2, speech) == true
         if (admitted) {
-            realInputSeen.set(true)
             lastRealFeedAt = android.os.SystemClock.uptimeMillis()
             silencePolicy.resumed() // Real PCM wins even if START was absent or delayed.
         }

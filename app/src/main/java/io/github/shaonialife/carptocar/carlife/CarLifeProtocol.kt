@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.Q4HeadUnit
+
 /**
  * CarLife 车机端（HU）协议常量与小工具。
  *
@@ -260,11 +262,7 @@ internal object CarLifeProtocol {
      * 1 os, 2 board, 3 bootloader, 4 brand, 5 cpuAbi, 6 cpuAbi2, 7 device, 8 display…
      * 早期按猜测把字符串写进 sdkInt 等整型位，对端 protobuf 解析抛异常后静默断链。
      */
-    fun deviceInfo(
-        display: String = "1280x720",
-        manufacturer: String? = null,
-        model: String? = null,
-    ): ByteArray =
+    fun deviceInfo(): ByteArray =
         pbString(1, "Android") +
             pbString(2, "msm8998") +
             pbString(3, "unknown") +
@@ -272,9 +270,9 @@ internal object CarLifeProtocol {
             pbString(5, "arm64-v8a") +
             pbString(6, "arm64-v8a") +
             pbString(7, "CarLifeVehicle") +
-            pbString(8, display) +
-            (manufacturer?.trim()?.takeIf { it.isNotEmpty() }?.let { pbString(13, it) } ?: ByteArray(0)) +
-            (model?.trim()?.takeIf { it.isNotEmpty() }?.let { pbString(14, it) } ?: ByteArray(0))
+            pbString(8, Q4HeadUnit.display) +
+            pbString(13, Q4HeadUnit.MANUFACTURER) +
+            pbString(14, Q4HeadUnit.MODEL)
 
     /**
      * 每多少个 P 帧插一个 I 帧。

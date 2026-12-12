@@ -73,6 +73,8 @@ class VideoSender(
     private val noticeSize: Pair<Int, Int>? = null,
     private val uptimeMillis: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val onRunningChanged: () -> Unit = {},
+    /** Q4 P3873：非空 opcode 5 可刷新屏幕接收计时，避免重放落后于当前画面的 IDR。 */
+    private val suppressStaleIdleIdr: Boolean = false,
 ) {
     private val width: Int = (width / 2) * 2
     private val height: Int = (height / 2) * 2
@@ -86,6 +88,7 @@ class VideoSender(
     /** 「画布 ≠ 码流」的提示每轮会话只打一次（config 会随每个 IDR 重发，否则刷屏）。 */
     @Volatile
     private var canvasMismatchLogged = false
+    private var sourceLevelMismatchLogged = false
 
     /**
      * 视频数据口的**唯一写锁**。
@@ -206,9 +209,7 @@ class VideoSender(
     /**
      * [onEnded] 是否已触发过（只触发一次）。
      *
-     * 直通/编码两条收尾路径都可能到达：保活线程写失败、帧线程收尾。重复触发会把
-     * 上层收尾做两遍（蓝牙门闸复位、暗幕解除、横屏复原都是幂等的，但
-     * `attributeAudioTeardown` 会重复记账，日志也会重复成两条）。
+     * 保活线程和帧线程都能到达收尾路径，只允许一次主辅音频和显示资源清理。
      */
     private val ended = AtomicBoolean(false)
     private var frameCounter = 0L
@@ -235,6 +236,9 @@ class VideoSender(
     /** 直通模式：最近一个 IDR 的 NAL（空闲时重发，防止车机超时拆链）。 */
     @Volatile
     private var lastIdrNals: List<NalSlice>? = null
+    // 仅在 submissionLock 内更新。提示图没有源代次，不能被当成真实源的参考画面。
+    private var idleSourceGeneration: Long? = null
+    private var newerSourcePicture = false
 
     /**
      * 最近一次成功发出的 csd（SPS/PPS NAL，含 NAL 头、不含起始码）。
@@ -639,7 +643,8 @@ class VideoSender(
         }
     }
     /**
-     * 空闲保活：CarLife 不再出帧时，周期性重发**最后一个 IDR**。
+     * 空闲保活：CarLife 不再出帧时，周期性重发仍适合作为保活画面的 IDR。
+     * Q4 的旧图在非空保活成功后由 [maybeSendKeepAlive] 作废。
      *
      * 车机侧只要视频流静默太久就判定「源断了」并拆整轮会话（2026-10-25 日志实测：
      * 音频一直在推、视频 0 帧超过 ~30s，车机发 EOF 断开）。CarLife 不产帧的常见
@@ -822,11 +827,13 @@ class VideoSender(
             }
             var hasSps = false
             var isIdr = false
+            var hasNonIdrSlice = false
             var onlyParameters = true
             for (i in nalUnits.indices) {
                 val type = nalUnits[i][0].toInt() and 0x1F
                 if (type == 7) hasSps = true
                 if (type == 5) isIdr = true
+                if (type in 1..4) hasNonIdrSlice = true
                 if (type != 7 && type != 8) onlyParameters = false
             }
             if (sourceFrame && q4Handover.waiting()) {
@@ -906,8 +913,14 @@ class VideoSender(
             }
             deliveryGate.summaryIfDue(writtenAtMs)?.let { log(it.describe()) }
             lastFrameAtMs = writtenAtMs
-            if (keyFrame || isIdr) {
+            // 缓存回放的 keyFrame 也可能仅表示以 SPS 开头。Q4 只允许实际 IDR 成为保活图。
+            val guardIdleReplay = suppressStaleIdleIdr && keepAliveWithStats && sourceFrame
+            if (isIdr || (keyFrame && !guardIdleReplay)) {
                 lastIdrNals = nalUnits.map { it.ownedCopy() }
+                idleSourceGeneration = if (guardIdleReplay) sourceGeneration else null
+                newerSourcePicture = false
+            } else if (guardIdleReplay && hasNonIdrSlice && idleSourceGeneration == sourceGeneration) {
+                newerSourcePicture = true
             }
             true
         } catch (error: Exception) {
@@ -1072,6 +1085,12 @@ class VideoSender(
             output.write(frame)
             output.flush()
         }
+        // 仅在非空 opcode 5 成功写出后撤销旧图。保活写失败仍由原有数据口重连路径处理。
+        if (newerSourcePicture && frame.size > HEADER_LEN) {
+            lastIdrNals = null
+            idleSourceGeneration = null
+            newerSourcePicture = false
+        }
         if (keepAliveCount <= 3 || keepAliveCount % 30 == 0L) {
             log(
                 "VIDEO: keepAlive #$keepAliveCount " +
@@ -1120,6 +1139,20 @@ class VideoSender(
         val spsSane = parsed != null &&
             parsed.first in 320..4096 && parsed.second in 180..2304
         val (cfgWidth, cfgHeight) = resolveConfigSize(canvas, live, width, height, parsed)
+        if (cacheForSource && spsSane && !sourceLevelMismatchLogged) {
+            // H.264 Annex A, Table A-1。按裁剪后尺寸计算下界，只诊断实车观察到的等级。
+            val level = sps[3].toInt() and 0xFF
+            val maxFs = when (level) {
+                30 -> 1620
+                31 -> 3600
+                else -> Int.MAX_VALUE
+            }
+            val minFs = ((cfgWidth + 15) / 16) * ((cfgHeight + 15) / 16)
+            if (minFs > maxFs) {
+                sourceLevelMismatchLogged = true
+                log("VIDEO: 源 SPS ${cfgWidth}x$cfgHeight 每帧至少 $minFs 宏块，超过 level_idc=$level 的 MaxFS=$maxFs，原样直通")
+            }
+        }
         // SPS 诊断**每次发 config 都打**，包括解析失败的情况。
         // 旧实现只在「解析出来且与声明不一致」时打，于是「解析失败」和「恰好一致」
         // 在日志里长得一模一样——排查时无法判断车机在让屏那一刻拿到的 avcC 究竟

@@ -19,23 +19,9 @@ import java.util.TimeZone
 import java.util.UUID
 
 /**
- * 事件通道上的虚拟 iAP2 链路（AirPlay 会话之上的「WiFi 隧道」），一条实现服务三种形态：
- *
- *  - **DiPlay（type-130 隧道）**：出站写隧道 TCP；链路协商用「回显先行」语义
- *    （对端引擎硬性期望，见 [Iap2LinkEngine.echoFirst]）；
- *  - **Audi MIB3（事件通道 + 控制通道 POST）**：真机时序（AADisplay 以 Frida 挂
- *    越狱 iPhone mediaserverd 抓包确认）——**屏幕流 SETUP 成功后由手机主动发一次
- *    DETECT（经控制通道 POST /command 的 iAPSendMessage）→ 车机回 SYN（事件通道）
- *    → 手机回 SYN|ACK（控制通道）**，随后控制会话整段重跑：0x1D00 → 0x1D01 →
- *    0x1D02+0xAA00 →（0xAA06 → 0xAA00）→ 0xAA02 挑战 20B → 0xAA03 → 0xAA05 →
- *    手机突发消息 → 应答车机订阅。**只回显空 ACK 的话 MIB3 约 10~12 秒整链拆除**
- *    （本仓库 2026-10-19 两轮实车日志 10.2s 复现，此前误判为心跳缺失）；
- *  - **旧事件形态 / 明文会话**：marker 一问一答回显（保持历史行为）。
- *
- * 车机→手机的链路字节统一从事件通道 iAPSendMessage 进来（[onCarBytes]）；
- * 手机→车机按形态分流（隧道 TCP / 控制通道 POST <-- 默认）。**方向不能对调**：
- * 出站写在事件通道上车机不读（Frida 结论；2026-10-20 Honda HFT 实测复现——
- * 出站改到事件通道后，车机 20 分钟内一条 FF5A 同步包都没回，只按 1Hz 重发 marker）。
+ * Q4 的 Wi-Fi iAP2 链路。屏幕流 SETUP 成功后 [armMib3] 发一次 DETECT，
+ * 车机从事件通道发来 iAPSendMessage，手机经控制通道 POST /command 应答。
+ * 链路同步后启动识别和 MFi 控制会话，再按车机订阅发送媒体信息。
  */
 class VirtualIap2Link(
     private val log: (String) -> Unit,
@@ -43,8 +29,6 @@ class VirtualIap2Link(
     private val sendEventIap: (ByteArray) -> Boolean,
     /** 控制通道 iAPSendMessage 出站（MIB3 手机侧帧的唯一正确通道）。 */
     private val sendControlIap: (ByteArray) -> Unit,
-    /** DiPlay type-130 隧道写入口（每次出站动态取用，可为 null）。 */
-    private val tunnelWriter: () -> AirPlayClient.IapTunnelClient?,
     /** 节拍线程存活条件（宿主控制连接未关）。 */
     private val alive: () -> Boolean,
     /** MFi 长度记忆的持久化上下文；null = 进程内记忆（单测）。 */
@@ -59,6 +43,8 @@ class VirtualIap2Link(
      * 注入（数据源 = CarLife 内置播放器经 0x10035 推来的歌名，见 CarLifeHijack）。
      */
     private val nowPlayingProvider: (() -> CarPlayNowPlaying?)? = null,
+    /** Q4 在探测后收到首个完整 marker 即发起控制通道协商。 */
+    private val respondToFirstMarker: Boolean = false,
     /** Must only enqueue owner-scoped recovery; invoked under the link lock, at most once. */
     private val onAuthenticationFailure: (() -> Unit)? = null,
     private val onAuthenticationComplete: (() -> Unit)? = null,
@@ -83,36 +69,18 @@ class VirtualIap2Link(
     private val nowPlayingPending = java.util.concurrent.atomic.AtomicBoolean()
     private var lastNowPlayingPollMs: Long? = null
 
-    // ---- DiPlay 隧道路径状态 ----
-    private var tunnelCsmStarted = false
-    private var tunnelIdentified = false
-
-    /** 同步回显待投递（隧道门闸：回显真正写进隧道 TCP 后才允许发 0x1D00）。 */
-    private var pendingEchoFlush = false
-    private var tunnelEchoDelivered = false
-
     // ---- MIB3 路径状态 ----
+    private var pendingEchoFlush = false
     private var mib3Armed = false
     private var mib3SynAckQueued = false
     private var mib3CsmStarted = false
     private var mib3Identified = false
     private var mib3AuthStage = 0
-    private var mib3MarkerIgnores = 0
+    private var mib3MarkerCount = 0
     private var mib3DeferredLogs = 0
     private var mib3WirelessSessionId: String? = null
 
-    /**
-     * 事件通道链路模式（2026-10-20 Honda HFT 实测新增）。
-     *
-     * 车机在**事件通道**上以发起方姿态反复发 SYN marker（`FF 55 02 00 EE 10`，
-     * 每秒一次、连续上百次），等的是我们对它回一个 marker 才会继续发同步包。
-     * 而 [armMib3] 的 detect 走的是**控制通道**——车机看不到，于是永远重发。
-     *
-     * 连续第 [EVENT_LINK_MARKER_THRESHOLD] 个 marker 起判定它确实在等回应，
-     * 切到本模式：出入站都走事件通道，marker 应答 + 同步包协商即可建链。
-     * 链路建立后车机才会发 0x5000（NowPlaying 订阅）、0x6800（StartHID）、
-     * 0x6802（HID 报告 = 方向盘/面板媒体键）——切歌按键的载体就在这里。
-     */
+    /** 事件通道收到 marker 后，已在控制通道主动发起协商。 */
     private var eventLinkArmed = false
     private var eventLinkMarkers = 0
     private var eventCsmStarted = false
@@ -125,7 +93,7 @@ class VirtualIap2Link(
      * 「写在事件通道上时车机根本不读」。r5/r6 把出站也挪到事件通道后，车机连一条
      * FF5A 同步包都不回、1Hz 重发 marker 到天亮，正是这一条被踩中。
      *
-     * 现在出站回归控制通道：每轮 [armMib3] / [restartControlNegotiation] 发一次
+     * [armMib3] 只发探测。之后每轮 [startControlRoundLocked] 发一次
      * 「marker + 本表会话表」，引擎内部按 500ms/1s 重发；[CONTROL_SYN_ROUND_MILLIS]
      * 无进展就进入下一轮，最多 [MAX_CONTROL_SYN_ROUNDS] 轮，之后停在 NEGOTIATING
      * 静默等待（不再打点，避免把车机栈刷懵）。
@@ -150,7 +118,7 @@ class VirtualIap2Link(
     /** 已打印的参数明细帧数（只打前几帧，之后按需打动作）。 */
     private var hidReportFrames = 0
 
-    // Q4 固定 20B；每个隧道独立生成随机挑战，有限重传同一份，保留跨链路身份隔离。
+    // Q4 固定 20B。每个 Wi-Fi 会话独立生成随机挑战，有限重传同一份。
     private var mfiIdentity: String? = null
     private var mfiChallenge: ByteArray? = null
     private var mfiSends = 0
@@ -159,14 +127,7 @@ class VirtualIap2Link(
     private var mfiChallengeSentAtMs = 0L
     private var mfiFinished = false
 
-    /**
-     * iAP2 控制会话是否真正就绪：链路进入 NORMAL **且** MFi 挑战已应答完。
-     *
-     * 4580（AUDI 3810 / DELPHI MIB3）的 HMI 判定链（固件 `CDeviceDetection`
-     * → `CCarPlayTestController`）要等 `required IAP2 information` 齐了才激活
-     * CarPlay；在那之前收到的 RECORD 会被当成「会话还没起来」。
-     * 屏幕激活必须排在这之后（见 `SessionController` 的 MIB3 二次激活）。
-     */
+    /** Q4 初次 RECORD 可以早于控制就绪。保留控制晚到时的资源声明和补激活。 */
     val controlSessionReady: Boolean
         get() = synchronized(lock) { !closed && engine.state == Iap2LinkEngine.State.NORMAL && mfiFinished }
 
@@ -220,13 +181,8 @@ class VirtualIap2Link(
 
     /**
      * MIB3 布防（屏幕流 SETUP 成功后调用，且仅一次）：主动向**控制通道**发一次 DETECT。
-     * 必须等 SETUP 完成后再发——早发会在 SETUP 交换期间被冲掉（Frida 结论）；此后
-     * 车机的 marker 都是探测重发，真机（MIB3）回一次 SYN 就不再重发。
-     *
-     * 注意这里**只发裸 marker**：MIB3 的时序是「它回 SYN → 我们回 SYN|ACK」，
-     * 提前把会话表拍过去反而会打乱它的状态机（见 [Iap2LinkEngine.startResponder]
-     * 的实测记录）。车机若像 Honda HFT 那样反复重发 marker，才由
-     * [startControlRoundLocked] 升级成「marker + 本表会话表」并重试。
+     * 这里仅发裸 marker。车机若先发 SYN 则直接回 SYN|ACK，若先发 marker，
+     * [onCarBytes] 按 [respondToFirstMarker] 决定何时发起「marker + 本地会话表」协商。
      */
     fun armMib3() {
         synchronized(lock) {
@@ -250,7 +206,7 @@ class VirtualIap2Link(
     }
 
     private fun flushNowPlayingLocked() {
-        if (!nowPlayingPending.getAndSet(false) || closed || (!mib3Identified && !tunnelIdentified)) return
+        if (!nowPlayingPending.getAndSet(false) || closed || !mib3Identified) return
         val value = nowPlayingProvider?.invoke()?.let { artworkSender.decorate(it, artworkField, engine.supportsArtworkTransfer) }
         nowPlayingUpdates.push(value) { current ->
             sendRawCsmLocked(buildNowPlayingUpdate(current)).also { accepted ->
@@ -279,25 +235,23 @@ class VirtualIap2Link(
     fun onCarBytes(bytes: ByteArray) {
         synchronized(lock) {
             if (closed) return
-            // 隧道存在时切换「回显先行」协商语义（DiPlay 对端引擎硬性期望）
-            engine.echoFirst = tunnelWriter() != null
             val isMarker =
-                bytes.size == 6 &&
-                    bytes[0] == 0xFF.toByte() &&
-                    bytes[1] == 0x55.toByte()
-            if (isMarker && tunnelWriter() == null) {
+                if (respondToFirstMarker) {
+                    bytes.contentEquals(Iap2LinkEngine.MARKER)
+                } else {
+                    bytes.size == 6 && bytes[0] == 0xFF.toByte() && bytes[1] == 0x55.toByte()
+                }
+            if (isMarker) {
                 if (mib3Armed) {
-                    mib3MarkerIgnores++
+                    // 主动协商时，已采纳对端 SYN 但尚未收到 ACK 也可能仍是 NEGOTIATING。
+                    if (respondToFirstMarker &&
+                        (engine.state != Iap2LinkEngine.State.NEGOTIATING || engine.peerSynchronization != null)
+                    ) return
+                    mib3MarkerCount++
                     val now = nowMillis()
-                    // 车机反复发 SYN marker = 它还没拿到我们的会话表。链路字节**必须**走
-                    // 控制通道（事件通道它不读），所以这里不是换通道，而是按轮次重开协商。
-                    if (!eventLinkArmed && mib3MarkerIgnores >= EVENT_LINK_MARKER_THRESHOLD) {
+                    if (!eventLinkArmed && (respondToFirstMarker || mib3MarkerCount >= EVENT_LINK_MARKER_THRESHOLD)) {
                         eventLinkArmed = true
-                        log(
-                            "IAPLINK: 车机连续发 SYN marker ×$mib3MarkerIgnores" +
-                                "（它在等我们的会话表）→ 控制通道补发协商轮次",
-                        )
-                        startControlRoundLocked("车机 marker 重发")
+                        startControlRoundLocked("车机 marker #$mib3MarkerCount")
                     } else if (eventLinkArmed) {
                         eventLinkMarkers++
                         if (engine.state != Iap2LinkEngine.State.NORMAL && !controlSynGaveUp) {
@@ -325,8 +279,8 @@ class VirtualIap2Link(
                             )
                         }
                         return
-                    } else if (mib3MarkerIgnores <= 3) {
-                        log("IAPLINK: 车机 marker（#$mib3MarkerIgnores）——凑够 $EVENT_LINK_MARKER_THRESHOLD 个后补发协商")
+                    } else if (mib3MarkerCount <= 3) {
+                        log("IAPLINK: 车机 marker（#$mib3MarkerCount）——凑够 $EVENT_LINK_MARKER_THRESHOLD 个后补发协商")
                     }
                 } else {
                     // 布防前（屏幕 SETUP 未完成）：不回应——真机在 SETUP 前不 detect，
@@ -344,45 +298,11 @@ class VirtualIap2Link(
         }
     }
 
-    /**
-     * 链路字节出站：隧道 TCP（DiPlay）→ 控制通道 POST /command（MIB3 / Honda HFT）→
-     * 事件通道（旧明文形态兜底）。
-     *
-     * **分工是固定的**：车机的链路字节从事件通道 `iAPSendMessage` **入站**，我们的
-     * 出站字节只能写控制通道——写在事件通道上时车机不读（Frida 结论，2026-10-20
-     * Honda HFT 再次实测：出站挪到事件通道后，车机 20 分钟里一条 FF5A 都没回）。
-     */
-    private fun sendLinkBytes(bytes: ByteArray) {
-        if (bytes.isEmpty()) return
-        val tunnel = tunnelWriter()
-        when {
-            tunnel != null -> tunnel.writeIapBytes(bytes)
-            eventLinkArmed -> sendControlIap(bytes)
-            mib3Armed -> sendControlIap(bytes)
-            else -> sendEventIap(bytes)
-        }
-    }
-
-    /**
-     * 引擎出站字节落盘：SYN|ACK 真正投递到对应通道后才允许启动 CSM——
-     * 对端引擎未见到 SYN|ACK 前收到裸 ACK 会直接 die（DiPlay 实测）。
-     */
+    /** 先投递链路同步应答，再检查控制会话的启动条件。 */
     private fun flushOutputLocked() {
         val out = engine.takeOutput()
         if (out.isEmpty()) return
-        val tunnel = tunnelWriter()
         when {
-            tunnel != null -> {
-                val ok = tunnel.writeIapBytes(out)
-                if (ok && pendingEchoFlush) {
-                    pendingEchoFlush = false
-                    if (!tunnelEchoDelivered) {
-                        tunnelEchoDelivered = true
-                        log("IAPLINK: ✓ 同步回显已写入隧道（链路协商完成，发送端 CSM 就绪）")
-                    }
-                }
-            }
-
             eventLinkArmed -> {
                 // 入站事件通道 / 出站控制通道：应答、同步包、CSM 一律写控制通道
                 sendControlIap(out)
@@ -484,19 +404,11 @@ class VirtualIap2Link(
         log("IAPLINK: 隧道 tx=0xaa02 challenge=20B（Q4 固定，第 $mfiSends/${Iap2SenderSession.Q4_MFI_MAX_SENDS} 次；重试复用同一挑战）")
     }
 
-    /**
-     * 控制会话启动（隧道/MIB3 两形态）：链路 NORMAL 且 SYN|ACK 已投递后，主动发
-     * 0x1D00 StartIdentification。缺此步时对端控制端 5 分钟窗口超时即拆掉整条链路
-     * （DiPlay 2026-10-11 实测根因；MIB3 的拆除窗口短得多，~10s）。
-     */
+    /** 链路 NORMAL 后按协商方向检查同步状态，只发送一次 0x1D00 StartIdentification。 */
     private fun maybeStartControlCsmLocked() {
         if (engine.state != Iap2LinkEngine.State.NORMAL) return
-        val onTunnel = tunnelWriter() != null
-        if (onTunnel) {
-            if (tunnelCsmStarted || !tunnelEchoDelivered) return
-            tunnelCsmStarted = true
-        } else if (eventLinkArmed) {
-            // 车机发起方形态：出站走控制通道，只要已采纳对端会话表即可开工
+        if (eventLinkArmed) {
+            // 手机在 marker 后主动发起协商，已采纳对端会话表即可开工。
             if (eventCsmStarted || engine.peerSynchronization == null) return
             eventCsmStarted = true
         } else {
@@ -549,29 +461,14 @@ class VirtualIap2Link(
         return ok
     }
 
-    /**
-     * 控制会话应答（隧道与 MIB3 共用识别/MFi 骨架，MIB3 另有突发与订阅应答）：
-     *   0x1D01 → 0x1D02 + 0xAA00；0xAA06 → 再发 0xAA00；
-     *   0xAA01 → 0xAA02 挑战（MIB3 20B / DiPlay 32B）；0xAA03 → 0xAA05（MIB3 随发突发）。
-     * MIB3 收到 0x5000 后通过 0x5001 更新正在播放的信息。
-     */
+    /** 处理车机识别、MFi 应答和后续控制会话消息。 */
     private fun maybeRespondControlCsmLocked(frame: Iap2Csm.Frame) {
-        val onTunnel = tunnelWriter() != null
-        // 车机发起方形态复用 MIB3 那套识别/MFi 骨架（出站同样走控制通道）
-        val mib3 = (mib3Armed || eventLinkArmed) && !onTunnel
-        if (!onTunnel && !mib3) return
+        if (!mib3Armed) return
         val ids = Iap2MessageIds
         when (frame.messageId) {
             ids.IDENTIFICATION_INFORMATION -> {
-                val identified = if (onTunnel) tunnelIdentified else mib3Identified
-                if (identified) return
-                if (onTunnel) {
-                    tunnelIdentified = true
-                    // 旧 type-130 隧道未走 MIB3 订阅应答，保留识别后主动补推的兼容行为。
-                    nowPlayingUpdates.subscribe()
-                } else {
-                    mib3Identified = true
-                }
+                if (mib3Identified) return
+                mib3Identified = true
                 val params =
                     Iap2Csm
                         .parseParams(frame.body)
@@ -617,59 +514,43 @@ class VirtualIap2Link(
                             " 导航显示(参30)=${components.navigationDisplayDeclared}",
                     )
                 }
-                if (mib3) {
-                    // 记忆键 = 车机身份 + " tunnel"：与蓝牙链路的记忆互不污染
-                    mfiIdentity = mfiIdentityOf(params) + " tunnel"
-                }
+                // 保留 Wi-Fi 会话历史记忆键，与蓝牙链路隔离。
+                mfiIdentity = mfiIdentityOf(params) + " tunnel"
                 sendCsmLocked(ids.IDENTIFICATION_ACCEPTED)
                 sendCsmLocked(ids.MFI_REQUEST_CERTIFICATE)
                 mib3AuthStage = 1
             }
 
             MFI_AUTH_SERIAL -> {
-                if (!mib3 || mib3AuthStage != 1) return
+                if (mib3AuthStage != 1) return
                 sendCsmLocked(ids.MFI_REQUEST_CERTIFICATE)
                 mib3AuthStage = 2
                 log("IAPLINK: MIB3 0xaa06（auth serial）→ 再发 0xaa00")
             }
 
             ids.MFI_AUTHENTICATION_FAILED -> {
-                if (!mib3 || mfiFinished || mfiCurrentLength == 0) return
+                if (mfiFinished || mfiCurrentLength == 0) return
                 log("IAPLINK: Q4 隧道 20B 收到 0xaa04——有限重传同一挑战，保留成功记忆")
                 startNextMfiChallengeLocked()
             }
 
             ids.MFI_CERTIFICATE -> {
-                if (mib3) {
-                    // Q4 固定 20B；重复证书不消耗冷启动重试次数。
-                    if (mib3AuthStage == 3 || mfiFinished) return
-                    startNextMfiChallengeLocked()
-                } else {
-                    // 本 Q4 专用构建固定 20B，不做其他车型长度探测。
-                    val challenge =
-                        ByteArray(Iap2SenderSession.Q4_MFI_CHALLENGE_BYTES).also { SecureRandom().nextBytes(it) }
-                    sendCsmLocked(ids.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
-                    mib3AuthStage = 3
-                }
+                // Q4 固定 20B。重复证书不消耗冷启动重试次数。
+                if (mib3AuthStage == 3 || mfiFinished) return
+                startNextMfiChallengeLocked()
             }
 
             ids.MFI_RESPONSE -> {
-                if (mib3) {
-                    // 退役/完成后的迟到或重复应答不更新记忆，也不重复发成功突发。
-                    if (closed || mfiFinished || mfiCurrentLength == 0) return
-                    mfiIdentity?.let { MfiLengthMemory.recordSuccess(mfiContext, it, mfiCurrentLength) }
-                    log("IAPLINK: 隧道 rx=0xaa03 签名 ${frame.body.size}B（${mfiCurrentLength}B 挑战成功，已记忆）")
-                    mfiCurrentLength = 0
-                    mfiFinished = true
-                }
+                // 退役/完成后的迟到或重复应答不更新记忆，也不重复发成功突发。
+                if (closed || mfiFinished || mfiCurrentLength == 0) return
+                mfiIdentity?.let { MfiLengthMemory.recordSuccess(mfiContext, it, mfiCurrentLength) }
+                log("IAPLINK: 隧道 rx=0xaa03 签名 ${frame.body.size}B（${mfiCurrentLength}B 挑战成功，已记忆）")
+                mfiCurrentLength = 0
+                mfiFinished = true
                 sendCsmLocked(ids.MFI_AUTHENTICATION_SUCCEEDED)
-                if (mib3) {
-                    mib3AuthStage = 4
-                    sendMib3BurstLocked()
-                    onAuthenticationComplete?.invoke()
-                } else {
-                    log("IAPLINK: 隧道 MFi 完成——等待对端订阅（随后其标记隧道就绪）")
-                }
+                mib3AuthStage = 4
+                sendMib3BurstLocked()
+                onAuthenticationComplete?.invoke()
             }
 
             // 车机点名要 CarPlay 导航引导数据（MIB3 4398/CL3B 投仪表/HUD 的入口）。
@@ -689,7 +570,6 @@ class VirtualIap2Link(
             }
 
             Iap2MessageIds.START_NOW_PLAYING_UPDATES -> {
-                if (!mib3) return
                 artworkField = Iap2ArtworkSender.requestedField(frame.body)
                 artworkSender.subscribe(artworkField)
                 log("ARTWORK: WiFi subscription field=$artworkField ${engine.artworkDiagnostics()} bodyBytes=${frame.body.size}")
@@ -709,8 +589,6 @@ class VirtualIap2Link(
             }
 
             Iap2MessageIds.STOP_NOW_PLAYING_UPDATES -> {
-                // 与 START 的 MIB3 门禁一致；旧 type-130 继续沿用识别后补推。
-                if (!mib3) return
                 artworkField = null
                 artworkSender.reset()
                 nowPlayingUpdates.unsubscribe()
@@ -943,11 +821,7 @@ class VirtualIap2Link(
     companion object {
 
 
-        /**
-         * 车机在事件通道上连续发到第几个 SYN marker 才判定「它在等我们回 marker」。
-         * 真机（MIB3）在我们主动 detect 后就不再重发；Honda HFT 实测连发上百次，
-         * 取 2 既能避开 MIB3 的一次探测重发，又不会让车机白等太久。
-         */
+        /** 通用路径保留第二个 marker 才发起协商的策略。 */
         const val EVENT_LINK_MARKER_THRESHOLD = 2
 
         /**

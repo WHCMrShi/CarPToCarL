@@ -219,10 +219,7 @@ class AirPlayLifecycleTest {
             0,
             null,
             emptyList(),
-            1412,
-            654,
             displayUuid = null,
-            maxFps = 60,
         )
 
     private fun assertPeerClosed(peer: java.net.Socket) {
