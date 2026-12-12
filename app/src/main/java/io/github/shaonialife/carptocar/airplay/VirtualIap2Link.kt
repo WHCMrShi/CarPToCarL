@@ -149,7 +149,7 @@ class VirtualIap2Link(
         pacer = Thread(
             {
                 while (!closed && alive()) {
-                    // 通话或蜂窝状态变化时提前唤醒，不等下一次 200 ms 链路节拍。
+                    // 通话、蜂窝变化或新转向提前唤醒，不等下一次 200 ms 链路节拍。
                     LockSupport.parkNanos(200_000_000L)
                     if (closed) return@Thread
                     synchronized(lock) {
@@ -205,24 +205,26 @@ class VirtualIap2Link(
         }
     }
 
-    /**
-     * 主动推送一次 0x5001 NowPlayingUpdate（歌名变化时由宿主调用）。
-     *
-     * 车机只在订阅（0x5000）时收到一次 0x5001；而歌名是用户开始播放音乐后才经
-     * CarLife 0x10035 到达的——若订阅先于歌名，就会停在空态。所以歌名就绪后必须
-     * 由外部主动补推一次。链路尚未建立（MIB3 未识别）时静默忽略。
-     */
-    fun pushNowPlaying() {
-        if (!closed) nowPlayingPending.set(true)
+    /** 合并媒体通知，回调线程不等链路锁或发送 IO。 */
+    fun pushNowPlaying(newTurn: Boolean = false) {
+        if (closed) return
+        nowPlayingPending.set(true)
+        if (newTurn) LockSupport.unpark(pacer)
     }
 
-    private fun flushNowPlayingLocked() {
-        if (!nowPlayingPending.getAndSet(false) || closed || !mib3Identified) return
-        val value = nowPlayingProvider?.invoke()?.let { artworkSender.decorate(it, artworkField, engine.supportsArtworkTransfer) }
-        nowPlayingUpdates.push(value) { current ->
-            sendRawCsmLocked(buildNowPlayingUpdate(current)).also { accepted ->
-                noteNowPlayingAttempt(current, accepted)
-                if (accepted) artworkSender.metadataSent(current.artworkTransferId)
+    private fun flushNowPlayingLocked(subscription: Boolean = false) {
+        val pending = nowPlayingPending.getAndSet(false)
+        if (closed || (!subscription && (!pending || !mib3Identified))) return
+        val media = nowPlayingUpdates.resolve(nowPlayingProvider?.invoke())
+        if (media == null) {
+            if (subscription) sendRawCsmLocked(MIB3_NOW_PLAYING_UPDATE_IDLE)
+            return
+        }
+        val value = artworkSender.decorate(media, artworkField, engine.supportsArtworkTransfer)
+        nowPlayingUpdates.push(value) { elapsedOnly ->
+            sendRawCsmLocked(Iap2NowPlaying.encode(value, elapsedOnly)).also { accepted ->
+                noteNowPlayingAttempt(value, accepted)
+                if (accepted && !elapsedOnly) artworkSender.metadataSent(value.artworkTransferId)
             }
         }
     }
@@ -347,7 +349,6 @@ class VirtualIap2Link(
             nowPlayingPending.set(true)
         }
         if (artworkSender.needsRefresh()) nowPlayingPending.set(true)
-        flushNowPlayingLocked()
         while (true) {
             when (val event = engine.pollEvent()) {
                 null -> break
@@ -364,6 +365,8 @@ class VirtualIap2Link(
                 }
             }
         }
+        // 先处理本轮已到达的文件回执，避免换图后按新 ID 丢掉旧 SUCCESS。
+        flushNowPlayingLocked()
         phone?.flush()
         noteLinkStateLocked()
         // 先冲刷（回显必须先行送达对端），再启动 CSM；超时换档可能新排队帧，最后再冲一次
@@ -604,18 +607,7 @@ class VirtualIap2Link(
                 artworkSender.subscribe(artworkField)
                 log("ARTWORK: WiFi subscription field=$artworkField ${engine.artworkDiagnostics()} bodyBytes=${frame.body.size}")
                 nowPlayingUpdates.subscribe()
-                val nowPlaying = nowPlayingProvider?.invoke()?.let { artworkSender.decorate(it, artworkField, engine.supportsArtworkTransfer) }
-                if (nowPlaying != null) {
-                    nowPlayingUpdates.push(nowPlaying) { value ->
-                        sendRawCsmLocked(buildNowPlayingUpdate(value)).also { accepted ->
-                            noteNowPlayingAttempt(value, accepted)
-                            if (accepted) artworkSender.metadataSent(value.artworkTransferId)
-                        }
-                    }
-                } else {
-                    sendRawCsmLocked(MIB3_NOW_PLAYING_UPDATE_IDLE)
-                    log("IAPLINK: MIB3 0x5000 → 0x5001（空态，无正在播放；已挂起周期补推）")
-                }
+                flushNowPlayingLocked(subscription = true)
             }
 
             Iap2MessageIds.STOP_NOW_PLAYING_UPDATES -> {
@@ -770,12 +762,6 @@ class VirtualIap2Link(
                 AccessoryDeclaration.describe(),
         )
     }
-
-    /**
-     * 构造 0x5001 NowPlayingUpdate 完整帧（带真实歌名/歌手/专辑/播放状态）。
-     * 字段布局见 [Iap2NowPlaying]，与空态常量 [MIB3_NOW_PLAYING_UPDATE_IDLE] 同构。
-     */
-    private fun buildNowPlayingUpdate(np: CarPlayNowPlaying): ByteArray = Iap2NowPlaying.encode(np)
 
     /** 0x4E0B：u64 秒 + s16 时区偏移(分) + u8 夏令时。 */
     private fun mib3DeviceTimeParams(): ByteArray {

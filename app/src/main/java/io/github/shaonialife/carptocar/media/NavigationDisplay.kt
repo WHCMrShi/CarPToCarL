@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.media
 
+import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import java.util.Locale
 
 /** Per-HU input, independent of the selected instrument display mode. No Android or transport IO. */
@@ -12,10 +13,11 @@ internal data class NavigationDisplay(
     fun nowPlaying(artwork: ArtworkSource? = null, music: io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying? = null) = io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying(
         title, artist, music?.title?.takeIf { it.isNotBlank() } ?: "暂无音乐",
         music?.durationMs?.coerceAtLeast(0) ?: 0,
-        music?.status ?: io.github.shaonialife.carptocar.iap2.Iap2NowPlaying.STATUS_PAUSED,
+        // 普通媒体页在 STOPPED 时隐藏详情，音乐停止后仍要显示导航。
+        music?.status?.takeUnless { it == Iap2NowPlaying.STATUS_STOPPED } ?: Iap2NowPlaying.STATUS_PAUSED,
         music?.elapsedMs?.coerceIn(0, music.durationMs.coerceAtLeast(0)) ?: 0,
         shuffleMode = music?.shuffleMode ?: 0, repeatMode = music?.repeatMode ?: 0,
-        appName = "导航", artworkSource = artwork,
+        appName = "导航", artworkSource = artwork, localSource = true,
     )
 }
 
@@ -37,6 +39,14 @@ internal class NavigationState {
     private var image: ByteArray? = null
     private var imageVersion = 0L
     private var current: HudTurn? = null
+
+    // Only a fresh SHOW or a changed turn needs an early publication. Distance updates
+    // still join the batch and never move its original deadline.
+    @Synchronized fun turnRefreshAt(): Long? {
+        val next = pending ?: return null
+        if (pendingStart == null && next.turn == current?.turn) return null
+        return pendingAt + MERGE_MS
+    }
 
     @Synchronized fun begin(source: Any) { reset(); owner = source }
     @Synchronized fun clear() { reset(); owner = null }
@@ -88,7 +98,7 @@ internal class NavigationState {
 
     private fun flush(now: Long) {
         val next = pending ?: return
-        if (now - pendingAt < 250) return
+        if (now - pendingAt < MERGE_MS) return
         pending = null
         val start = pendingStart
         pendingStart = null
@@ -123,6 +133,7 @@ internal class NavigationState {
         )
     }
     companion object {
+        private const val MERGE_MS = 250L
         const val BLANK = "   " // Three ASCII spaces: Q4 trim/placeholder behavior is an experiment.
         fun formatDrivingDuration(milliseconds: Long): String {
             val seconds = milliseconds.coerceAtLeast(0) / 1_000

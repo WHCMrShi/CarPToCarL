@@ -21,14 +21,24 @@ internal class NowPlayingUpdates {
         last = null
     }
 
-    fun push(value: CarPlayNowPlaying?, send: (CarPlayNowPlaying) -> Boolean): Boolean {
+    /** 在分配封面 ID 前判断是否需要清屏。首次订阅无内容沿用原空态响应。 */
+    @Synchronized
+    fun resolve(value: CarPlayNowPlaying?): CarPlayNowPlaying? = when {
+        value === Iap2NowPlaying.IDLE && last == null -> null
+        value == null && last?.localSource == true -> Iap2NowPlaying.IDLE
+        else -> value
+    }
+
+    fun push(value: CarPlayNowPlaying, send: (elapsedOnly: Boolean) -> Boolean): Boolean {
+        val elapsedOnly: Boolean
         val version = synchronized(this) {
-            if (!subscribed || value == null || value == last || sending == generation) return false
+            if (!subscribed || value == last || sending == generation) return false
+            elapsedOnly = last?.copy(elapsedMs = value.elapsedMs) == value
             generation.also { sending = it }
         }
         var success = false
         try {
-            success = send(value!!)
+            success = send(elapsedOnly)
             return success
         } finally {
             synchronized(this) {

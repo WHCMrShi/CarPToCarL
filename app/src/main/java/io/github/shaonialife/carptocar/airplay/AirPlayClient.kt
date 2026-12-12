@@ -1616,9 +1616,9 @@ class AirPlayClient(
     }
 
     /** 歌名变化时主动补推一次 0x5001（见 [VirtualIap2Link.pushNowPlaying]）。 */
-    fun pushNowPlaying() {
+    fun pushNowPlaying(newTurn: Boolean = false) {
         // 媒体轮询不得在断开后创建新的虚拟链路/节拍线程。
-        iapLink?.pushNowPlaying()
+        iapLink?.pushNowPlaying(newTurn)
     }
 
     /**

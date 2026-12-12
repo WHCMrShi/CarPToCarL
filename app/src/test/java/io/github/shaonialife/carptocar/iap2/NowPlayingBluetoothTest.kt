@@ -29,12 +29,13 @@ class NowPlayingBluetoothTest {
             }
             throw AssertionError("未收到 0x5001")
         }
-        fun assertPlayback(position: Int, status: Int) {
+        fun assertPlayback(position: Int, status: Int?) {
             val frame = receive()
             val group = Iap2Csm.parseParams(frame.body).single { it.id == 1 }
             val params = Iap2Csm.parseParams(group.value)
             assertEquals(position, java.nio.ByteBuffer.wrap(params.single { it.id == 1 }.value).int)
-            assertEquals(status, params.single { it.id == 0 }.value.single().toInt())
+            if (status == null) assertEquals(12, frame.body.size)
+            else assertEquals(status, params.single { it.id == 0 }.value.single().toInt())
         }
         try {
             assertTrue(phone.awaitReady(3000))
@@ -46,7 +47,7 @@ class NowPlayingBluetoothTest {
             assertPlayback(10_000, 1)
             value.set(value.get().copy(elapsedMs = 11_000))
             session.pushNowPlaying()
-            assertPlayback(11_000, 1)
+            assertPlayback(11_000, null)
             value.set(value.get().copy(status = 2))
             session.pushNowPlaying()
             assertPlayback(11_000, 2)

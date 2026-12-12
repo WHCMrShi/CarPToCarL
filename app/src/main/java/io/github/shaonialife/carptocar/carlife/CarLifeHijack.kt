@@ -668,7 +668,6 @@ object CarLifeHijack {
     /** 完全停止（退出 App / 关闭开关 / 当前 CarPlay 真实结束）。 */
     @Synchronized
     fun stop() {
-        io.github.shaonialife.carptocar.media.NavigationNowPlaying.clear()
         projectionOwner.clear()
         startupPrewarmAllowed = false
         running.set(false)
@@ -680,6 +679,7 @@ object CarLifeHijack {
         latestMediaInfo = null
         nowPlayingState?.reset()
         nowPlayingState = null
+        io.github.shaonialife.carptocar.media.NavigationNowPlaying.clear()
         sender = null
         client?.stop()
         client = null
@@ -843,9 +843,9 @@ object CarLifeHijack {
             sourceEvidence.retire()
             hu.stop()
             if (nowPlayingState === mediaState) {
-                io.github.shaonialife.carptocar.media.NavigationNowPlaying.end(sourceIdentity)
                 nowPlayingState = null
                 mediaState.reset()
+                io.github.shaonialife.carptocar.media.NavigationNowPlaying.end(sourceIdentity)
             }
             scope.release(cleanup)
             synchronized(this) {

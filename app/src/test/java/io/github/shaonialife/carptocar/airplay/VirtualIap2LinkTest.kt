@@ -8,6 +8,7 @@ import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
 import io.github.shaonialife.carptocar.iap2.CommunicationsUpdate
 import io.github.shaonialife.carptocar.iap2.Q4CallUpdate
 import io.github.shaonialife.carptocar.iap2.Q4PhoneSnapshot
+import io.github.shaonialife.carptocar.media.ArtworkRepository
 import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -183,24 +184,32 @@ class VirtualIap2LinkTest {
         artworkTransfer(true)
     }
 
+    private fun ArtworkRepository.loadedArtwork(bytes: ByteArray) =
+        source("track", 1) { bytes }.also { source ->
+            val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
+            while (!source.request().complete && System.nanoTime() < end) Thread.sleep(5)
+            assertTrue(source.request().image != null)
+        }
+
+    private fun Harness.artworkId(): Byte {
+        val media = Iap2Csm.parseParams(lastRawFrameOf(0x5001)!!.drop(6).toByteArray()).single { it.id == 0 }
+        return Iap2Csm.parseParams(media.value).single { it.id == 26 }.value.single()
+    }
+
     private fun artworkTransfer(legacy: Boolean) {
         val h = Harness(legacy)
-        io.github.shaonialife.carptocar.media.ArtworkRepository().use { repo ->
+        ArtworkRepository().use { repo ->
             val expected = ByteArray(3000) { it.toByte() }.also {
                 it[0] = 0xff.toByte(); it[1] = 0xd8.toByte(); it[2] = 0xff.toByte()
             }
-            val source = repo.source("track", 1) { expected }
-            source.request()
-            val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
-            while (!source.request().complete && System.nanoTime() < end) Thread.sleep(5)
+            val source = repo.loadedArtwork(expected)
             try {
                 h.link.armMib3(); h.car.start(0); h.exchangeUntilNormal()
                 h.carSends(0x1D01, Iap2Csm.string(0, "Audi"))
                 h.nowPlaying = CarPlayNowPlaying("song", "artist", "album", 180000, 2, 1000,
                     appName = "player", artworkSource = source)
                 h.carSends(0x5000, Iap2Csm.group(0, Iap2Csm.param(26, ByteArray(0))))
-                val media = Iap2Csm.parseParams(h.lastRawFrameOf(0x5001)!!.drop(6).toByteArray()).single { it.id == 0 }
-                val id = Iap2Csm.parseParams(media.value).single { it.id == 26 }.value.single()
+                val id = h.artworkId()
                 val data = java.io.ByteArrayOutputStream()
                 var finished = false
                 repeat(16) {
@@ -233,6 +242,82 @@ class VirtualIap2LinkTest {
         }
     }
 
+    @Test fun artworkSuccessIsConsumedBeforePendingWifiRefreshWithoutCancel() {
+        val h = Harness(legacyFileSession = true)
+        fun onlyFile() = generateSequence { h.car.pollEvent() }
+            .filterIsInstance<Iap2LinkEngine.Event.FileTransfer>().single().bytes
+
+        h.link.use {
+            ArtworkRepository().use { repo ->
+                val source = repo.loadedArtwork(byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte()))
+                h.readyForSubscriptions()
+                h.nowPlaying = song("无封面")
+                h.carSends(0x5000, Iap2Csm.group(0, Iap2Csm.param(26, ByteArray(0))))
+                val id = h.artworkId()
+                assertEquals(4, onlyFile()[1].toInt())
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(id, 1), h.now))
+                h.exchange()
+                org.junit.Assert.assertArrayEquals(byteArrayOf(id, 0xc0.toByte()), onlyFile())
+
+                // 空图 SUCCESS 和新封面刷新进入同一轮 drain；下一条文件帧应直接是新图 SETUP。
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(id, 5), h.now))
+                h.nowPlaying = song("新封面").copy(artworkSource = source)
+                h.link.pushNowPlaying()
+                h.exchange()
+                val next = onlyFile()
+                assertEquals(4, next[1].toInt())
+                assertNotEquals(id, next[0])
+                assertEquals(h.artworkId(), next[0])
+            }
+        }
+    }
+
+    @Test fun confirmedEndClearsTextPositionAndCoverOnceOverWifi() {
+        val h = Harness(legacyFileSession = true)
+        fun files() = generateSequence { h.car.pollEvent() }
+            .filterIsInstance<Iap2LinkEngine.Event.FileTransfer>().map { it.bytes }.toList()
+        fun refresh() { h.link.pushNowPlaying(); h.tick(); h.exchange() }
+        h.link.use {
+            ArtworkRepository().use { repo ->
+                h.readyForSubscriptions()
+                val cover = repo.loadedArtwork(byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte()))
+                h.nowPlaying = song("歌曲", 12000).copy(artworkSource = cover)
+                h.carSends(0x5000, Iap2Csm.group(0, Iap2Csm.param(26, ByteArray(0))))
+                val id = files().single()[0]
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(id, 1), h.now))
+                h.exchange()
+                assertEquals(0xc0.toByte(), files().single()[1])
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(id, 5), h.now))
+                h.exchange()
+                h.nowPlaying = null // 暂不可读
+                refresh()
+                assertEquals(1, h.controlFrames().count { it.second == 0x5001 })
+                assertTrue(files().isEmpty())
+
+                h.nowPlaying = Iap2NowPlaying.IDLE
+                refresh()
+                val groups = Iap2Csm.parseParams(h.lastRawFrameOf(0x5001)!!.drop(6).toByteArray())
+                fun field(group: Int, key: Int) =
+                    Iap2Csm.parseParams(groups.single { it.id == group }.value).single { it.id == key }.value
+                for (key in listOf(1, 6, 12)) assertEquals(listOf<Byte>(0), field(0, key).toList())
+                assertEquals(0, java.nio.ByteBuffer.wrap(field(0, 4)).int)
+                assertEquals(0, java.nio.ByteBuffer.wrap(field(1, 1)).int)
+                assertEquals(0, field(1, 0).single().toInt())
+                val empty = h.artworkId()
+                assertNotEquals(id, empty)
+                org.junit.Assert.assertArrayEquals(byteArrayOf(empty, 4) + ByteArray(8), files().single())
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(empty, 1), h.now))
+                h.exchange()
+                org.junit.Assert.assertArrayEquals(byteArrayOf(empty, 0xc0.toByte()), files().single())
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(empty, 5), h.now))
+                h.exchange()
+                refresh()
+                assertEquals(2, h.controlFrames().count { it.second == 0x5001 })
+                assertTrue(files().isEmpty())
+            }
+        }
+    }
+
     @Test fun stopWhileWaitingForStartSendsCancelOverWifiFileSession() {
         val h = Harness()
         try {
@@ -258,7 +343,7 @@ class VirtualIap2LinkTest {
         var caller: Thread? = null
         try {
             synchronized(checkNotNull(field.get(h.link))) {
-                caller = Thread { repeat(1000) { h.link.pushNowPlaying() }; done.countDown() }.apply { start() }
+                caller = Thread { repeat(1000) { h.link.pushNowPlaying(newTurn = it == 0) }; done.countDown() }.apply { start() }
                 assertTrue(done.await(1, java.util.concurrent.TimeUnit.SECONDS))
             }
         } finally { h.link.close(); caller?.join(3000) }
@@ -283,19 +368,21 @@ class VirtualIap2LinkTest {
             assertEquals(0, count())
             assertEquals(listOf(0x5001), h.carSends(0x5000))
             var expected = 1
-            fun assertPlayback(position: Int, status: Int) {
+            fun assertPlayback(position: Int, status: Int?) {
                 val frame = Iap2Csm.Parser().offer(h.lastRawFrameOf(0x5001)!!).single()
                 val playback = Iap2Csm.parseParams(frame.body).single { it.id == 1 }
                 val params = Iap2Csm.parseParams(playback.value)
                 assertEquals(position, java.nio.ByteBuffer.wrap(params.single { it.id == 1 }.value).int)
-                assertEquals(status, params.single { it.id == 0 }.value.single().toInt())
+                if (status == null) assertEquals(12, frame.body.size)
+                else assertEquals(status, params.single { it.id == 0 }.value.single().toInt())
             }
             assertPlayback(10_000, 1)
             for ((position, status) in listOf(11_000 to 1, 11_000 to 2, 5_000 to 2, 5_000 to 1)) {
+                val elapsedOnly = h.nowPlaying!!.status == status
                 h.nowPlaying = h.nowPlaying!!.copy(elapsedMs = position, status = status)
                 push()
                 assertEquals(++expected, count())
-                assertPlayback(position, status)
+                assertPlayback(position, if (elapsedOnly) null else status)
                 push()
                 assertEquals(expected, count())
             }

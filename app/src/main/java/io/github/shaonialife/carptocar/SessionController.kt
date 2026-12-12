@@ -338,8 +338,8 @@ object SessionController {
     }
 
     /** 各链路仅在订阅后推送，并按完整载荷独立去重。 */
-    private fun pushNowPlayingAll() {
-        currentClient?.pushNowPlaying()
+    private fun pushNowPlayingAll(newTurn: Boolean = false) {
+        currentClient?.pushNowPlaying(newTurn)
         bluetoothServer?.pushNowPlaying()
         bluetoothClient?.pushNowPlaying()
     }
@@ -348,13 +348,14 @@ object SessionController {
      * 合并两个歌名数据源，构造 iAP2 0x5001 载荷。
      *
      * 优先系统媒体会话（覆盖第三方播放器 + CarLife 内置播放器的绝大多数场景），
-     * 读不到再退回 CarLife 0x10035 推来的媒体信息；两者皆无返回 null（不响应）。
+     * 读不到再取 CarLife 0x10035。确认无媒体时清屏，暂不可读时不覆盖系统曲目。
      */
     private val nowPlayingLog = io.github.shaonialife.carptocar.util.LogThrottle(10_000)
 
     private fun buildNowPlaying(): CarPlayNowPlaying? {
         val navigation = io.github.shaonialife.carptocar.media.NavigationNowPlaying.isNavigation()
-        val session = MediaSessionsState.nowPlaying
+        val snapshot = MediaSessionsState.snapshot
+        val session = snapshot.song
         val system = session != null && session.title != null
         var value = if (system) {
             session!!.toCarPlayNowPlaying(android.os.SystemClock.elapsedRealtime())
@@ -368,8 +369,7 @@ object SessionController {
         if (value != null && nowPlayingLog.allow("source")) {
             appendLog("NOWPLAYING-DIAG: source=${if (system) "MediaSession" else "CarLife"} durationMs=${value.durationMs} elapsedMs=${value.elapsedMs} status=${value.status}")
         }
-        return value ?: if (io.github.shaonialife.carptocar.media.NavigationNowPlaying.hasSelectedNavigation)
-            CarPlayNowPlaying("暂无音乐", "", "", 0, Iap2NowPlaying.STATUS_PAUSED, 0, appName = "音乐") else null
+        return value ?: Iap2NowPlaying.IDLE.takeIf { snapshot.confirmedEmpty }
     }
 
     /** 追加一行日志：logcat + 文件 + 进程级缓冲 + 挂屏渲染（增量行直送）。任意线程可调。 */

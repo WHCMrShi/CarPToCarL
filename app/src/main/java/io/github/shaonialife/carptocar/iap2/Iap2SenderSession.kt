@@ -1040,13 +1040,12 @@ class Iap2SenderSession(
     @Volatile private var artworkField: Int? = null
     private val nowPlayingDispatcher = NowPlayingDispatcher(
         alive = { channel.isAlive },
-        provider = {
-            nowPlayingProvider?.invoke()?.let { artworkSender.decorate(it, artworkField, channel.supportsFileTransfer()) }
-        },
-        send = { value ->
+        provider = { nowPlayingProvider?.invoke() },
+        decorate = { artworkSender.decorate(it, artworkField, channel.supportsFileTransfer()) },
+        send = { value, elapsedOnly ->
             runCatching {
-                sendFireAndForget(Iap2MessageIds.NOW_PLAYING_UPDATE, Iap2NowPlaying.body(value))
-                artworkSender.metadataSent(value.artworkTransferId)
+                sendFireAndForget(Iap2MessageIds.NOW_PLAYING_UPDATE, Iap2NowPlaying.body(value, elapsedOnly))
+                if (!elapsedOnly) artworkSender.metadataSent(value.artworkTransferId)
             }.onFailure { log("iap2 0x5001 发送失败 - ${it.message}") }.isSuccess
         },
         afterUpdate = {

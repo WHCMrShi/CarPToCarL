@@ -13,9 +13,12 @@ class NowPlayingUpdatesTest {
         updates.subscribe()
         val positions = ArrayList<Int>()
         for (second in 0..60) {
-            val value = song.copy(elapsedMs = second * 1000)
-            val send: (CarPlayNowPlaying) -> Boolean = {
-                val frame = Iap2Csm.Parser().offer(Iap2NowPlaying.encode(it)).single()
+            val value = song.copy(elapsedMs = second * 1000, artworkTransferId = 129)
+            val send: (Boolean) -> Boolean = { elapsedOnly ->
+                assertEquals(second > 0, elapsedOnly)
+                val bytes = Iap2NowPlaying.encode(value, elapsedOnly)
+                if (elapsedOnly) assertEquals(18, bytes.size)
+                val frame = Iap2Csm.Parser().offer(bytes).single()
                 assertEquals(Iap2MessageIds.NOW_PLAYING_UPDATE, frame.messageId)
                 val playback = Iap2Csm.parseParams(frame.body).single { it.id == 1 }
                 val elapsed = Iap2Csm.parseParams(playback.value).single { it.id == 1 }.value
@@ -41,12 +44,36 @@ class NowPlayingUpdatesTest {
             song.copy(album = "other album"),
             song.copy(durationMs = 240_000),
         )
-        val delivered = ArrayList<CarPlayNowPlaying>()
+        val deltas = ArrayList<Boolean>()
         for (value in values) {
-            assertTrue(updates.push(value) { delivered.add(it); true })
+            assertTrue(updates.push(value) { deltas.add(it) })
             assertFalse(updates.push(value) { fail("重复状态不得重发"); true })
         }
-        assertEquals(values, delivered)
+        assertEquals(listOf(false, true, false, true, false, true, false, false), deltas)
+    }
+
+    @Test fun onlyAcceptedUpdatesCanBecomeTheBaseForAnElapsedDelta() {
+        val updates = NowPlayingUpdates().apply { subscribe() }
+        assertTrue(updates.push(song) { !it })
+        val next = song.copy(artworkTransferId = 130)
+        assertFalse(updates.push(next) { assertFalse(it); false })
+        assertTrue(updates.push(next.copy(elapsedMs = 1000)) { !it })
+        assertTrue(updates.push(next.copy(elapsedMs = 2000)) { it })
+        updates.subscribe()
+        assertTrue(updates.push(next.copy(elapsedMs = 3000)) { !it })
+    }
+
+    @Test fun onlyClearAnExistingTrackAndKeepSystemMetadataDuringAnUnknownSample() {
+        val updates = NowPlayingUpdates().apply { subscribe() }
+        val idle = Iap2NowPlaying.IDLE
+        assertNull(updates.resolve(idle))
+        assertTrue(updates.push(song) { true })
+        assertNull(updates.resolve(null))
+        assertSame(idle, updates.resolve(idle))
+        assertTrue(updates.push(song.copy(localSource = true)) { true })
+        assertSame(idle, updates.resolve(null))
+        assertTrue(updates.push(idle) { !it })
+        assertFalse(updates.push(idle) { fail("不重复清屏"); true })
     }
 
     @Test fun subscriptionsArePerLinkAndResubscriptionReplaysUnchangedPausedSong() {
