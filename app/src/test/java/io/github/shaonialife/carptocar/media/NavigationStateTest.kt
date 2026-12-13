@@ -28,24 +28,34 @@ class NavigationStateTest {
         }
     }
 
-    @Test fun endedDurationIsFrozenAndDuplicateEndDoesNotExtendTenSecondHold() {
+    @Test fun summarySurvivesLongIdleAndDuplicateEndUntilNextGuide() {
         val state = started()
         state.receive(owner, event(1), 10); state.display(300)
         state.receive(owner, event(3, 24, distance = 0), 1000)
-        state.receive(owner, event(3, 24, distance = 0), 9000)
-        assertEquals("驾驶时长：00:01", state.display(10999).artist)
-        assertNull(state.display(10999).icon)
-        assertEquals("等待导航", state.display(11000).title)
+        val summary = state.display(1000)
+        assertEquals("驾驶时长：00:01", summary.artist)
+        assertNull(summary.icon)
+        assertEquals(summary, state.display(3600000))
+        state.receive(owner, event(3, 24, distance = 0), 3600001)
+        assertEquals(summary, state.display(3600002))
+        state.receive(owner, event(3, 24, distance = 1), 3601000)
+        assertEquals("导航结束", state.display(3601000).title)
+        state.receive(owner, event(1), 3601100)
+        assertEquals("导航结束", state.display(3601349).title)
+        assertEquals("100m 左转", state.display(3601350).title)
+        assertNull(state.display(3601350).endedDurationMs)
+        state.receive(owner, event(3, 24, distance = 0), 3603000)
+        assertEquals("驾驶时长：00:02", state.display(3603000).artist)
     }
 
-    @Test fun newGuideDuringEndHoldCannotBeDestroyedByOldDeadlineOrResurrectAfterEnd() {
+    @Test fun endDiscardsPendingGuideAndNextUpdateReplacesSummary() {
         val state = started()
         state.receive(owner, event(3, 24, distance = 0), 100)
         state.receive(owner, event(1), 200)
         state.receive(owner, event(3, 24, distance = 0), 300)
         assertEquals("导航结束", state.display(600).title)
-        assertEquals("等待导航", state.display(10300).title)
         state.receive(owner, event(2), 10400)
+        assertEquals("导航结束", state.display(10400).title)
         assertEquals("100m 左转", state.display(11000).title)
     }
 
