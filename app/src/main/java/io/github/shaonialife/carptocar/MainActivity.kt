@@ -32,6 +32,7 @@ import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeHuClient
+import io.github.shaonialife.carptocar.carlife.MediaQualityPrompt
 import io.github.shaonialife.carptocar.input.CarInputClient
 import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.VirtualLauncher
@@ -77,6 +78,7 @@ class MainActivity : AppCompatActivity() {
 
         /** 「启动连接」被门禁拦下时的视觉强度（不透明度）。 */
         const val CTA_BLOCKED_ALPHA = 0.45f
+        const val KEY_MUTE_MEDIA_QUALITY = "mute_media_quality_prompt"
     }
 
     private lateinit var heroStateText: TextView
@@ -87,6 +89,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var carLifeVideo: TextView
     private lateinit var carLifeMedia: TextView
     private lateinit var carLifeNavigation: TextView
+    private var qualityDialog: androidx.appcompat.app.AlertDialog? = null
+    private var shownQuality: MediaQualityPrompt.Offer? = null
     /** 「显示」卡片里的分辨率行（车机通告值 + 本次码流尺寸）。 */
     private lateinit var ctaButton: LinearLayout
     private lateinit var ctaTexture: ConnectionButtonTexture
@@ -801,7 +805,39 @@ class MainActivity : AppCompatActivity() {
             heroSubline.text = "正在检查残留屏"
         }
         updateCarLifeCard()
+        updateMediaQualityPrompt()
         updateReadyRow()
+    }
+
+    private fun updateMediaQualityPrompt() {
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val offer = CarLifeHijack.mediaQualityOffer(prefs.getBoolean(KEY_MUTE_MEDIA_QUALITY, false))
+        if (shownQuality == offer) return
+        qualityDialog?.dismiss()
+        qualityDialog = null
+        shownQuality = null
+        if (offer == null || !hasWindowFocus() || isFinishing || isDestroyed ||
+            permissionGuide.active || startupCheckRunning || pendingResidualDisplays != null
+        ) return
+
+        shownQuality = offer
+        val rate = java.math.BigDecimal.valueOf(offer.rate.toLong(), 3).stripTrailingZeros().toPlainString()
+        qualityDialog = DarkMessageDialog.show(
+            activity = this,
+            title = getString(R.string.media_quality_title),
+            message = getString(R.string.media_quality_message, rate),
+            stackActions = true,
+            actions = listOf(
+                DarkMessageDialog.Action(getString(R.string.media_quality_reconnect), DarkMessageDialog.Emphasis.PRIMARY) {
+                    CarLifeHijack.answerMediaQuality(offer, reconnect = true)
+                },
+                DarkMessageDialog.Action(getString(R.string.media_quality_mute)) {
+                    prefs.edit().putBoolean(KEY_MUTE_MEDIA_QUALITY, true).apply()
+                    CarLifeHijack.answerMediaQuality(offer, reconnect = false)
+                },
+            ),
+            onCancel = { CarLifeHijack.answerMediaQuality(offer, reconnect = false) },
+        )
     }
 
     private fun updateCarLifeCard() {
@@ -1959,6 +1995,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        qualityDialog?.dismiss()
         permissionGuide.close()
         cancelHold?.cancel()
         super.onDestroy()

@@ -29,6 +29,10 @@
     <string name="carlife_fps">%1$.1f fps</string>
     <string name="carlife_media_output">媒体　%1$s</string>
     <string name="carlife_navigation_output">导航　%1$s</string>
+    <string name="media_quality_title">建议开启 48 kHz 高品质音频</string>
+    <string name="media_quality_message">当前 CarLife 媒体输出为 %1$s kHz。请在手机的车联设置中开启「48 kHz 高品质音频输出」，减少重采样开销，有助于提升音质。\n\n修改后回到这里，点击下方按钮重新连接 CarLife。画面和声音会短暂停顿。</string>
+    <string name="media_quality_reconnect">已修改（重新连接）</string>
+    <string name="media_quality_mute">不再提示</string>
     <string name="carlife_audio_format">%1$d Hz · %2$d 声道 · %3$d 位 PCM</string>
     <string name="accessibility_description">镜像模式：把车机触摸手势注入手机屏幕，不读取屏幕内容</string>
     <string name="instrument_navigation">仪表导航信息</string>

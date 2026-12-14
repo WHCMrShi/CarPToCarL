@@ -54,6 +54,7 @@ object DarkMessageDialog {
         message: String,
         actions: List<Action>,
         cancelable: Boolean = true,
+        stackActions: Boolean = false,
         onCancel: (() -> Unit)? = null,
     ): AlertDialog {
         val view = LayoutInflater.from(activity).inflate(R.layout.dialog_message, null)
@@ -64,7 +65,7 @@ object DarkMessageDialog {
         bodyView.text = message
 
         val density = activity.resources.displayMetrics.density
-        val vertical = actions.size > 2 || activity.resources.configuration.fontScale > 1.3f
+        val vertical = stackActions || actions.size > 2 || activity.resources.configuration.fontScale > 1.3f
         actionRow.orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         actionRow.gravity = if (vertical) Gravity.END else Gravity.END or Gravity.CENTER_VERTICAL
 

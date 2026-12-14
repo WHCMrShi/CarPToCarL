@@ -319,6 +319,20 @@ object CarLifeHijack {
         return source.outputStatus().takeIf { client === source && source.isRunning && running.get() }
     }
 
+    @Volatile private var mediaPrompt = MediaQualityPrompt()
+
+    internal fun mediaQualityOffer(muted: Boolean): MediaQualityPrompt.Offer? {
+        val source = activeSourceIdentity ?: return null
+        val output = outputStatus()
+        return mediaPrompt.offer(source, output, muted).takeIf { activeSourceIdentity === source }
+    }
+
+    @Synchronized
+    internal fun answerMediaQuality(shown: MediaQualityPrompt.Offer, reconnect: Boolean): Boolean {
+        if (warmScope.isClosed || SessionController.connectCancelled) return false
+        return mediaPrompt.answer(shown, mediaQualityOffer(muted = false), reconnect)
+    }
+
     /** Current, live CarLife input only; cached/notice frames and retired source callbacks cannot qualify. */
     internal fun bluetoothHandoffSource(owner: VideoSender): (() -> Boolean)? {
         val hu = client ?: return null
@@ -483,7 +497,9 @@ object CarLifeHijack {
             ?.takeIf { it.isNotEmpty() }
             ?: CarLifeProtocol.FRAME_RATE_PROBE_IDS
 
-        worker = scope.start("carlife-hijack") { workerLoop(scope, app) }
+        val prompt = MediaQualityPrompt()
+        mediaPrompt = prompt
+        worker = scope.start("carlife-hijack") { workerLoop(scope, app, prompt) }
         startStallWatchdog(scope)
         return true
     }
@@ -716,7 +732,7 @@ object CarLifeHijack {
 
     @Volatile private var warmScope = ConnectionResources()
 
-    private fun workerLoop(scope: ConnectionResources, app: Context) {
+    private fun workerLoop(scope: ConnectionResources, app: Context, prompt: MediaQualityPrompt) {
         var announcedWait = false
         var failedHandshakes = 0
         while (running.get() && !scope.isClosed) {
@@ -845,8 +861,8 @@ object CarLifeHijack {
             } else if (!scope.isClosed && hu.controlConnected) {
                 logSink?.invoke("CARLIFE: 握手失败，1500ms 后重试（确认 CarLife 停在「正在连接」）")
             }
-            // 保持连接直到断开或停止
-            while (running.get() && !scope.isClosed && hu.isRunning) {
+            // 让原工作线程串行关闭旧 HU，保留 CarPlay、视频发送端及当前工作作用域。
+            while (running.get() && !scope.isClosed && hu.isRunning && !prompt.requestedFor(sourceIdentity)) {
                 sleep(500)
             }
             sourceEvidence.retire()
@@ -859,6 +875,11 @@ object CarLifeHijack {
             scope.release(cleanup)
             synchronized(this) {
                 if (client === hu) {
+                    if (!scope.isClosed && prompt.takeReconnect(sourceIdentity)) {
+                        // 复用首次连接逻辑。引擎仍监听时直接接管，否则仅拉起一次。
+                        launchGate = CarLifeLaunchGate().apply { request(alreadyConnected = false) }
+                        logSink?.invoke("CARLIFE: 已修改媒体输出设置，仅重连本机 CarLife")
+                    }
                     client = null
                     activeSourceIdentity = null
                     activeSourceEvidence = null
