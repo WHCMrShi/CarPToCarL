@@ -902,7 +902,7 @@ object SessionController {
         val carLifeAlive = probeLocalPort(CarLifeProtocol.PORT_CMD)
         val airPlayAlive = endpoint != null && probeEndpoint(endpoint)
         appendLog(
-            "PROC: 解冻 ${seconds}s 自检——CarLife:${CarLifeProtocol.PORT_CMD}=" +
+            "PROC: 心跳迟到 ${seconds}s 后自检——CarLife:${CarLifeProtocol.PORT_CMD}=" +
                 (if (carLifeAlive) "在监听" else "已不在（引擎被一起冻掉/退出了）") +
                 "，车机 AirPlay=" +
                 when {
@@ -922,12 +922,14 @@ object SessionController {
             if (cancelled() || streamAlive()) return
             sleepQuietly(delay)
             if (cancelled() || streamAlive()) return
-            appendLog(
-                "PROC: 重建会话 第 ${index + 1}/${recoveryBackoffMillis.size} 次" +
-                    "（退避 ${delay}ms · 端点 ${endpoint.ssid}）",
-            )
-            work.runIfCurrent { restartBluetoothForRecovery() }
-            onCarPlayEndpoint(endpoint, "解冻后自动恢复 #${index + 1}", work, interruptedSetup = interruptedSetup)
+            // 蓝牙回连或车机邀请可能已启动新一轮 SETUP。沿用它的重试和唤醒流程。
+            if (!interruptedSetup.isCurrent && sessionStarting.get()) {
+                appendLog("PROC: 等待现有建链 setup=${setupWork.capture().diagnosticId}")
+            } else {
+                appendLog("PROC: 请求重建会话 第 ${index + 1}/${recoveryBackoffMillis.size} 次（退避 ${delay}ms）")
+                work.runIfCurrent { restartBluetoothForRecovery() }
+                onCarPlayEndpoint(endpoint, "心跳停顿后重试 #${index + 1}", work, interruptedSetup = interruptedSetup)
+            }
             // 给这一轮交接起步的时间：配对 + SETUP + RECORD 正常在 3~6 秒内出首帧
             var waited = 0L
             while (waited < RECOVERY_SETTLE_MILLIS) {
@@ -937,15 +939,13 @@ object SessionController {
             }
             if (cancelled()) return
             if (streamAlive()) {
-                appendLog("PROC: ✓ 会话已自动恢复（第 ${index + 1} 次尝试）")
+                appendLog("PROC: 控制连接和发送器已运行，停止重试 setup=${setupWork.capture().diagnosticId}，画面待核对")
                 return
             }
         }
         if (!cancelled() && !streamAlive()) {
-            appendLog(
-                "PROC: 自动恢复未成功（${recoveryBackoffMillis.size} 次退避都没起来）——" +
-                    "请手动点「启动连接」；若反复如此，把日志发出来",
-            )
+            appendLog(if (sessionStarting.get()) "PROC: 停顿恢复观察结束，现有建链仍在进行"
+                else "PROC: 重试结束，未建立控制连接和视频流，请从车机发起连接")
         }
     }
 
@@ -3704,7 +3704,7 @@ object SessionController {
                     var lastWakeAt = 0L
                     val wakeCarPlayWindow: (Int) -> Unit = { refused ->
                         mutate {
-                            phaseHint = "连接失败，请从车机发起"
+                            phaseHint = "等待车机响应，正在重试"
                             val now = android.os.SystemClock.uptimeMillis()
                             if (wakeCount < CARPLAY_WAKE_MAX_TIMES && now - lastWakeAt >= CARPLAY_WAKE_GAP_MS) {
                                 lastWakeAt = now
@@ -4395,7 +4395,13 @@ object SessionController {
                                                 target.resumeResourceHandover()
                                             }
                                         }
-                                        target.onSourceIdrWritten = { client.markRealSourceStarted() }
+                                        target.onSourceIdrWritten = {
+                                            if (client.markRealSourceStarted() && !attemptCancelled() &&
+                                                currentClient === client && videoSender === target) {
+                                                appendLog("FLOW-DIAG: $flowScope event=SOURCE_IDR_WRITTEN source=$source " +
+                                                    "ctrlInvites=${ctrlAdvertiser?.inviteCount ?: 0} 本机已写出首个源关键帧，车机解码未确认")
+                                            }
+                                        }
                                         target.onSourceHandover = { ticket ->
                                             appendLog("Q4-HANDOVER: queued generation=${ticket.generation} reason=${ticket.reason}; real IDR written, decode unconfirmed")
                                             Bg.run("q4-source-handover") {

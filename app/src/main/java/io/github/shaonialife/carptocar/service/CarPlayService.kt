@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
@@ -81,14 +82,16 @@ class CarPlayService : Service() {
     private val freezeTick =
         object : Runnable {
             override fun run() {
-                val frozen = freezeWatch.tick(android.os.SystemClock.elapsedRealtime())
+                val elapsed = android.os.SystemClock.elapsedRealtime()
+                val uptime = android.os.SystemClock.uptimeMillis()
+                val frozen = freezeWatch.tick(elapsed, uptime, android.os.Process.getElapsedCpuTime(), AppUiPresence.isVisible)
                 if (frozen > 0) {
                     val seconds = frozen / 1_000
                     val stalled = freezeWatch.stallMillis(frozen) / 1_000
                     SessionController.appendLog(
                         "PROC: 主线程心跳迟到 ${seconds} 秒（心跳中断 ${stalled}s）；" +
                             "可能为休眠、冻结或主线程阻塞；wakeHeld=${wakeLock?.isHeld == true} wifiHeld=${wifiLock?.isHeld == true} " +
-                            "elapsedMs=${android.os.SystemClock.elapsedRealtime()} uptimeMs=${android.os.SystemClock.uptimeMillis()}",
+                            "elapsedMs=$elapsed uptimeMs=$uptime ${freezeWatch.stallDetails}",
                     )
                     // 短暂迟到（< 10s）只记录不惊动：会话通常没受伤，重建反而多一次断链
                     if (frozen >= FreezeWatch.RECOVER_MIN_FROZEN_MS) {

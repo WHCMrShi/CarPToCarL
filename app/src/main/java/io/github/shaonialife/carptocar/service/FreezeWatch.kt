@@ -1,7 +1,7 @@
 package io.github.shaonialife.carptocar.service
 
 /**
- * 进程冻结判定（纯逻辑，可单测）。
+ * 主线程心跳停顿检测（纯逻辑，可单测）。不能据此断定进程被冻结。
  *
  * ## 为什么需要它
  *
@@ -25,23 +25,33 @@ class FreezeWatch(
     private val minFrozenMillis: Long = DEFAULT_MIN_FROZEN_MS,
 ) {
     private var lastTickAt = NO_TICK
+    private var lastUptime = 0L
+    private var lastCpu = 0L
+    private var lastVisible = false
+    var stallDetails = ""
+        private set
 
     /**
      * 喂一次心跳。
      *
      * @param nowElapsed 当前 `SystemClock.elapsedRealtime()`
-     * @return 本次相邻心跳之间被冻住的毫秒数；未达阈值（正常跳动 / 轻微迟到）返回 0
+     * @return 本次心跳迟到的毫秒数；未达阈值返回 0
      */
-    fun tick(nowElapsed: Long): Long {
+    fun tick(nowElapsed: Long, uptime: Long = nowElapsed, cpu: Long = 0L, visible: Boolean = false): Long {
         val previous = lastTickAt
-        lastTickAt = nowElapsed
-        // 第一次 tick 只用来起算
-        if (previous == NO_TICK) return 0
         val gap = nowElapsed - previous
-        // 时钟回退（异常）时不判定，重新起算
-        if (gap < 0) return 0
         val frozen = gap - tickMillis
-        return if (frozen >= minFrozenMillis) frozen else 0
+        val stalled = previous != NO_TICK && frozen >= minFrozenMillis
+        stallDetails = if (stalled) {
+            val awake = uptime - lastUptime
+            "uptimeGapMs=$awake sleepMs=${(gap - awake).coerceAtLeast(0)} " +
+                "processCpuDeltaMs=${cpu - lastCpu} uiVisible=$lastVisible->$visible"
+        } else ""
+        lastTickAt = nowElapsed
+        lastUptime = uptime
+        lastCpu = cpu
+        lastVisible = visible
+        return if (stalled) frozen else 0
     }
 
     /** 心跳中断的原始时长（冻结时长 + 一个正常周期），用于日志里写清楚「中断了多少」。 */
@@ -49,6 +59,7 @@ class FreezeWatch(
 
     fun reset() {
         lastTickAt = NO_TICK
+        stallDetails = ""
     }
 
     companion object {

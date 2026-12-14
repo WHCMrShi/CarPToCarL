@@ -1038,7 +1038,7 @@ class AirPlayClient(
     private val modeUpdateQueued = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var modeAttemptedVersion = -1L
     @Volatile internal var onResourceModesChanged: (() -> Unit)? = null
-    internal fun markRealSourceStarted() = resourceModes.markSourceStarted()
+    internal fun markRealSourceStarted(): Boolean = resourceModes.markSourceStarted()
     internal fun screenRecoveryAllowed(): Boolean = resourceModes.canRecoverScreen()
 
     internal fun onNavigationChanged() {

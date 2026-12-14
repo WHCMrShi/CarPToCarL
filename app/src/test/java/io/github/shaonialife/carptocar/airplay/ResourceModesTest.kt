@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ResourceModesTest {
+    @Test fun onlyFirstSourceIdrMarksEachSession() {
+        val modes = ResourceModes()
+        assertTrue(modes.markSourceStarted())
+        assertFalse(modes.markSourceStarted())
+        assertTrue(ResourceModes().markSourceStarted())
+    }
+
     private fun change(m: ResourceModes, id: Int, type: Int, borrow: String? = null, reason: String = "test") {
         val resource = mutableMapOf<String, Any>("resourceID" to id, "transferType" to type)
         borrow?.let { resource["borrowID"] = it }

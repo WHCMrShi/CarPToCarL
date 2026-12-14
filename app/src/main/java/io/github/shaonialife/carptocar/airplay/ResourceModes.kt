@@ -21,7 +21,11 @@ internal class ResourceModes {
         "resources" to resources.map { (id, r) -> mapOf("resourceID" to id.toLong(),
             "entity" to if (r.borrowers.isEmpty() && !r.overflow) r.permanent else 2L, "permanentEntity" to r.permanent) },
     ))
-    @Synchronized fun markSourceStarted() { sourceStarted = true }
+    @Synchronized fun markSourceStarted(): Boolean {
+        if (sourceStarted) return false
+        sourceStarted = true
+        return true
+    }
     // /info 仅取 TurnByTurn。不能把启动时的借屏等资源描述当作新的 changeModes。
     @Synchronized fun initializeNavigation(modes: Map<*, *>?, active: Boolean) {
         val states = modes?.get("appStates") as? List<*>
