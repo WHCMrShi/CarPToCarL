@@ -780,7 +780,12 @@ class VirtualIap2Link(
             frameCount++
             // 电话键在分发处记录动作和结果，通话 UUID 不写入帧摘要和录制。
             if (frame.messageId == Iap2MessageIds.ACCEPT_CALL || frame.messageId == Iap2MessageIds.END_CALL) {
-                if (mib3Armed) phone?.control(frame)
+                val session = phone
+                if (mib3Armed && session != null) {
+                    session.control(frame)
+                } else {
+                    log("Q4 电话键：忽略 0x${frame.messageId.toString(16)}，链路启用=$mib3Armed 电话会话=${session != null}")
+                }
                 continue
             }
             if (frameCount <= 30 || frameCount % 100 == 0) {

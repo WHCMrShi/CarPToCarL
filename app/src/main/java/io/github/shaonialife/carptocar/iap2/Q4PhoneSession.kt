@@ -47,7 +47,11 @@ internal class Q4PhoneSession(
 
     // P3873 libesoiap2.so 0x54edc / 0x5561c。参数 0 是动作，参数 1 回传 0x4155 的通话 UUID。
     fun control(frame: Iap2Csm.Frame) {
-        if (callRequest == null) return
+        val message = frame.messageId.toString(16)
+        if (callRequest == null) {
+            log("Q4 电话键：忽略 0x$message，未订阅通话")
+            return
+        }
         val fields = Iap2Csm.parseParams(frame.body)
         val action = fields.firstOrNull { it.id == 0 }?.value?.singleOrNull()?.toInt()
         val id = fields.firstOrNull { it.id == 1 }?.value?.decodeToString()?.removeSuffix("\u0000")
@@ -55,9 +59,10 @@ internal class Q4PhoneSession(
         // 单路来电的方向盘接听使用 END_AND_ACCEPT (1)。结束只处理 END_OR_DECLINE (0)。
         val supported = action == 0 || (answer && action == 1)
         if (id.isNullOrEmpty() || !supported) {
-            log("Q4 电话键：忽略 0x${frame.messageId.toString(16)} action=$action 有通话标识=${!id.isNullOrEmpty()}")
+            log("Q4 电话键：忽略 0x$message action=$action 有通话标识=${!id.isNullOrEmpty()}")
             return
         }
+        log("Q4 电话键：分发 0x$message action=$action")
         source.control(id, answer)
     }
 

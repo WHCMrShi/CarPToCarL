@@ -9,7 +9,7 @@ import java.util.UUID
 /** 一个默认蜂窝订阅。系统拨号器通知和电话回调描述同一通电话，不能各报一次。 */
 internal class Q4LiveCalls(private val dialers: Set<String>) {
     private var mobileState: Int? = null
-    private var waiting = false
+    private var sawCallWaiting = false
     private var mobile: Q4CallUpdate? = null
     private var notices = emptyList<CallNotice>()
     private var otherCalls = emptyMap<String, Q4CallUpdate>()
@@ -17,9 +17,12 @@ internal class Q4LiveCalls(private val dialers: Set<String>) {
     fun phoneState(state: Int): List<Q4CallUpdate> {
         if (state != mobileState) {
             // OFFHOOK → RINGING 是插入的等待来电，不能复用正在通话一方的 UUID。
-            val wasWaiting = waiting
-            waiting = mobileState == TelephonyManager.CALL_STATE_OFFHOOK && state == TelephonyManager.CALL_STATE_RINGING
-            if (waiting || wasWaiting) mobile = null
+            // 等待来电结束后 OFFHOOK 仍可能包含多路通话，直到空闲前禁用全局挂断。
+            if (state == TelephonyManager.CALL_STATE_IDLE) sawCallWaiting = false
+            if (mobileState == TelephonyManager.CALL_STATE_OFFHOOK && state == TelephonyManager.CALL_STATE_RINGING) {
+                sawCallWaiting = true
+            }
+            if (sawCallWaiting) mobile = null
         }
         mobileState = state
         return current()
@@ -45,7 +48,7 @@ internal class Q4LiveCalls(private val dialers: Set<String>) {
             notices.singleOrNull { it.packageName in dialers && it.incoming == ringing }
         }
         // TelecomManager.endCall() 在多路并存时优先结束前台通话，不能用于拒接等待来电。
-        val singleMobile = call.telephony && !waiting && (notices.isEmpty() || (notices.size == 1 && notice != null))
+        val singleMobile = call.telephony && !sawCallWaiting && (notices.isEmpty() || (notices.size == 1 && notice != null))
         return Target(action, notice, singleMobile)
     }
 
@@ -72,7 +75,7 @@ internal class Q4LiveCalls(private val dialers: Set<String>) {
             TelephonyManager.CALL_STATE_OFFHOOK -> when {
                 notice != null && !notice.incoming -> fromNotice(notice, previous).copy(telephony = true)
                 previous?.state == State.RINGING -> previous.copy(state = State.CONNECTING)
-                else -> previous
+                else -> previous ?: Q4CallUpdate(UUID.randomUUID(), State.CONNECTING, telephony = true)
             }
             else -> null // 等待电话回调的首个快照
         }

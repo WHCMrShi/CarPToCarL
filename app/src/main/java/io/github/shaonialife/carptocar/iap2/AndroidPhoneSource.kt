@@ -20,10 +20,11 @@ internal class AndroidPhoneSource(
         var notifications: AutoCloseable? = null
         main.execute {
             var snapshot = Q4PhoneSnapshot()
-            val calls = if (includeCalls) {
+            val dialers = if (includeCalls) {
                 val telecom = context.getSystemService(TelecomManager::class.java)
-                Q4LiveCalls(setOfNotNull(telecom?.defaultDialerPackage, telecom?.systemDialerPackage))
-            } else null
+                setOfNotNull(telecom?.defaultDialerPackage, telecom?.systemDialerPackage)
+            } else emptySet()
+            val calls = if (includeCalls) Q4LiveCalls(dialers) else null
             fun changed(next: List<Q4CallUpdate>) {
                 if (next != snapshot.calls) {
                     snapshot = snapshot.copy(calls = next)
@@ -36,13 +37,22 @@ internal class AndroidPhoneSource(
                     snapshot = snapshot.copy(cellular = it)
                     publish(snapshot)
                 },
-                onCallState = { if (calls != null) changed(calls.phoneState(it)) },
+                onCallState = { state ->
+                    if (calls != null) {
+                        log("Q4 电话：默认订阅回调 state=$state")
+                        changed(calls.phoneState(state))
+                    }
+                },
             )
             if (!cellular.start()) return@execute
             monitor = cellular
             if (calls != null) {
                 liveCalls = calls
-                notifications = Q4CallNotifications.subscribe { changed(calls.notifications(it)) }
+                notifications = Q4CallNotifications.subscribe { notices ->
+                    val matched = notices.count { it.packageName in dialers }
+                    log("Q4 电话：CallStyle 总数=${notices.size} 拨号器=$matched")
+                    changed(calls.notifications(notices))
+                }
             }
         }
         return AutoCloseable {

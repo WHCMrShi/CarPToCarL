@@ -95,12 +95,49 @@ class Q4LiveCallsTest {
 
     @Test
     fun callAlreadyInProgressDoesNotInventAnOutgoingDirectionOrTime() {
-        assertTrue(source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).isEmpty())
+        val initial = source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single()
+        assertEquals(State.CONNECTING, initial.state)
+        assertNull(initial.direction)
+        assertNull(initial.startedAtUnixSeconds)
         val call = source.notifications(listOf(incoming.copy(incoming = false))).single()
+        assertEquals(initial.uuid, call.uuid)
+        assertEquals(State.ACTIVE, call.state)
         assertNull(call.direction)
         assertNull(call.startedAtUnixSeconds)
         assertTrue(source.phoneState(TelephonyManager.CALL_STATE_IDLE).isEmpty())
         assertTrue(source.notifications(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun offhookWithoutNoticeUsesOneHangupTargetUntilIdle() {
+        source.phoneState(TelephonyManager.CALL_STATE_IDLE)
+        val mobile = source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single()
+        val id = mobile.uuid.toString()
+        assertEquals(mobile, source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single())
+        assertEquals(mobile, source.notifications(emptyList()).single())
+        assertNull(source.target(id, true))
+        val end = source.target(id, false)!!
+        assertEquals(Action.HANG_UP, end.action)
+        assertTrue(end.canUseTelecom)
+        source.notifications(listOf(incoming.copy(packageName = "voip")))
+        assertFalse(source.target(id, false)!!.canUseTelecom)
+        source.notifications(emptyList())
+        assertTrue(source.phoneState(TelephonyManager.CALL_STATE_IDLE).isEmpty())
+        assertNotEquals(mobile.uuid, source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single().uuid)
+        assertNull(source.target(id, false))
+    }
+
+    @Test
+    fun returningFromWaitingWithoutNoticeDoesNotEnableGlobalHangupUntilIdle() {
+        val active = source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single()
+        val waiting = source.phoneState(TelephonyManager.CALL_STATE_RINGING).single()
+        val resumed = source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single()
+        assertNull(source.target(active.uuid.toString(), false))
+        assertNull(source.target(waiting.uuid.toString(), false))
+        assertFalse(source.target(resumed.uuid.toString(), false)!!.canUseTelecom)
+        source.phoneState(TelephonyManager.CALL_STATE_IDLE)
+        val next = source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single()
+        assertTrue(source.target(next.uuid.toString(), false)!!.canUseTelecom)
     }
 
     @Test
