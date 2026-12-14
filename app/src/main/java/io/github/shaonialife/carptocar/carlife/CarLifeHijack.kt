@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar.carlife
 
 import io.github.shaonialife.carptocar.Q4HeadUnit
+import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 
 import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.util.ConnectionResources
@@ -756,6 +757,7 @@ object CarLifeHijack {
                 if (!scope.isClosed && running.get()) io.github.shaonialife.carptocar.media.NavigationNowPlaying.begin(sourceIdentity)
             }
             val hu = CarLifeHuClient(
+                targetProvider = { TargetDevicePrefs.get(app) },
                 host = "127.0.0.1",
                 // routeAudio → sink.write → feedPcm 返回前已消费或复制；GOP 视频仍独立持有数组。
                 borrowPcmInput = true,

@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.bt.TargetDevicePrefs.Target
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -16,6 +17,7 @@ class FeatureDispatchTest {
     private class Harness(
         ordered: Boolean = true,
         matched: Boolean = true,
+        targetProvider: () -> Target? = { null },
     ) {
         var waited = 0L
         var now = 100L
@@ -44,6 +46,7 @@ class FeatureDispatchTest {
         val hu = CarLifeHuClient(
             log = { logs += it }, onVideoFrame = { _, _, _ -> }, orderedInit = ordered,
             requestedFps = 60,
+            targetProvider = targetProvider,
             encoderInitClock = { now }, keyFrameWait = { now += it },
             featureDispatchWait = { waited += it; onWait?.invoke() },
         )
@@ -71,6 +74,64 @@ class FeatureDispatchTest {
         }
         fun awaitInit() {
             assertTrue("Ordered startup must complete without a feature ACK", initialized.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun selectedBluetoothIdentityIsConsistentAcrossBothRequestOrdersAndReconnect() {
+        var selected = Target("12:34:56:ab:cd:ef", "测试车 A")
+        for (featureFirst in listOf(false, true)) {
+            val expected = selected
+            val h = Harness(targetProvider = { selected })
+            try {
+                if (featureFirst) {
+                    h.receive(CarLifeProtocol.MD_FEATURE_CONFIG)
+                    h.awaitInit()
+                } else {
+                    h.startAndAwaitInit()
+                }
+                selected = Target("22:33:44:55:66:77", "另一台车")
+                h.receive(CarLifeProtocol.MD_INFO)
+                h.receive(CarLifeProtocol.MD_FEATURE_CONFIG)
+                val address = expected.address.uppercase()
+                fun contents(id: Int) = h.packets.filter { ByteBuffer.wrap(it, 4, 4).int == id }
+                    .map { CarLifeProtobuf.parse(it.copyOfRange(8, it.size)) }
+                val devices = contents(CarLifeProtocol.HU_INFO)
+                val configs = contents(CarLifeProtocol.HU_FEATURE_CONFIG)
+                assertTrue(devices.isNotEmpty())
+                assertTrue(configs.size >= 2)
+                for (info in devices) {
+                    assertNull(info.error)
+                    assertEquals(address, info.bytes(23)?.decodeToString())
+                    assertNull(info.bytes(24))
+                    assertEquals("AUDI 3162", info.bytes(14)?.decodeToString())
+                }
+                for (config in configs) {
+                    assertNull(config.error)
+                    assertEquals(config.items.count { it.number == 2 }, config.int(1))
+                    assertEquals(0, config.int(3))
+                    assertEquals(expected.name, config.bytes(4)?.decodeToString())
+                    assertEquals(address, config.bytes(5)?.decodeToString())
+                }
+                assertFalse(h.logs.any { it.contains(address, true) || it.contains(expected.name) })
+            } finally { h.stop() }
+        }
+    }
+
+    @Test fun absentOrInvalidBluetoothIdentityNeverSendsPlaceholders() {
+        for (address in listOf(null, "bad", "00:00:00:00:00:00", "02:00:00:00:00:00", "FF:FF:FF:FF:FF:FF")) {
+            val identity = CarLifeProtocol.HuBluetooth.from(address?.let { Target(it, "测试") })
+            assertNull(identity)
+            assertNull(CarLifeProtobuf.parse(CarLifeProtocol.deviceInfo(identity)).bytes(23))
+            val config = CarLifeProtobuf.parse(CarLifeProtocol.featureConfig(bluetooth = identity))
+            assertNull(config.bytes(4))
+            assertNull(config.bytes(5))
+        }
+        val address = "12:34:56:AB:CD:EF"
+        for (name in listOf(address.lowercase(), "  ", "bad\u0000name")) {
+            val identity = CarLifeProtocol.HuBluetooth.from(Target(address, name))
+            val config = CarLifeProtobuf.parse(CarLifeProtocol.featureConfig(bluetooth = identity))
+            assertNull(config.bytes(4))
+            assertEquals(address, config.bytes(5)?.decodeToString())
         }
     }
 

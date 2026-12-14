@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar.carlife
 
 import io.github.shaonialife.carptocar.Q4HeadUnit
+import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 
 import java.io.DataInputStream
 import java.io.IOException
@@ -163,8 +164,11 @@ class CarLifeHuClient(
     private val encoderInitClock: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val keyFrameWait: (Long) -> Unit = { Thread.sleep(it) },
     private val featureDispatchWait: (Long) -> Unit = { Thread.sleep(it) },
+    targetProvider: () -> TargetDevicePrefs.Target? = { null },
 ) {
 
+    // 每次接管创建新的 HU。首个请求可能是特征配置，整轮应答必须使用同一台车。
+    private val huBluetooth by lazy { CarLifeProtocol.HuBluetooth.from(targetProvider()) }
     private val running = AtomicBoolean(false)
     private val hudObserver = CarLifeHudObserver(::send, log, onHudTurn)
     internal val navigationActive: Boolean get() = hudObserver.navigationActive
@@ -743,7 +747,8 @@ class CarLifeHuClient(
             CarLifeProtocol.MD_INFO -> {
                 log("CARLIFE: 收到手机设备信息（${payload.size}B）")
                 // 两种启动顺序均在首个 HU_INFO 声明相同的车机信息。
-                val informed = send(CarLifeProtocol.HU_INFO, CarLifeProtocol.deviceInfo())
+                val informed = send(CarLifeProtocol.HU_INFO, CarLifeProtocol.deviceInfo(huBluetooth))
+                log("CARLIFE: HU_INFO btAddress=${huBluetooth != null} sent=$informed")
                 synchronized(this) {
                     if (informed) deviceInfoReceived = true
                     // 主动起播不依赖 CarPlay 或 65617，保留已有预连接路径。
@@ -1264,7 +1269,10 @@ class CarLifeHuClient(
                     "VOICE_MIC=${CarLifeProtocol.USE_MOBILE_MIC} 手机麦克风）",
             )
         }
-        val sent = send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType))
+        val sent = send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType, bluetooth = huBluetooth))
+        if (!featureConfigSent) {
+            log("CARLIFE: HU_FEATURE_CONFIG btName=${huBluetooth?.name != null} btMac=${huBluetooth != null} sent=$sent")
+        }
         if (sent) featureConfigSent = true
         return sent
     }

@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar.carlife
 
 import io.github.shaonialife.carptocar.Q4HeadUnit
+import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 
 /**
  * CarLife 车机端（HU）协议常量与小工具。
@@ -257,12 +258,31 @@ internal object CarLifeProtocol {
             pbVarint(6, 1) +
             pbVarint(7, connectTimeMs)
 
+    /** 仅接受所选车机的地址。设备名不可读时，选择器会用地址作显示占位。 */
+    internal class HuBluetooth private constructor(val address: String, val name: String?) {
+        companion object {
+            private val mac = Regex("([0-9A-F]{2}:){5}[0-9A-F]{2}")
+
+            fun from(target: TargetDevicePrefs.Target?): HuBluetooth? {
+                if (target == null) return null
+                val address = target.address.trim().uppercase()
+                if (!mac.matches(address) || address == "00:00:00:00:00:00" ||
+                    address == "FF:FF:FF:FF:FF:FF" || address == "02:00:00:00:00:00"
+                ) return null
+                val name = target.name.trim().takeIf {
+                    it.isNotEmpty() && !it.equals(address, ignoreCase = true) && '\u0000' !in it
+                }
+                return HuBluetooth(address, name)
+            }
+        }
+    }
+
     /**
      * 车机设备信息。字段号必须与官方车机版 `CarlifeDeviceInfoProto` 一致：
      * 1 os, 2 board, 3 bootloader, 4 brand, 5 cpuAbi, 6 cpuAbi2, 7 device, 8 display…
      * 早期按猜测把字符串写进 sdkInt 等整型位，对端 protobuf 解析抛异常后静默断链。
      */
-    fun deviceInfo(): ByteArray =
+    fun deviceInfo(bluetooth: HuBluetooth? = null): ByteArray =
         pbString(1, "Android") +
             pbString(2, "msm8998") +
             pbString(3, "unknown") +
@@ -272,7 +292,9 @@ internal object CarLifeProtocol {
             pbString(7, "CarLifeVehicle") +
             pbString(8, Q4HeadUnit.display) +
             pbString(13, Q4HeadUnit.MANUFACTURER) +
-            pbString(14, Q4HeadUnit.MODEL)
+            pbString(14, Q4HeadUnit.MODEL) +
+            // OPPO 引擎的 23 是 btaddress，24 是 carlifeversion。蓝牙名称在特征配置里。
+            (bluetooth?.let { pbString(23, it.address) } ?: ByteArray(0))
 
     /**
      * 每多少个 P 帧插一个 I 帧。
@@ -301,6 +323,7 @@ internal object CarLifeProtocol {
         iFrameInterval: Int = I_FRAME_INTERVAL_DEFAULT,
         useVehicleResolution: Boolean = true,
         mediaLyricSupport: Boolean = true,
+        bluetooth: HuBluetooth? = null,
     ): ByteArray {
         val items = ArrayList<ByteArray>()
         items += pbString(1, "I_FRAME_INTERVAL") + pbVarint(2, iFrameInterval)
@@ -311,7 +334,11 @@ internal object CarLifeProtocol {
         var list = ByteArray(0)
         for (item in items) list += pbBytes(2, item)
         val cnt = items.size
-        return pbVarint(1, cnt) + list + pbVarint(3, 0) + pbString(4, "CarPToCarL") + pbString(5, "00:11:22:33:44:55")
+        // huBtAudioSupport 保持关闭。huBtName 和 huBtMac 是列表外字段，不计入 cnt。
+        val config = pbVarint(1, cnt) + list + pbVarint(3, 0)
+        if (bluetooth == null) return config
+        val name = bluetooth.name?.let { pbString(4, it) } ?: ByteArray(0)
+        return config + name + pbString(5, bluetooth.address)
     }
 
     /**
