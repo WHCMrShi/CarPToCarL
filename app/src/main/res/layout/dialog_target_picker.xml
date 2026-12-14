@@ -31,12 +31,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical">
-            <!-- 模式行：不属于任何一组（auto=不指定目标） -->
-            <LinearLayout
-                android:id="@+id/autoRowContainer"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical" />
             <!-- ============ 组 1：已配对 ============ -->
             <TextView
                 android:id="@+id/sectionBonded"

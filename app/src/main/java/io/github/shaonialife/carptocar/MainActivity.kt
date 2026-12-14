@@ -323,6 +323,14 @@ class MainActivity : AppCompatActivity() {
      */
     private fun proceedToConnect(onReady: () -> Unit) {
         if (!requireBluetoothMac()) return
+        if (TargetDevicePrefs.get(this) == null) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                snack("请先授予附近设备权限，再选择目标车机", 3_600L)
+            } else {
+                snack("请在「连接准备」中选择目标车机", 3_600L)
+            }
+            return
+        }
         onReady()
     }
 
@@ -345,7 +353,7 @@ class MainActivity : AppCompatActivity() {
     private fun requireBluetoothMac(): Boolean {
         // 连接只使用已保存的地址，编辑中的草稿不能隐式写入设备身份。
         val mac = effectiveBluetoothMac()
-        refreshMacGate()
+        refreshConnectionGate()
         if (mac != null) return true
 
         snack(TIP_MAC_MISSING, 3_600L)
@@ -367,15 +375,19 @@ class MainActivity : AppCompatActivity() {
      * 「置灰但仍可点」是刻意的：完全 `isEnabled=false` 的话，用户点下去没有任何
      * 反馈，只会以为 App 卡了；保持可点、点击即给出「未填写」提示才是有效引导。
      */
-    private fun refreshMacGate() {
+    private fun refreshConnectionGate() {
         if (!::macInput.isInitialized || !::ctaButton.isInitialized) return
-        val mac = effectiveBluetoothMac()
         if (heroState == HeroState.IDLE) {
-            ctaButton.alpha = if (mac == null) CTA_BLOCKED_ALPHA else 1f
-            if (pendingResidualDisplays == null) {
-                heroSubline.text = if (mac == null) HINT_MAC_MISSING else HINT_IDLE_READY
-            }
+            val hint = missingConnectionHint()
+            ctaButton.alpha = if (hint != null) CTA_BLOCKED_ALPHA else 1f
+            if (pendingResidualDisplays == null) heroSubline.text = hint ?: HINT_IDLE_READY
         }
+    }
+
+    private fun missingConnectionHint(): String? = when {
+        effectiveBluetoothMac() == null -> HINT_MAC_MISSING
+        TargetDevicePrefs.get(this) == null -> getString(R.string.target_missing_hint)
+        else -> null
     }
 
     /** 「启动连接」主体（权限已在 [ensureBluetoothReady] 里一次申请完；会话启动交给 [SessionController]，幂等不双开）。 */
@@ -664,14 +676,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             // 保存/清除都直接影响「启动连接」门禁，立刻同步连接提示与按钮状态
-            refreshMacGate()
+            refreshConnectionGate()
         }
 
         findViewById<TextView>(R.id.btnClearWifiMemory).setOnClickListener {
             if (SessionController.clearRememberedWifi(this)) snack("已清除车机热点记忆")
             else snack("请先断开连接再清除车机热点记忆")
         }
-        // 目标车机选择：配对了多台车机时指定唯一目标（只向它发请求/只接受它连入）
+        // 启动连接前必须选定目标车机
         btnPickTarget.setOnClickListener { showTargetPicker() }
 
         // ---- 折叠卡：日志 ----
@@ -718,6 +730,7 @@ class MainActivity : AppCompatActivity() {
         if (CarLifeHijack.isEnabled(this)) {
             mainHandler.postDelayed(
                 {
+                    if (missingConnectionHint() != null) return@postDelayed
                     CarLifeHijack.prewarmFromStartup(applicationContext) { line ->
                         runOnUiThread { log(line) }
                     }
@@ -746,7 +759,7 @@ class MainActivity : AppCompatActivity() {
             log("MAC: 本机蓝牙地址=$identityMac（$from）")
         }
         // 启动即按上面的解析结果刷新门禁（副标题/按钮置灰/输入框提示行）
-        refreshMacGate()
+        refreshConnectionGate()
     }
 
     private fun bindExpandable(
@@ -826,20 +839,14 @@ class MainActivity : AppCompatActivity() {
         when (s) {
             HeroState.IDLE -> {
                 val pending = pendingResidualDisplays
-                // 门禁：本机蓝牙地址未填写 → 副标题直接说明卡在哪，按钮同时置灰
-                val macMissing = effectiveBluetoothMac() == null
-                heroSubline.text =
-                    when {
-                        pending != null -> "待清理 ${pending.size} 个残留屏"
-                        macMissing -> HINT_MAC_MISSING
-                        else -> HINT_IDLE_READY
-                    }
+                val hint = missingConnectionHint()
+                heroSubline.text = if (pending != null) "待清理 ${pending.size} 个残留屏" else hint ?: HINT_IDLE_READY
                 styleCta(
                     R.drawable.bg_cta_fill,
                     R.color.m3_on_primary,
                     R.drawable.ic_play,
                     "启动连接",
-                    blocked = macMissing,
+                    blocked = hint != null,
                 )
             }
             HeroState.CONNECTING -> {
@@ -909,26 +916,8 @@ class MainActivity : AppCompatActivity() {
         val btGranted =
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
                 PackageManager.PERMISSION_GRANTED
-        var bondedCount = -1
-        if (btGranted) {
-            try {
-                val adapter =
-                    (getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager)
-                        .adapter
-                bondedCount = adapter?.bondedDevices?.size ?: -1
-            } catch (_: SecurityException) {
-                bondedCount = -1
-            }
-        }
-
         btDesc.text = TargetDevicePrefs.get(this)?.name ?: "未指定车机"
-        if (bondedCount >= 0) {
-            // 弹窗内可扫描并直接配对未配对设备，因此不再只在「已有配对」时显示：
-            // 一台都没配对时，这里正是用户的入口。
-            btnPickTarget.visibility = View.VISIBLE
-        } else {
-            btnPickTarget.visibility = View.GONE
-        }
+        btnPickTarget.visibility = if (btGranted) View.VISIBLE else View.GONE
     }
 
     // ---- 目标车机选择弹窗（扫描/配对状态）----
@@ -975,7 +964,6 @@ class MainActivity : AppCompatActivity() {
      *  组 2「附近的设备」——实时扫描（经典蓝牙 discovery），点击未配对设备即发起
      *  系统配对，配对成功后自动设为目标。
      *
-     * 首行「自动（不指定）」保留原有语义：出站逐个尝试、入站来者不拒；
      * 选定后出站只连目标、入站拒绝非目标（防误连家里另一台车机）。
      * 选择立即生效（链路动态读取目标，无需重连）。
      */
@@ -1017,33 +1005,12 @@ class MainActivity : AppCompatActivity() {
         startTargetScan(dialog)
     }
 
-    /** 渲染「已配对」组：自动行 + 每个已配对设备。 */
+    /** 渲染「已配对」组：仅列出已配对设备。 */
     private fun renderBondedGroup(view: View) {
         val list = view.findViewById<LinearLayout>(R.id.bondedList)
         val empty = view.findViewById<TextView>(R.id.bondedEmpty)
         list.removeAllViews()
         val current = TargetDevicePrefs.get(this)
-        // 「自动（不指定）」是模式而非设备：单独放在两组之上，不混进「已配对」组
-        view.findViewById<LinearLayout>(R.id.autoRowContainer).apply {
-            removeAllViews()
-            addView(
-                inflateTargetRow(
-                    parent = this,
-                    name = "自动",
-                    address = "轮询已配对设备",
-                    action = if (current == null) "当前" else "选择",
-                    highlighted = current == null,
-                    iconTint = R.color.m3_outline,
-                ) {
-                    TargetDevicePrefs.set(this@MainActivity, null)
-                    SessionController.onRememberedWifiTargetChanged()
-                    log("TARGET: 已取消目标指定——出站逐个尝试已配对设备，入站接受任一设备")
-                    // 先关弹窗再提示（snackbar 在 Activity 窗口内，会被弹窗盖住）
-                    targetPicker?.dismiss()
-                    snack("已切换为自动")
-                },
-            )
-        }
         val bonded = bondedDevices()
         empty.visibility = if (bonded.isEmpty()) View.VISIBLE else View.GONE
         bonded.forEach { device ->
@@ -1361,6 +1328,8 @@ class MainActivity : AppCompatActivity() {
                     ""
                 },
         )
+        refreshConnectionGate()
+        WideConnectionWidget.clearSetupHint(this)
         snack("目标已设为「$name」")
         updateReadyRow()
     }
@@ -1839,7 +1808,7 @@ class MainActivity : AppCompatActivity() {
         AppUiPresence.markResumed()
         mainHandler.post(heroTick)
         // 从系统设置/别的界面回来：门禁提示与按钮状态重新对一次（地址可能已补填）
-        refreshMacGate()
+        refreshConnectionGate()
         mainHandler.post { if (!startupCheckRunning) permissionGuide.advance() }
 
     }

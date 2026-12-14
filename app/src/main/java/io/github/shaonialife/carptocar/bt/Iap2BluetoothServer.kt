@@ -32,7 +32,7 @@ class Iap2BluetoothServer(
     private val onWifiCredentials: (Iap2SenderSession.WifiConfiguration) -> Unit = {},
     /** Phase 1 之后车机补发 0x4301（CarPlay 窗口晚开）时交给主控热更新端点。 */
     private val onEndpointUpdate: (Iap2SenderSession.CarPlayEndpoint) -> Unit = {},
-    /** 目标车机（动态读取：拒绝非目标设备的连入；null=来者不拒）。 */
+    /** 目标车机（动态读取：拒绝非目标设备的连入；未选择时拒绝所有连入）。 */
     private val targetProvider: () -> TargetDevicePrefs.Target? = { null },
     /** 「正在播放」信息提供者（歌名/歌手/专辑，见 [Iap2SenderSession]）。 */
     private val nowPlayingProvider: (() -> CarPlayNowPlaying?)? = null,
@@ -186,13 +186,7 @@ class Iap2BluetoothServer(
                     synchronized(lifecycle) { if (listenerEpoch == epoch) running = false }
                     break
                 }
-            val peerName =
-                try {
-                    socket.remoteDevice?.name
-                } catch (_: SecurityException) {
-                    null
-                } ?: "unknown"
-            // 指定了目标车机时拒绝其它设备的连入（用户配对了多台车机：非目标车机
+            // 仅接受已选车机的连入（用户配对了多台车机：非目标车机
             // 的控制器也会周期回连，放行会抢占/误建会话）。地址比对，大小写不敏感。
             val target = targetProvider()
             val peerAddress =
@@ -201,13 +195,8 @@ class Iap2BluetoothServer(
                 } catch (_: SecurityException) {
                     null
                 }
-            if (target != null &&
-                !TargetDevicePrefs.matches(target, peerAddress)
-            ) {
-                log(
-                    "BT: 忽略非目标设备连入 name=$peerName addr=${peerAddress ?: "?"}" +
-                        "（当前目标：「${target.name}」）",
-                )
+            if (!BtDialPolicy.matchesTarget(target?.address, peerAddress)) {
+                log("BT: 忽略非目标设备连入（当前目标：${target?.name ?: "未选择"}）")
                 runCatching { socket.close() }
                 continue
             }

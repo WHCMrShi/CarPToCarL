@@ -1074,11 +1074,7 @@ object SessionController {
                 val drops =
                     BtProfiles.guardAudioProfiles(
                         appCtx,
-                        addressProvider = {
-                            io.github.shaonialife.carptocar.bt.BtDialPolicy.profileTarget(
-                                TargetDevicePrefs.get(appCtx)?.address, BtSessionGate.activePeerAddress,
-                            )
-                        },
+                        addressProvider = { TargetDevicePrefs.get(appCtx)?.address },
                         shouldStop = {
                             !work.isCurrent || !sessionWanted ||
                                 BtSessionGate.iap2Ready ||
@@ -1660,6 +1656,10 @@ object SessionController {
      * 幂等：已有会话时 BT 组件的 start() 自行短路，不会双开。
      */
     fun startConnection(context: Context, foregroundServiceRunning: Boolean = false) {
+        if (TargetDevicePrefs.get(context) == null) {
+            appendLog("TARGET: 未选择目标车机，跳过启动连接")
+            return
+        }
         connectionTimeline.begin()
         connectionWork.begin()
         wifiConnector?.clearReceiverEvidence()

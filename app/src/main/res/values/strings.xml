@@ -19,6 +19,7 @@
     <string name="widget_location_hint">请开启位置服务</string>
     <string name="widget_bluetooth_hint">请开启蓝牙</string>
     <string name="widget_wifi_hint">请开启 Wi-Fi</string>
+    <string name="target_missing_hint">请先选择目标车机</string>
     <string name="widget_identity_hint">请设置蓝牙地址</string>
     <string name="carlife_status_title">CarLife</string>
     <string name="carlife_not_attached">未接管</string>

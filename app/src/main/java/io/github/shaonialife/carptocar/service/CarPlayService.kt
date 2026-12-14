@@ -17,6 +17,7 @@ import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
+import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
@@ -223,6 +224,7 @@ class CarPlayService : Service() {
         null -> when {
             applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled != true -> R.string.widget_wifi_hint
             DeviceIdentity.bluetoothMac(this) == DeviceIdentity.PLACEHOLDER_MAC -> R.string.widget_identity_hint
+            TargetDevicePrefs.get(this) == null -> R.string.target_missing_hint
             else -> null
         }
     }
