@@ -142,17 +142,30 @@ class DisableBluetoothTest {
         f.respond(f.request().first)
     }
 
-    @Test fun feedbackDoesNotTriggerDeferredBluetoothDisable() = Fixture().use { f ->
+    @Test fun carPlayFirstKeepsBluetoothUntilLateSourceOnExistingFeedbackLoop() = Fixture().use { f ->
         val session = f.session()
         f.sourceLive = false
         f.arm()
-        f.sourceLive = true
-        f.client.startFeedbackLoop()
-        val head = f.request().first
-        assertTrue(head.startsWith("POST /feedback "))
-        f.respondRaw(head)
+        f.assertNoRequest()
         assertFalse(session.attempted.get())
         assertEquals(0, f.handoffRegistrations)
+        // Real heartbeat drives the late-source check; no second activation call.
+        f.client.startFeedbackLoop()
+        val initial = f.request()
+        assertTrue(initial.first.startsWith("POST /feedback "))
+        f.respondRaw(initial.first)
+        f.sourceLive = true
+        val paths = mutableListOf<String>()
+        repeat(2) {
+            val (head, _) = f.request()
+            paths += head.lineSequence().first()
+            f.respondRaw(head)
+        }
+        assertTrue(paths.any { it.startsWith("POST /command ") })
+        assertTrue(paths.any { it.startsWith("POST /feedback ") })
+        assertTrue(f.responseLogged.await(3, TimeUnit.SECONDS))
+        assertTrue(f.client.bluetoothDisableAccepted)
+        assertEquals(1, f.handoffRegistrations)
     }
 
     @Test fun carLifeFirstWaitsForLateControlWithoutRearming() = Fixture().use { f ->

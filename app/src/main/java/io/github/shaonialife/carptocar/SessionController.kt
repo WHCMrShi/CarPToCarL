@@ -4333,7 +4333,7 @@ object SessionController {
                                 // 返回同一毫秒、且 5 次实测全部复现。故顺序改为：
                                 //   屏幕 SETUP → 连数据端口 → RECORD → 起编码器（出帧）→ 音频 SETUP
                                 // 音频 SETUP 失败只丢声音，视频会话保持。
-                                connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) { client.record() }
+                                var activationRecorded = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) { client.record() }
                                 // 保留控制会话晚到时的资源重新声明和补 RECORD。
                                 if (!client.controlSessionReady) {
                                     phaseHint = "等待车机控制认证"
@@ -4341,7 +4341,7 @@ object SessionController {
                                     if (client.awaitControlSession(MIB3_REACTIVATE_WAIT_MS)) {
                                         appendLog("MIB3: 控制会话已就绪 → 重新声明主屏资源并补发 RECORD")
                                         client.assertModes()
-                                        connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) { client.record() }
+                                        activationRecorded = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) { client.record() }
                                         client.declareInputMode(setup.hidDeviceUuids)
                                     } else {
                                         appendLog(
@@ -4349,6 +4349,31 @@ object SessionController {
                                                 "——保留首次激活，不重复（重复 RECORD 会被车机当噪声）",
                                         )
                                     }
+                                }
+                                // CarPlay-first retains Bluetooth until the current CarLife source is live.
+                                // The existing feedback heartbeat rechecks late source/control readiness.
+                                if (!attemptCancelled() && currentClient === client) {
+                                    val handoffWork = connectionWork.capture()
+                                    val handoffSetup = setupWork.capture()
+                                    val handoffTarget = videoSender
+                                    val handoffCurrent = {
+                                        handoffWork.isCurrent && handoffSetup.isCurrent && !connectCancelled &&
+                                            currentClient === client && handoffTarget != null &&
+                                            videoSender === handoffTarget && handoffTarget.isRunning
+                                    }
+                                    client.disableBluetoothAfterActivation(
+                                        activationRecorded,
+                                        source = { handoffTarget?.let { CarLifeHijack.bluetoothHandoffSource(it) } },
+                                        workCurrent = handoffCurrent,
+                                        beforeSend = {
+                                            BtSessionGate.links.activeToken()?.let { owner ->
+                                                // Only this SETUP's 200 suppresses recovery, including EOF-before-200.
+                                                BtSessionGate.expectBluetoothHandoff(owner) {
+                                                    handoffCurrent() && client.bluetoothDisableAccepted && client.controlSessionReady
+                                                }
+                                            }
+                                        },
+                                    )
                                 }
                                 // RECORD 成功 = 会话活着。此刻丢弃报文缓冲：用户要的是
                                 // 「连不上」的现场，正常连接不需要快照（省空间也省导出体积）。

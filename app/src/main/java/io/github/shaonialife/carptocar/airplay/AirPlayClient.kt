@@ -684,6 +684,8 @@ class AirPlayClient(
             val progress = RequestProgress()
             var sent = 0
             while (owns(owner, scope)) {
+                // Late source/control readiness uses this existing heartbeat, not a new poller.
+                evaluateBluetoothDisable()
                 val startedAt = requestClock()
                 progress.stage = "PREPARE"
                 try {
@@ -1122,6 +1124,7 @@ class AirPlayClient(
      */
     fun runSetup(): SetupInfo? {
         val setupGeneration = lifecycleGeneration
+        val setupScope = resources
         lastSetupFailureStatus = null
         log("CONNECT-DIAG: client=${System.identityHashCode(this)} setup-start encrypted=${cipher != null} cancelled=$cancelled disposed=$disposed")
         // 计时端口：catplay 真车实现始终绑定真实 UDP timing server 通告给车机
@@ -1261,6 +1264,14 @@ class AirPlayClient(
             if (!checkSetupOwner(setupGeneration, "publish")) return null
             navigationUnavailableReason = null
         }
+        bluetoothDisableSession = BluetoothDisableSession(
+            deviceId,
+            (infoMap?.get("bluetoothIDs") as? List<*>)?.any {
+                it is String && DeviceIdentity.normalize(it) != null
+            } == true,
+            setupGeneration,
+            setupScope,
+        )
         log(
             "AIRPLAY: ✓ SETUP 完成 eventPort=${info.eventPort} timingPort=${info.timingPort} " +
                 "keepAlive=${info.keepAlivePort ?: "无"} features=${info.enabledFeatures} " +
