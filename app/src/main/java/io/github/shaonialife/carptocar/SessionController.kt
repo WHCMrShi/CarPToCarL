@@ -7,6 +7,7 @@ import io.github.shaonialife.carptocar.util.SessionEpoch
 import android.content.Context
 import android.view.KeyEvent
 import io.github.shaonialife.carptocar.airplay.AirPlayClient
+import io.github.shaonialife.carptocar.airplay.AirPlayClient.RecordResult
 import io.github.shaonialife.carptocar.audio.AudioSender
 import io.github.shaonialife.carptocar.audio.NavigationAudioSender
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
@@ -506,8 +507,8 @@ object SessionController {
     @Volatile
     var currentHiddenSource: HiddenDisplaySource? = null
 
-    /** 首次 RECORD 早于 iAP2 就绪时，保留 Q4 补激活窗口。 */
-    private const val MIB3_REACTIVATE_WAIT_MS = 2_500L
+    /** 首次 RECORD 早于 iAP2 就绪时，等待控制认证以重申资源和输入模式。 */
+    private const val MIB3_CONTROL_WAIT_MS = 2_500L
 
     /**
      * 音频 SETUP 之前等隧道控制会话（MFi）就绪的上限（ms）。
@@ -3152,10 +3153,12 @@ object SessionController {
                                 val projectionCurrent = {
                                     !attemptCancelled() && currentClient === transport && projection.failure == null
                                 }
-                                fun recordStage(stage: String): Boolean = projectionCurrent() && transport.controlConnectionAlive &&
-                                    connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) {
+                                fun recordStage(stage: String): RecordResult {
+                                    if (!projectionCurrent() || !transport.controlConnectionAlive) return RecordResult.UNCONFIRMED
+                                    return connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.RECORD) {
                                         transport.record(stage)
                                     }
+                                }
                                 transport.onControlTerminated = { reason ->
                                     val sender = videoSender
                                     val published = projection.terminate(reason)
@@ -3239,24 +3242,18 @@ object SessionController {
                                         target.stop()
                                         return false
                                     }
-                                    val activation = if (previous == null) {
-                                        val initial = recordStage("initial")
-                                        var afterControl: Boolean? = null
-                                        if (!transport.controlSessionReady && transport.controlConnectionAlive) {
-                                            phaseHint = "等待车机控制认证"
-                                            if (transport.awaitControlSession(MIB3_REACTIVATE_WAIT_MS, projectionCurrent) &&
-                                                projectionCurrent()) {
-                                                transport.assertModes()
-                                                afterControl = recordStage("iap2-ready")
-                                                transport.declareInputMode(setup.hidDeviceUuids)
-                                            }
-                                        }
-                                        val result = ScreenActivation(initial, afterControl)
-                                        if (!result.accepted || transport.authenticationFailed || !transport.controlConnectionAlive || !projectionCurrent()) {
-                                            return false
-                                        }
-                                        result
-                                    } else null
+                                    val activated = previous == null && activateScreen(
+                                        controlReadyAtStart = transport.controlSessionReady,
+                                        record = ::recordStage,
+                                        awaitControl = {
+                                            if (!transport.controlSessionReady && projectionCurrent()) phaseHint = "等待车机控制认证"
+                                            transport.awaitControlSession(MIB3_CONTROL_WAIT_MS, projectionCurrent) && projectionCurrent()
+                                        },
+                                        assertModes = { transport.assertModes() },
+                                        declareInput = { transport.declareInputMode(setup.hidDeviceUuids) },
+                                    )
+                                    if ((previous == null && !activated) || transport.authenticationFailed ||
+                                        !transport.controlConnectionAlive || !projectionCurrent()) return false
                                     client.onResourceModesChanged = {
                                         if (projectionCurrent() &&
                                             videoSender === target && target.isRunning && client.screenRecoveryAllowed()) {
@@ -3279,7 +3276,8 @@ object SessionController {
                                             }
                                             val result = runCatching {
                                                 target.recoverSourceHandover(ticket, alive,
-                                                    modes = { client.assertSourceScreenModes() }, record = { recordStage("source-handover") },
+                                                    modes = { client.assertSourceScreenModes() },
+                                                    record = { recordStage("source-handover") == RecordResult.ACCEPTED },
                                                     allowed = { client.screenRecoveryAllowed() })
                                             }
                                             appendLog("Q4-HANDOVER: generation=${ticket.generation} result=${result.getOrNull() ?: "FAILED:${result.exceptionOrNull()?.javaClass?.simpleName}"}; activation response is not decoder confirmation")
@@ -3302,10 +3300,10 @@ object SessionController {
                                     }
                                     CarLifeHijack.attach(target, recoveringScreen = previous != null) { line -> appendLog(line) }
                                     // 蓝牙交接归属整个 SETUP。仅换屏时不重复登记，晚到源按当时的发送器核对。
-                                    if (activation != null) {
+                                    if (activated) {
                                         transport.disableBluetoothAfterActivation(
                                             setup = setup,
-                                            recordSucceeded = activation.accepted,
+                                            recordSucceeded = activated,
                                             source = { videoSender?.let(CarLifeHijack::bluetoothHandoffSource) },
                                             workCurrent = projectionCurrent,
                                             beforeSend = {
@@ -3366,7 +3364,7 @@ object SessionController {
                                     // P3873 可以在追加 SETUP 时启动接收线程，车内出声仍涉及平台路由。
                                     // 沿用已验证的追加激活顺序，保持 101 在 RECORD 成功之后启动。
                                     appendLog("AUDIO: 音频流已加入——补发 RECORD 激活（流后加入会话）")
-                                    val recorded = recordStage("audio-added")
+                                    val recorded = recordStage("audio-added") == RecordResult.ACCEPTED
                                     if (controlReady) {
                                         appendLog("ALT-AUDIO-PROBE: SETUP accepted=${alternate != null}, RECORD accepted=$recorded")
                                     }

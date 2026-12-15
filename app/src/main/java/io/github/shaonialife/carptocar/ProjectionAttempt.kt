@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar
 
+import io.github.shaonialife.carptocar.airplay.AirPlayClient.RecordResult
+
 /**
  * One screen SETUP. Before publication the pairing worker owns cleanup. Afterwards
  * control loss retires the projection. Screen failure only replaces its own stream.
@@ -50,9 +52,21 @@ internal class ProjectionAttempt {
     }
 }
 
-/** Each later RECORD has its own result. An optional failure does not undo an accepted activation. */
-internal data class ScreenActivation(val initial: Boolean, val afterControl: Boolean?) {
-    val accepted: Boolean get() = initial || afterControl == true
+/** iAP2 晚到需要重申资源和输入模式。已有成功的 RECORD 时，同一屏幕不再重复激活。 */
+internal inline fun activateScreen(
+    controlReadyAtStart: Boolean,
+    record: (String) -> RecordResult,
+    awaitControl: () -> Boolean,
+    assertModes: () -> Unit,
+    declareInput: () -> Unit,
+): Boolean {
+    val initial = record("initial")
+    if (initial == RecordResult.UNCONFIRMED) return false
+    if (controlReadyAtStart || !awaitControl()) return initial == RecordResult.ACCEPTED
+    assertModes()
+    val accepted = initial == RecordResult.ACCEPTED || record("iap2-ready") == RecordResult.ACCEPTED
+    declareInput()
+    return accepted
 }
 
 internal enum class StallAction { KEEP, WAIT_FOR_SETUP, WAIT_FOR_NETWORK, WAIT_FOR_BLUETOOTH, RETRY }

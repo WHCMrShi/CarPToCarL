@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar
 
+import io.github.shaonialife.carptocar.airplay.AirPlayClient.RecordResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -59,12 +60,61 @@ class ProjectionAttemptTest {
         assertFalse(attempt.publish(true, true))
     }
 
-    @Test fun eitherScreenRecordCanEstablishActivation() {
-        assertFalse(ScreenActivation(false, null).accepted)
-        assertFalse(ScreenActivation(false, false).accepted)
-        assertTrue(ScreenActivation(false, true).accepted)
-        assertTrue(ScreenActivation(true, false).accepted)
-        assertTrue(ScreenActivation(true, null).accepted)
+    @Test fun readyControlNeedsOnlyTheInitialRecord() {
+        for (ok in listOf(false, true)) {
+            val accepted = activateScreen(
+                controlReadyAtStart = true,
+                record = { stage -> assertEquals("initial", stage); if (ok) RecordResult.ACCEPTED else RecordResult.REJECTED },
+                awaitControl = { error("already ready") },
+                assertModes = { error("already declared") },
+                declareInput = { error("already declared") },
+            )
+            assertEquals(ok, accepted)
+        }
+    }
+
+    @Test fun noNewControlReadinessPreservesTheInitialResult() {
+        for (ok in listOf(false, true)) {
+            val accepted = activateScreen(
+                controlReadyAtStart = false,
+                record = { stage -> assertEquals("initial", stage); if (ok) RecordResult.ACCEPTED else RecordResult.REJECTED },
+                awaitControl = { false },
+                assertModes = { error("not ready") },
+                declareInput = { error("not ready") },
+            )
+            assertEquals(ok, accepted)
+        }
+    }
+
+    @Test fun controlArrivingDuringInitialRecordRefreshesDeclarationsWithoutReactivation() {
+        var ready = false
+        val steps = mutableListOf<String>()
+        assertTrue(activateScreen(
+            controlReadyAtStart = ready,
+            record = { stage -> steps.add(stage); ready = true; RecordResult.ACCEPTED },
+            awaitControl = { ready },
+            assertModes = { steps.add("modes") },
+            declareInput = { steps.add("input") },
+        ))
+        assertEquals(listOf("initial", "modes", "input"), steps)
+    }
+
+    @Test fun onlyRejectedActivationGetsOneAttemptWhenControlArrives() {
+        for (ok in listOf(false, true)) {
+            val steps = mutableListOf<String>()
+            val accepted = activateScreen(
+                controlReadyAtStart = false,
+                record = { stage ->
+                    steps.add(stage)
+                    if (stage == "iap2-ready" && ok) RecordResult.ACCEPTED else RecordResult.REJECTED
+                },
+                awaitControl = { true },
+                assertModes = { steps.add("modes") },
+                declareInput = { steps.add("input") },
+            )
+            assertEquals(ok, accepted)
+            assertEquals(listOf("initial", "modes", "iap2-ready", "input"), steps)
+        }
     }
 
     @Test fun stallOnlyRetriesAnIdleCurrentAttemptWithAnEndpoint() {

@@ -1948,22 +1948,28 @@ class AirPlayClient(
         return info
     }
 
-    /** RECORD：激活会话（接收端 onSessionActive）。路径用相对 `/`（catplay record() 同款）。 */
-    fun record(stage: String = "initial"): Boolean =
+    internal enum class RecordResult { ACCEPTED, REJECTED, UNCONFIRMED }
+
+    /** 超时无法证明车机没有执行 RECORD。只有明确的错误响应才可用于判断是否重试。 */
+    internal fun record(stage: String = "initial", timeoutMillis: Int = RTSP_TIMEOUT_MS): RecordResult =
         try {
             val (statusLine, _) =
                 request(
                     "RECORD",
                     "/",
                     BinaryPlist.encode(linkedMapOf<String, Any?>()),
+                    timeoutMillis = timeoutMillis,
                     contentType = "application/x-apple-binary-plist",
                 )
-            val ok = statusLine.split(' ').getOrNull(1) == "200"
             log("AIRPLAY: RECORD [$stage] $statusLine")
-            ok
+            when (statusLine.split(' ').getOrNull(1)?.toIntOrNull()) {
+                200 -> RecordResult.ACCEPTED
+                in 400..599 -> RecordResult.REJECTED
+                else -> RecordResult.UNCONFIRMED
+            }
         } catch (error: IOException) {
             log("AIRPLAY: RECORD [$stage] 失败 - ${error.message}")
-            false
+            RecordResult.UNCONFIRMED
         }
 
     /** 仅激活成功后登记。CarPlay 先启动时，由已有反馈循环等候当前 CarLife 真源和 Wi-Fi iAP2。 */

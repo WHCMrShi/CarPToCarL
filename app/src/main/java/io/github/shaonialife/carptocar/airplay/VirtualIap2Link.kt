@@ -128,7 +128,7 @@ class VirtualIap2Link(
     private var mfiChallengeSentAtMs = 0L
     private var mfiFinished = false
 
-    /** Q4 初次 RECORD 可以早于控制就绪。保留控制晚到时的资源声明和补激活。 */
+    /** Q4 初次 RECORD 可以早于控制就绪，控制晚到时仍需重申资源与输入模式。 */
     val controlSessionReady: Boolean
         get() = synchronized(lock) { !closed && engine.state == Iap2LinkEngine.State.NORMAL && mfiFinished }
 

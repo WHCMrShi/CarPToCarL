@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar.airplay
 
+import io.github.shaonialife.carptocar.activateScreen
+import io.github.shaonialife.carptocar.airplay.AirPlayClient.RecordResult
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import java.io.InputStream
 import java.net.InetAddress
@@ -146,8 +148,47 @@ class RtspControlLoopbackTest {
         }
     }
 
+    @Test fun lateControlRefreshesModesAndOnlyRetriesARejectedScreen() {
+        for (initialAccepted in listOf(true, false)) Fixture().use { f ->
+            val result = f.calls.submit<Boolean> {
+                activateScreen(
+                    controlReadyAtStart = false,
+                    record = { f.client.record(it) },
+                    awaitControl = { true },
+                    assertModes = { f.client.assertModes() },
+                    declareInput = {},
+                )
+            }
+            f.respond(f.readCSeq("RECORD /"), if (initialAccepted) "200 OK" else "455 Not Ready", "initial")
+            val modes = f.readCSeq("POST /command") {
+                assertEquals("modesChanged", (BinaryPlist.parse(it) as Map<*, *>)["type"])
+            }
+            f.respond(modes, "200 OK", "modes")
+            if (!initialAccepted) f.respond(f.readCSeq("RECORD /"), "200 OK", "iap2-ready")
+            assertTrue(result.get(3, TimeUnit.SECONDS))
+            f.assertFeedbackStillWorks()
+        }
+    }
+
+    @Test fun missingRecordResponseDoesNotResendOrTreatALateSuccessAsAnotherReply() = Fixture().use { f ->
+        val result = f.calls.submit<Boolean> {
+            activateScreen(
+                controlReadyAtStart = false,
+                record = { f.client.record(it, timeoutMillis = 100) },
+                awaitControl = { true },
+                assertModes = { error("unconfirmed activation") },
+                declareInput = { error("unconfirmed activation") },
+            )
+        }
+        val original = f.readCSeq("RECORD /")
+        assertFalse(result.get(3, TimeUnit.SECONDS))
+        f.assertNoPending()
+        f.respond(original, "200 OK", "late")
+        f.assertFeedbackStillWorks()
+    }
+
     @Test fun completedRequestsDoNotAccumulateResponseHeaders() = Fixture().use { f ->
-        val records = f.calls.submit<Boolean> { (1..500).all { f.client.record() } }
+        val records = f.calls.submit<Boolean> { (1..500).all { f.client.record() == RecordResult.ACCEPTED } }
         for (seq in 1..500) {
             assertEquals(seq, f.readCSeq("RECORD"))
             f.respond(seq, "200 OK", "completed-$seq")
@@ -269,7 +310,7 @@ class RtspControlLoopbackTest {
             val nav = checkNotNull(f.client.setupQ4AlternateAudio(secret))
             assertEquals(7071, nav.dataPort)
             assertEquals(200L, nav.latencyMs)
-            assertTrue(f.client.record())
+            assertTrue(f.client.record() == RecordResult.ACCEPTED)
         }
         for (type in listOf(100L, 101L)) {
             var connectionId = 0L
@@ -303,7 +344,7 @@ class RtspControlLoopbackTest {
         val result = f.calls.submit {
             check(f.client.setupQ4MediaAudio(ByteArray(32)) == null)
             check(f.client.setupQ4AlternateAudio(ByteArray(32)) == null)
-            assertTrue(f.client.record())
+            assertTrue(f.client.record() == RecordResult.ACCEPTED)
         }
         f.respond(f.readCSeq("SETUP"), "400 Bad Request", "main")
         val wrongId = mapOf("type" to 101L, "streamConnectionID" to 0L, "dataPort" to 7071L)
@@ -315,9 +356,9 @@ class RtspControlLoopbackTest {
     }
 
     @Test fun closeWakesAllPendingRequestsBeforeTheirDeadlines() = Fixture().use { f ->
-        val first = f.calls.submit<Boolean> { f.client.record() }
+        val first = f.calls.submit<Boolean> { f.client.record() == RecordResult.ACCEPTED }
         f.readCSeq("RECORD")
-        val second = f.calls.submit<Boolean> { f.client.record() }
+        val second = f.calls.submit<Boolean> { f.client.record() == RecordResult.ACCEPTED }
         f.readCSeq("RECORD")
         f.client.close()
         assertFalse(first.get(3, TimeUnit.SECONDS))
@@ -330,7 +371,7 @@ class RtspControlLoopbackTest {
         val endpoint = f.client.currentEndpoint
         assertTrue(f.client.updateEndpoint(endpoint.copy(airPlayPort = 7001), "idle"))
         assertTrue(f.client.controlConnectionAlive)
-        val response = f.calls.submit<Boolean> { f.client.record() }
+        val response = f.calls.submit<Boolean> { f.client.record() == RecordResult.ACCEPTED }
         val seq = f.readCSeq("RECORD /")
         assertTrue(f.client.updateEndpoint(endpoint.copy(airPlayPort = 7002), "busy"))
         f.respond(seq, "200 OK", "recorded")
@@ -425,7 +466,7 @@ class RtspControlLoopbackTest {
         f.client.startFeedbackLoop(intervalMillis = 200)
         f.readCSeq("POST /feedback")
         f.readCSeq("POST /feedback")
-        val record = f.calls.submit<Boolean> { f.client.record() }
+        val record = f.calls.submit<Boolean> { f.client.record() == RecordResult.ACCEPTED }
         f.respond(f.readCSeq("RECORD"), "200 OK", "live-control")
         assertTrue(record.get(3, TimeUnit.SECONDS))
         f.readCSeq("POST /feedback")
@@ -475,7 +516,7 @@ class RtspControlLoopbackTest {
     @Test fun readerEofBeforeFeedbackRetiresControlWithoutNotifyingSessionOwner() = Fixture().use { f ->
         val reasons = ConcurrentLinkedQueue<String>()
         f.client.onControlTerminated = { reasons.add(it) }
-        val record = f.calls.submit<Boolean> { f.client.record() }
+        val record = f.calls.submit<Boolean> { f.client.record() == RecordResult.ACCEPTED }
         f.readCSeq("RECORD")
         val reader = f.field("readerThread") as Thread
         f.peer.shutdownOutput()
