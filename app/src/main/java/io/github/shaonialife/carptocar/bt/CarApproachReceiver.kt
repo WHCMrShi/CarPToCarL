@@ -11,7 +11,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import io.github.shaonialife.carptocar.EXTRA_CAR_APPROACH
 import io.github.shaonialife.carptocar.MainActivity
-import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
 
@@ -60,19 +60,11 @@ class CarApproachReceiver : BroadcastReceiver() {
     ) {
         when (intent.action) {
             BluetoothDevice.ACTION_ACL_CONNECTED -> onConnected(context, intent)
-            // 链路断开 = 人走远了（或车机熄火）：解除「手动断开后安静」的抑制，
-            // 并起 30 秒计时——到点还没回连就把会话、保活服务和进程一起收掉。
             BluetoothDevice.ACTION_ACL_DISCONNECTED -> onDisconnected(context, intent)
         }
     }
 
-    /**
-     * 车机链路断开（2026-10-30 加收摊计时）。
-     *
-     * 只认**目标车机**：耳机/手表每天都在断连，跟着它们起计时纯属打扰。
-     * 30 秒的窗口留给「车机重启、信号抖动后自己回连」——回连时 [onConnected]
-     * 会把这个计时撤掉，正在恢复的会话不会被误杀。
-     */
+    /** 目标 ACL 断开后复位靠近触发。仍有控制或视频连接时不计离车时间。 */
     private fun onDisconnected(
         context: Context,
         intent: Intent,
@@ -81,17 +73,12 @@ class CarApproachReceiver : BroadcastReceiver() {
         val address = addressOf(context, intent) ?: return
         if (!address.equals(target.address, ignoreCase = true)) return
         CarApproachPrefs.setAclConnected(context, false)
+        CarIdleGuard.check(context)
         if (CarApproachPrefs.suppressed(context) || CarApproachPrefs.lastTriggerAt(context) > 0L) {
             CarApproachPrefs.setSuppressed(context, false)
             CarApproachPrefs.markTriggered(context, 0L)
             DebugFileLog.append(context, "APPROACH: 车机蓝牙链路断开——已复位，下次靠近可再次自动启动")
         }
-        // 先排闹钟再写日志：日志是同步磁盘 IO，不该挡在「30 秒后能自愈」这件事前面。
-        CarIdleGuard.schedule(context)
-        DebugFileLog.append(
-            context,
-            "APPROACH: 目标车机蓝牙断开——30 秒内未回连且无画面将停止重试、释放保活资源（保留界面与静默检测）",
-        )
     }
 
     private fun onConnected(
@@ -104,15 +91,14 @@ class CarApproachReceiver : BroadcastReceiver() {
         // 哪怕下面判定为「已有会话 / 刚断开过」不拉起界面，这次回连也算数。
         if (address != null && address.equals(target.address, ignoreCase = true)) {
             CarApproachPrefs.setAclConnected(context, true)
-            CarIdleGuard.cancel(context)
+            CarIdleGuard.check(context)
         }
-        val sessionRunning = SessionController.isSessionRunning() || SessionController.sessionStarting.get()
         val decision =
             CarApproachPolicy.onAclConnected(
                 eventAddress = address,
                 targetAddress = target.address,
                 enabled = CarApproachPrefs.enabled(context),
-                sessionRunning = sessionRunning,
+                sessionRunning = CarPlayService.connectionActive(),
                 suppressed = CarApproachPrefs.suppressed(context),
                 lastTriggerAt = CarApproachPrefs.lastTriggerAt(context),
                 now = System.currentTimeMillis(),

@@ -5,6 +5,7 @@ import android.app.Instrumentation
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import io.github.shaonialife.carptocar.ConnectionReviewFixture
 import io.github.shaonialife.carptocar.audio.NavigationAudioFixture
 import io.github.shaonialife.carptocar.service.ConnectionNotificationFixture
 import io.github.shaonialife.carptocar.widget.ConnectionWidgetFixture
@@ -40,6 +41,12 @@ class ArtworkEncodingInstrumentation : Instrumentation() {
             if (fixture == "connection-notification") {
                 ConnectionNotificationFixture(this).run()
                 results.putString("result", "Ordinary and Live notification fixtures passed")
+                finish(Activity.RESULT_OK, results)
+                return
+            }
+            if (fixture == "connection-review") {
+                ConnectionReviewFixture(this).run()
+                results.putString("result", "6 controller fixtures passed")
                 finish(Activity.RESULT_OK, results)
                 return
             }

@@ -21,13 +21,11 @@ class IdleResumeWindowTest {
         window.reset()
         assertFalse(window.defer(100000, true))
     }
-    @Test fun graceDoesNotChangeStartupOrDepartureDeadline() {
+    @Test fun graceDoesNotChangeIdleDeadline() {
         val budget = IdleBudget(); val window = IdleResumeWindow()
-        budget.start(0); window.defer(0, true)
+        budget.expired(0, "car", false); window.defer(0, true)
         assertTrue(window.defer(200000, true))
         assertEquals(180000L, budget.deadline)
-        assertTrue(budget.expired(202000, false))
-        budget.disconnected(202000)
-        assertEquals(180000L, budget.deadline)
+        assertTrue(budget.expired(202000, "car", false))
     }
 }

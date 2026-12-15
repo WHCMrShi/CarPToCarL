@@ -693,7 +693,7 @@ object CarLifeHijack {
     @Synchronized
     fun bindProjection(owner: VideoSender) { projectionOwner.bind(owner) }
 
-    /** 退出应用、关闭开关或离车时完整停止。 */
+    /** 退出应用、关闭开关或结束连接请求时完整停止。 */
     @Synchronized
     fun stop() {
         projectionOwner.clear()

@@ -11,8 +11,7 @@ package io.github.shaonialife.carptocar.bt
  * [CarApproachReceiver] 触发后隔几秒核对一次——章没更新，就说明这次拉起被系统吃了，
  * 于是发一条通知，至少让用户看得见、点得开。
  *
- * 第二个用途是「现在有没有人在看」（[isVisible]，2026-10-30）：车机远离 30 秒后要不要
- * 把进程退掉，取决于用户是不是正拿着手机看界面——正看着就不该被掐掉。
+ * [isVisible] 供前台服务判断进程停顿时界面是否可见。
  */
 object AppUiPresence {
     /** 最近一次 MainActivity 进入前台（onCreate / onNewIntent）的墙钟毫秒。 */

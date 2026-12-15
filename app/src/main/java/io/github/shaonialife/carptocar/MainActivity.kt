@@ -37,6 +37,7 @@ import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.VirtualLauncher
 import io.github.shaonialife.carptocar.launcher.settings.AppOrientationCompat
 import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
+import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.widget.WideConnectionWidget
 import io.github.shaonialife.carptocar.ui.ConnectionButtonTexture
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
@@ -284,7 +285,7 @@ class MainActivity : AppCompatActivity() {
     private fun maybeAutoConnect() {
         if (!autoConnectRequested || isFinishing || isDestroyed || permissionGuide.active) return
         if (startupCheckRunning || pendingResidualDisplays != null) return
-        if (SessionController.isSessionRunning() || SessionController.sessionStarting.get()) return
+        if (CarPlayService.connectionActive()) return
         if (heroState != HeroState.IDLE) return
 
         autoConnectRequested = false
@@ -777,8 +778,7 @@ class MainActivity : AppCompatActivity() {
         val s =
             when {
                 SessionController.videoSender?.isRunning == true -> HeroState.CONNECTED
-                SessionController.isSessionRunning() || SessionController.sessionStarting.get() ->
-                    HeroState.CONNECTING
+                CarPlayService.connectionActive() -> HeroState.CONNECTING
                 else -> HeroState.IDLE
             }
         if (s != heroState) {
@@ -1809,7 +1809,6 @@ class MainActivity : AppCompatActivity() {
         SessionController.wifiPromptSink = wifiPromptSink
         WideConnectionWidget.clearSetupHint(this)
         if (::ctaTexture.isInitialized) ctaTexture.resume()
-        // 界面在前台 = 用户正看着：车机远离 30 秒后的收摊要让路（别把正在看的界面掐掉）
         AppUiPresence.markResumed()
         mainHandler.post(heroTick)
         // 从系统设置/别的界面回来：门禁提示与按钮状态重新对一次（地址可能已补填）

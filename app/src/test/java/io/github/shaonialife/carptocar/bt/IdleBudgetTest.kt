@@ -4,30 +4,63 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IdleBudgetTest {
-    @Test fun expiredStartupDoesNotConsumeRecoveryAfterSuccessfulStreaming() {
-        val budget = IdleBudget()
-        budget.start(0)
-        assertFalse(budget.expired(200_000, true))
-        assertFalse(budget.expired(300_000, false))
-        assertEquals(330_000L, budget.deadline)
-        assertFalse(budget.expired(329_999, false))
-        assertTrue(budget.expired(330_000, false))
+    private val budget = IdleBudget()
+
+    @Test fun startupHasThreeMinutesEvenWithRepeatedDisconnects() {
+        assertFalse(budget.expired(1_000, "car", false))
+        assertFalse(budget.expired(31_000, "car", false))
+        assertFalse(budget.expired(180_999, "car", false))
+        assertTrue(budget.expired(181_000, "car", false))
     }
-    @Test fun repeatedDisconnectDoesNotExtendRecoveryAndReturnCancelsIt() {
-        val budget = IdleBudget()
-        budget.start(0)
-        budget.disconnected(1_000)
-        budget.disconnected(5_000)
-        assertEquals(31_000L, budget.deadline)
-        assertFalse(budget.expired(30_000, true))
+
+    @Test fun lossAfterContactGetsAFreshThreeMinutes() {
+        assertFalse(budget.expired(0, "car", false))
+        assertFalse(budget.expired(179_000, "car", true))
         assertEquals(0L, budget.deadline)
-        assertFalse(budget.expired(50_000, false))
-        assertEquals(80_000L, budget.deadline)
+        assertFalse(budget.expired(200_000, "car", false))
+        // Repeated loss, ordinary backoffs and a slow pairing window must not move the deadline.
+        for (elapsed in listOf(3_000L, 13_000L, 30_000L, 43_000L, 60_000L, 120_000L, 179_999L)) {
+            assertFalse(budget.expired(200_000 + elapsed, "car", false))
+            assertEquals(380_000L, budget.deadline)
+        }
+        assertTrue(budget.expired(380_000, "car", false))
     }
-    @Test fun recreatedServiceWithoutAnyDeadlineStillHasAFiniteBudget() {
-        val budget = IdleBudget()
-        assertFalse(budget.expired(1_000, false))
-        assertTrue(budget.expired(181_000, false))
-        assertTrue(IdleBudget(30_000).expired(35_000, false))
+
+    @Test fun activeTransportCanOutlastBluetoothAndItsLossStartsTheClock() {
+        assertFalse(budget.expired(0, "car", true))
+        assertFalse(budget.expired(600_000, "car", true))
+        assertEquals(0L, budget.deadline)
+        assertFalse(budget.expired(601_000, "car", false))
+        assertEquals(781_000L, budget.deadline)
+    }
+
+    @Test fun contactAtTheDeadlineWinsAndClearsTheOldAlarm() {
+        assertFalse(budget.expired(0, "car", false))
+        assertFalse(budget.expired(180_000, "car", true))
+        assertEquals(0L, budget.deadline)
+        assertFalse(budget.expired(180_001, "car", false))
+        assertEquals(360_001L, budget.deadline)
+    }
+
+    @Test fun noRequestMeansDisconnectAndStaleAlarmCannotStartTheClock() {
+        assertFalse(budget.expired(0, null, false))
+        assertFalse(budget.expired(200_000, null, false))
+        assertEquals(0L, budget.deadline)
+    }
+
+    @Test fun stopAndRestartDoNotInheritTheOldDeadline() {
+        budget.expired(0, "car", false)
+        budget.clear()
+        assertFalse(budget.expired(170_000, "car", false))
+        assertFalse(budget.expired(180_000, "car", false))
+        assertTrue(budget.expired(350_000, "car", false))
+    }
+
+    @Test fun onlyAnActualTargetChangeResetsTheWait() {
+        budget.expired(0, "ab", false)
+        budget.expired(50_000, "AB", false)
+        assertEquals(180_000L, budget.deadline)
+        assertFalse(budget.expired(180_000, "cd", false))
+        assertEquals(360_000L, budget.deadline)
     }
 }

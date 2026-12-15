@@ -1,23 +1,28 @@
 package io.github.shaonialife.carptocar.bt
 
-/** Deadlines belong to phases: activity ends startup waiting, loss starts a fresh recovery window. */
-internal class IdleBudget(initialDeadline: Long = 0L) {
-    var deadline = initialDeadline
+/** 首次等车和离车共用一个截止时间。仅在当前请求持续失联期间计时。 */
+internal class IdleBudget {
+    private var waitingFor: String? = null
+    var deadline = 0L
         private set
-    private var wasPresent = false
 
-    fun start(now: Long) { wasPresent = false; deadline = now + STARTUP_MS }
-    fun clear() { wasPresent = false; deadline = 0L }
-    fun disconnected(now: Long) {
-        val recovery = now + CarIdlePolicy.IDLE_TIMEOUT_MILLIS
-        deadline = if (deadline > 0) minOf(deadline, recovery) else recovery
+    fun clear() {
+        waitingFor = null
+        deadline = 0L
     }
-    fun expired(now: Long, present: Boolean): Boolean {
-        if (present) { deadline = 0L; wasPresent = true; return false }
-        if (wasPresent) { wasPresent = false; disconnected(now) }
-        if (deadline == 0L) start(now)
+
+    /** target 为空表示没有连接请求。重复断开和重试均不延长等待。 */
+    fun expired(now: Long, target: String?, present: Boolean): Boolean {
+        if (target == null || present) {
+            clear()
+            return false
+        }
+        if (!target.equals(waitingFor, ignoreCase = true)) {
+            waitingFor = target
+            deadline = now + TIMEOUT_MS
+        }
         return now >= deadline
     }
 
-    companion object { const val STARTUP_MS = 180_000L }
+    private companion object { const val TIMEOUT_MS = 180_000L }
 }

@@ -12,6 +12,7 @@ import io.github.shaonialife.carptocar.audio.NavigationAudioSender
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtOutbound
 import io.github.shaonialife.carptocar.bt.BtSessionGate
+import io.github.shaonialife.carptocar.bt.CarIdleGuard
 import io.github.shaonialife.carptocar.bt.Iap2BluetoothClient
 import io.github.shaonialife.carptocar.bt.Iap2BluetoothServer
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
@@ -1408,9 +1409,10 @@ object SessionController {
 
     /**
      * 界面或桌面组件完成前置检查后，启动前台服务及双向蓝牙。
-     * 幂等：已有会话时 BT 组件的 start() 自行短路，不会双开。
+     * 自动恢复期间也属于同一轮，重复启动不能作废在途工作或重置等待时间。
      */
     fun startConnection(context: Context, foregroundServiceRunning: Boolean = false) {
+        if (sessionWanted) return
         if (TargetDevicePrefs.get(context) == null) {
             appendLog("TARGET: 未选择目标车机，跳过启动连接")
             return
@@ -1418,7 +1420,6 @@ object SessionController {
         connectionTimeline.begin()
         connectionWork.begin()
         wifiConnector?.clearReceiverEvidence()
-        io.github.shaonialife.carptocar.bt.CarIdleGuard.beginStartup(context)
         appendLog("CONNECT-DIAG: start requested running=${isSessionRunning()} phase=$phaseHint; default media=48k PCM")
         pendingCtrlInvite.begin()
         connectCancelled = false
@@ -1434,9 +1435,10 @@ object SessionController {
         io.github.shaonialife.carptocar.util.RtspDump.init(context.filesDir)
         // 用户明确要连：解冻恢复的前提之一（断开后再解冻不该自己爬起来）
         wifiConnector?.startIdentityObservation()
-        val firstStart = !sessionWanted && !hasActiveTransport() && !sessionStarting.get()
+        val firstStart = !hasActiveTransport() && !sessionStarting.get()
         if (firstStart) BtOutbound.invalidatePendingOperations()
         sessionWanted = true
+        CarIdleGuard.begin(context)
         if (firstStart) {
             initialWifiPrompts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
             projectionEstablished = false
@@ -1480,6 +1482,7 @@ object SessionController {
 
     /** 「断开连接」（可在任意 Activity 实例上调用——操作的是真管线对象）。 */
     fun disconnect(context: Context, manual: Boolean = true) {
+        CarIdleGuard.cancel(context)
         BtOutbound.invalidatePendingOperations()
         connectionWork.end()
         rememberedWifiWork.end()
@@ -1504,7 +1507,7 @@ object SessionController {
         if (manual) BtSessionGate.noteManualStop()
         // 用户终态同样作废排队中的自动重试。
         connectRetry.reset()
-        SessionTrace.sessionEnd(if (manual) "用户手动断开" else "离车或启动空等预算到期")
+        SessionTrace.sessionEnd(if (manual) "用户手动断开" else "启动或离车等待超时")
         pendingEndpointUpdate = null
         retireSession()
         CarLifeHijack.stop()
