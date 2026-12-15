@@ -949,7 +949,7 @@ class AirPlayClient(
         val (infoStatus, infoMap) = loadInfoWithDiagnostics()
         if (!checkSetupOwner(setupGeneration, "after-info")) return null
         synchronized(resourceModes) {
-            resourceModes.initializeNavigation(infoMap?.get("modes") as? Map<*, *>, navigationSource())
+            resourceModes.initializeAppStates(infoMap?.get("modes") as? Map<*, *>, navigationSource())
         }
         val display = (infoMap?.get("displays") as? List<*>)?.firstOrNull() as? Map<*, *>
         val displayUuid = display?.get("uuid") as? String

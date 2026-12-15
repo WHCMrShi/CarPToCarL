@@ -9,7 +9,7 @@ class ResourceModesTest {
         fun native(active: Boolean) = mapOf("appStates" to listOf(mapOf("appStateID" to 2, "state" to active)))
         fun owner() = (m.snapshot().params["appStates"] as List<*>).filterIsInstance<Map<*, *>>()
             .single { it["appStateID"] == 2L }["entity"]
-        m.initializeNavigation(native(true), true)
+        m.initializeAppStates(native(true), true)
         assertFalse(m.updatePhone(true))
         assertEquals(2L, owner())
         m.change(native(false))
@@ -47,7 +47,7 @@ class ResourceModesTest {
 
     @Test fun carLifeTakesNativeGuidanceAndReleasesWithoutReactivatingTheOldRoute() {
         val m = ResourceModes()
-        m.initializeNavigation(mapOf(
+        m.initializeAppStates(mapOf(
             "appStates" to listOf(mapOf("appStateID" to 3L, "state" to true)),
             "resources" to listOf(mapOf("resourceID" to 1L, "transferType" to 3L, "borrowID" to "uiNotification")),
         ), active = false)
@@ -70,10 +70,10 @@ class ResourceModesTest {
 
     @Test fun reconnectDoesNotTurnAnExistingCarLifeRouteIntoANewClaim() {
         val m = ResourceModes()
-        m.initializeNavigation(null, active = true)
+        m.initializeAppStates(null, active = true)
         assertEquals(1L, navigation(m))
         val native = mapOf("appStates" to listOf(mapOf("appStateID" to 3L, "state" to true)))
-        m.initializeNavigation(native, active = true)
+        m.initializeAppStates(native, active = true)
         assertFalse(m.updateNavigation(true))
         assertFalse(m.updateNavigation(false))
         assertEquals(2L, navigation(m))
@@ -180,6 +180,74 @@ class ResourceModesTest {
         val apps = (m.snapshot().params["appStates"] as List<*>).map { it as Map<*, *> }
         assertEquals(2L, apps.single { it["appStateID"] == 2L }["entity"])
         assertEquals(1L, apps.single { it["appStateID"] == 1L }["speechMode"])
+        assertEquals(1L, resource(m, 2)["entity"])
+    }
+
+    private fun speech(mode: Any?) = mapOf(
+        "appStates" to listOf(mapOf("appStateID" to 1L, "speechMode" to mode)),
+    )
+
+    @Test fun initialSpeechMatchesLiveModeWithoutReplayingStartupResourceRequests() {
+        for (mode in listOf(1L, 2L)) {
+            val m = ResourceModes()
+            val initial = speech(mode) + mapOf("resources" to listOf(
+                mapOf("resourceID" to 1L, "transferType" to 3L, "borrowID" to "uiNotification"),
+                mapOf("resourceID" to 2L, "transferType" to 3L, "borrowID" to "nativeVR"),
+            ))
+            m.initializeAppStates(initial, active = false)
+            val first = m.snapshot()
+            val apps = (first.params["appStates"] as List<*>).filterIsInstance<Map<*, *>>()
+            val voice = apps.single { it["appStateID"] == 1L }
+            assertEquals(2L, voice["entity"])
+            assertEquals(mode, voice["speechMode"])
+            assertEquals(1L, resource(m, 2)["entity"])
+            assertTrue(m.canRecoverScreen())
+            m.change(speech(mode))
+            assertEquals(first, m.snapshot())
+            m.change(speech(-1L))
+            assertEquals(ResourceModes().snapshot().params, m.snapshot().params)
+        }
+    }
+
+    @Test fun missingOrInvalidSpeechDoesNotStartOrEndRecognition() {
+        for (mode in listOf(null, 0L, 3L, 1.5, "1")) {
+            val m = ResourceModes()
+            val idle = m.snapshot()
+            m.initializeAppStates(speech(mode), active = false)
+            assertEquals(idle, m.snapshot())
+            m.change(speech(2))
+            val recognizing = m.snapshot()
+            m.change(speech(mode))
+            assertEquals(recognizing, m.snapshot())
+        }
+    }
+
+    @Test fun audioBorrowsReleaseIndependentlyOfScreenAndReturnToPermanentSource() {
+        val m = ResourceModes()
+        change(m, 2, 1)
+        change(m, 1, 3, "phoneCall")
+        change(m, 2, 3, "phoneCall")
+        change(m, 2, 3, "nativeVR")
+        val held = m.snapshot()
+        change(m, 2, 3, "nativeVR")
+        change(m, 2, 4, "unknown")
+        assertEquals(held, m.snapshot())
+        change(m, 2, 4, "phoneCall")
+        assertFalse(m.canRecoverScreen())
+        change(m, 2, 4, "nativeVR")
+        assertEquals(2L, resource(m, 2)["entity"])
+        assertEquals(2L, resource(m, 2)["permanentEntity"])
+        change(m, 2, 3, "audioOff")
+        change(m, 2, 3, "phoneCall")
+        m.change(speech(2))
+        change(m, 2, 2)
+        change(m, 2, 4, "phoneCall")
+        change(m, 1, 4, "phoneCall")
+        m.change(speech(-1))
+        assertTrue(m.canRecoverScreen())
+        assertEquals(1L, resource(m, 2)["permanentEntity"])
+        assertEquals(2L, resource(m, 2)["entity"])
+        change(m, 2, 4, "audioOff")
         assertEquals(1L, resource(m, 2)["entity"])
     }
 }

@@ -27,14 +27,13 @@ internal class ResourceModes {
         sourceStarted = true
         return true
     }
-    // /info 仅取电话与导航状态，不重放启动时的借屏请求。
-    @Synchronized fun initializeNavigation(modes: Map<*, *>?, active: Boolean) {
-        val states = modes?.get("appStates") as? List<*>
-        val nativePhone = states.orEmpty().filterIsInstance<Map<*, *>>()
-            .firstOrNull { (it["appStateID"] as? Number)?.toInt() == 2 }?.get("state") == true
-        setPhoneOwner(nativePhone)
-        val native = states.orEmpty().filterIsInstance<Map<*, *>>()
-            .firstOrNull { (it["appStateID"] as? Number)?.toInt() == 3 }?.get("state") == true
+    // /info 仅取应用状态，不重放启动时的屏幕或音频资源请求。
+    @Synchronized fun initializeAppStates(modes: Map<*, *>?, active: Boolean) {
+        val states = (modes?.get("appStates") as? List<*>).orEmpty().filterIsInstance<Map<*, *>>()
+        fun state(id: Int) = states.firstOrNull { (it["appStateID"] as? Number)?.toInt() == id }
+        setSpeechMode(state(1)?.get("speechMode"))
+        setPhoneOwner(state(2)?.get("state") == true)
+        val native = state(3)?.get("state") == true
         // 重连时旧的 CarLife 路线不算新启动，保留车机明确报告的原生引导。
         carLifeNavigating = active
         setNavigationOwner(when {
@@ -42,6 +41,18 @@ internal class ResourceModes {
             active -> 1L
             else -> 0L
         })
+    }
+    private fun setSpeechMode(value: Any?) {
+        // P3873 的静止、播报和识别状态分别为 -1、1、2，独立于主音频借用。
+        val mode = when (value) {
+            -1, -1L -> -1L
+            1, 1L -> 1L
+            2, 2L -> 2L
+            else -> return
+        }
+        if (apps.getValue(1)["speechMode"] == mode) return
+        apps[1] = mapOf("appStateID" to 1L, "entity" to if (mode == -1L) 0L else 2L, "speechMode" to mode)
+        version++
     }
     // 车机原生电话优先。车机释放后恢复仍在进行的手机通话。
     @Synchronized fun updatePhone(active: Boolean): Boolean {
@@ -111,20 +122,14 @@ internal class ResourceModes {
         }
         for (raw in (params["appStates"] as? List<*>)?.take(8).orEmpty()) {
             val item = raw as? Map<*, *> ?: continue
-            val id = (item["appStateID"] as? Number)?.toInt()?.takeIf { it in 1..3 } ?: continue
-            val next: Map<String, Any> = if (id == 1) {
-                val mode = (item["speechMode"] as? Number)?.toLong()?.takeIf { it in listOf(-1L, 1L, 2L) } ?: continue
-                mapOf("appStateID" to 1L, "entity" to if (mode == -1L) 0L else 2L, "speechMode" to mode)
-            } else {
-                val state = item["state"] as? Boolean ?: continue
-                if (id == 3) {
+            when ((item["appStateID"] as? Number)?.toInt()) {
+                1 -> setSpeechMode(item["speechMode"])
+                2 -> setPhoneOwner(item["state"] as? Boolean ?: continue)
+                3 -> {
+                    val state = item["state"] as? Boolean ?: continue
                     if (state || apps.getValue(3)["entity"] == 2L) setNavigationOwner(if (state) 2L else 0L)
-                    continue
                 }
-                setPhoneOwner(state)
-                continue
             }
-            if (apps[id] != next) { apps[id] = next; version++ }
         }
     }
 }
