@@ -168,7 +168,8 @@ internal class NavigationAudioSender(
             }
             when (work) {
                 is RtpWork.End -> {
-                    ducking?.end(lastPacketEndNs)
+                    // Empty segments must not cancel the previous prompt's pending restore.
+                    lastPacketEndNs?.let { ducking?.end(it) }
                     lastPacketEndNs = null
                     firstPacket = true
                     if (work.prompt != null) {
@@ -196,7 +197,7 @@ internal class NavigationAudioSender(
                         val elapsedFrames = (sentAt - origin) / FRAME_NS
                         sampleTime = maxOf(sampleTime, elapsedFrames * FRAME_SAMPLES)
                         deadline = sentAt
-                        ducking?.begin()
+                        output.markerPending = true
                     }
                     if (control.isConnected && (firstPacket || sentAt - lastSync >= 1_000_000_000L)) {
                         val sync = AudioSyncPacket.build(syncSequence++, sampleTime, sampleTime + FRAME_SAMPLES,
@@ -208,16 +209,17 @@ internal class NavigationAudioSender(
                         }
                         lastSync = sentAt
                     }
-                    val wire = sealer.seal(work.payload, 0, packetCount.toInt(), sampleTime, packetCount + 1, firstPacket)
+                    val wire = sealer.seal(work.payload, 0, packetCount.toInt(), sampleTime, packetCount + 1, output.markerPending)
                     val written = data.write(ByteBuffer.wrap(wire))
                     val completedNs = System.nanoTime()
                     output.write(written, completedNs)
                     if (written > 0) {
-                        lastPacketEndNs = sentAt + FRAME_NS
-                        if (output.sent == 1) {
+                        if (lastPacketEndNs == null) {
+                            ducking?.begin()
                             val ageUs = (completedNs - work.pcmAtNs) / 1_000
                             log("ALT-AUDIO-PROBE: first RTP of prompt bytes=${work.payload.size} sampleTime=$sampleTime pcmAgeUs=$ageUs")
                         }
+                        lastPacketEndNs = completedNs + FRAME_NS
                     }
                     packetCount++
                     sampleTime += FRAME_SAMPLES
@@ -273,8 +275,14 @@ internal class NavigationAudioSender(
             if (block == null) {
                 val prompt = current ?: continue
                 takeTrailingRejections(prompt)
-                prompt.tailSamples += frame.position() / 2
-                frame.clear()
+                if (!startsPrompt && frame.position() > 0) {
+                    // Natural idle only. Keep the original PCM age and never replay bytes from the prior packet.
+                    frame.array().fill(0, frame.position())
+                    queuePacket(prompt)
+                } else {
+                    prompt.tailSamples += frame.position() / 2
+                    frame.clear()
+                }
                 // A run of stale input already queued its End. Do not trigger ducking a second time.
                 if (prior == null) log(prompt.summary(NavigationPromptOutput())) else endPrompt(prompt)
                 resampler.reset()

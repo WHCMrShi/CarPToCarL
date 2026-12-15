@@ -28,6 +28,8 @@ internal class NavigationPromptStats(val id: Long, private val firstInputNs: Lon
 
 /** RTP-thread counters. A zero write consumes a sequence number but does not establish firstWriteNs. */
 internal class NavigationPromptOutput {
+    // A zero write consumes its nonce and pacing slot, but the next packet still starts the segment.
+    var markerPending = true
     var sent = 0
         private set
     var udpZeroWrites = 0
@@ -39,6 +41,7 @@ internal class NavigationPromptOutput {
 
     fun write(bytes: Int, completedNs: Long) {
         if (bytes > 0) {
+            markerPending = false
             if (sent++ == 0) firstWriteNs = completedNs
         } else {
             udpZeroWrites++
