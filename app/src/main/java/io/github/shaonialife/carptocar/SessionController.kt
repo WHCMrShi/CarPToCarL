@@ -3285,11 +3285,7 @@ object SessionController {
                                 val audioStarted = startAudioChannel(context, client, sessionKey, host)
                                 if (!audioStarted) client.navigationUnavailableReason = "主音频未启动"
                                 if (audioStarted && currentClient === client) {
-                                    if (!controlReady) {
-                                        client.navigationUnavailableReason = "控制会话未就绪"
-                                        appendLog("ALT-AUDIO-PROBE: 101 skipped, controlReady=false")
-                                    }
-                                    val navigationLease = if (controlReady) audioEpoch.capture(client) else null
+                                    val navigationLease = audioEpoch.capture(client)
                                     val alternate = if (navigationLease != null && sessionKey != null) {
                                         client.setupQ4AlternateAudio(sessionKey)
                                     } else {
@@ -3299,9 +3295,7 @@ object SessionController {
                                     // 沿用已验证的追加激活顺序，保持 101 在 RECORD 成功之后启动。
                                     appendLog("AUDIO: 音频流已加入——补发 RECORD 激活（流后加入会话）")
                                     val recorded = recordStage("audio-added") == RecordResult.ACCEPTED
-                                    if (controlReady) {
-                                        appendLog("ALT-AUDIO-PROBE: SETUP accepted=${alternate != null}, RECORD accepted=$recorded")
-                                    }
+                                    appendLog("ALT-AUDIO-PROBE: SETUP accepted=${alternate != null}, RECORD accepted=$recorded")
                                     if (!recorded && alternate != null) client.navigationUnavailableReason = "导航 RECORD 未通过"
                                     if (recorded && alternate != null && navigationLease != null) {
                                         audioEpoch.commit(navigationLease) {
