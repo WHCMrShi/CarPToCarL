@@ -33,6 +33,56 @@ class BtLinkRecoveryTest {
         }
     }
 
+    @Test fun onlyAcceptedLiveHandoffPausesSameOwnerWithoutExtendingDeadline() {
+        for (direction in listOf("outbound", "inbound")) {
+            val f = Fixture()
+            val owner = f.claim(direction)
+            owner.markReady()
+            var live = true
+            f.recovery.expectHandoff(owner) { live }
+            f.close(owner)
+            val paused = f.recovery.decision(true)
+            assertNull(paused.target)
+            assertNull(paused.owner) // The outbound loop must not clear this loss.
+            live = false
+            f.now += 180_000
+            assertEquals("car", f.recovery.target(true))
+            f.now++
+            assertTrue(f.recovery.decision(true).expired)
+        }
+    }
+
+    @Test fun acceptanceAfterCloseInvalidatesPendingDialButNotNextOwner() {
+        val f = Fixture()
+        val owner = f.claim()
+        var accepted = false
+        f.recovery.expectHandoff(owner) { accepted }
+        f.close(owner)
+        val operation = BtDialOperationScope().capture(f.links) {
+            BtDialPolicy.allows("car", "car", f.links.inbound(), true, f.recovery.target(true))
+        }
+        assertTrue(operation.isCurrent())
+        accepted = true
+        assertFalse(operation.isCurrent())
+        f.close(f.claim())
+        f.recovery.expectHandoff(owner) { true }
+        assertEquals("car", f.recovery.target(true))
+    }
+
+    @Test fun stopDuringHandoffCheckClearsLossAndRegistration() {
+        val f = Fixture()
+        val owner = f.claim()
+        f.recovery.expectHandoff(owner) {
+            f.recovery.reset()
+            false
+        }
+        f.close(owner)
+        assertNull(f.recovery.target(true))
+        assertNull(f.recovery.address)
+        f.recovery.noteLost("car", owner)
+        assertEquals("car", f.recovery.target(true))
+    }
+
     @Test fun unreadyInboundCannotStartRecovery() {
         val f = Fixture()
         f.close(f.claim("inbound"))

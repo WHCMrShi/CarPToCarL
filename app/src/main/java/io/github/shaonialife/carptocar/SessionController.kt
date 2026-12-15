@@ -3239,7 +3239,7 @@ object SessionController {
                                         target.stop()
                                         return false
                                     }
-                                    if (previous == null) {
+                                    val activation = if (previous == null) {
                                         val initial = recordStage("initial")
                                         var afterControl: Boolean? = null
                                         if (!transport.controlSessionReady && transport.controlConnectionAlive) {
@@ -3251,11 +3251,12 @@ object SessionController {
                                                 transport.declareInputMode(setup.hidDeviceUuids)
                                             }
                                         }
-                                        val activation = ScreenActivation(initial, afterControl)
-                                        if (!activation.accepted || transport.authenticationFailed || !transport.controlConnectionAlive || !projectionCurrent()) {
+                                        val result = ScreenActivation(initial, afterControl)
+                                        if (!result.accepted || transport.authenticationFailed || !transport.controlConnectionAlive || !projectionCurrent()) {
                                             return false
                                         }
-                                    }
+                                        result
+                                    } else null
                                     client.onResourceModesChanged = {
                                         if (projectionCurrent() &&
                                             videoSender === target && target.isRunning && client.screenRecoveryAllowed()) {
@@ -3300,6 +3301,23 @@ object SessionController {
                                         appendLog("DISPLAY: 实际码流 ${w}×$h，Q4 画布 ${width}×$height")
                                     }
                                     CarLifeHijack.attach(target, recoveringScreen = previous != null) { line -> appendLog(line) }
+                                    // 蓝牙交接归属整个 SETUP。仅换屏时不重复登记，晚到源按当时的发送器核对。
+                                    if (activation != null) {
+                                        transport.disableBluetoothAfterActivation(
+                                            setup = setup,
+                                            recordSucceeded = activation.accepted,
+                                            source = { videoSender?.let(CarLifeHijack::bluetoothHandoffSource) },
+                                            workCurrent = projectionCurrent,
+                                            beforeSend = {
+                                                BtSessionGate.links.activeToken()?.let { owner ->
+                                                    BtSessionGate.expectBluetoothHandoff(owner) {
+                                                        projectionCurrent() && transport.bluetoothDisableAccepted(setup) &&
+                                                            transport.controlSessionReady
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
                                     return mutate {
                                         if (projectionCurrent() && videoSender === target && target.isRunning) {
                                             projectionEstablished = true

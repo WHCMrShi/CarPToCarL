@@ -518,8 +518,7 @@ class Iap2BluetoothClient(
             if (completed && running && generation.get() == epoch && BtSessionGate.sessionActive) {
                 BtSessionGate.noteLinkLost(peerAddress, owner)
                 log(
-                    "BT-C: CarPlay 会话仍在，但 iAP2 控制链路已断（${peerAddress ?: "地址未知"}）" +
-                        "——只对它单独补连，最长 ${BtSessionGate.LINK_RECOVERY_WINDOW_MILLIS / 1000} 秒",
+                    "BT-C: CarPlay 会话仍在，蓝牙 iAP2 已断，已登记恢复窗口 ${BtSessionGate.LINK_RECOVERY_WINDOW_MILLIS / 1000} 秒",
                 )
             }
         }
@@ -594,10 +593,13 @@ object BtSessionGate {
     var sessionActive: Boolean = false
         set(value) {
             field = value
-            if (!value) linkRecovery.clearLoss()
+            if (!value) linkRecovery.reset()
         }
 
     private val linkRecovery = BtLinkRecovery({ android.os.SystemClock.uptimeMillis() }, LINK_RECOVERY_WINDOW_MILLIS)
+
+    internal fun expectBluetoothHandoff(owner: BtLinkOwnership.Token, acceptedAndLive: () -> Boolean) =
+        linkRecovery.expectHandoff(owner, acceptedAndLive)
 
     internal fun linkRecoveryDecision(): BtLinkRecovery.Decision = linkRecovery.decision(sessionActive)
 
@@ -630,6 +632,7 @@ object BtSessionGate {
 
     fun noteManualStop() {
         manualStopAt = android.os.SystemClock.elapsedRealtime()
+        linkRecovery.reset()
     }
 
     fun sinceManualStop(): Long {

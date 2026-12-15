@@ -25,6 +25,7 @@ import java.net.Socket
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * AirPlay 客户端（Phase 2）：
@@ -94,6 +95,28 @@ class AirPlayClient(
     @Volatile internal var onControlTerminated: ((String) -> Unit)? = null
     private var feedbackScope: ConnectionResources? = null // connectionLock
     private var activeScreen: ScreenStreamInfo? = null // connectionLock
+
+    private class BluetoothDisableSession(val scope: ConnectionResources, val deviceId: String) {
+        var setup: SetupInfo? = null // connectionLock，只有本轮声明蓝牙能力才可交接
+        var accepted = false // connectionLock，仅表示该命令收到 200
+        @Volatile var readiness: BluetoothDisableReadiness? = null
+        val queued = AtomicBoolean()
+        val attempted = AtomicBoolean()
+    }
+
+    private class BluetoothDisableReadiness(
+        val source: () -> (() -> Boolean)?,
+        val workCurrent: () -> Boolean,
+        val beforeSend: () -> Unit,
+        val iap2Ready: () -> Boolean,
+    )
+
+    @Volatile private var bluetoothDisableSession: BluetoothDisableSession? = null
+
+    internal fun bluetoothDisableAccepted(setup: SetupInfo): Boolean = synchronized(connectionLock) {
+        val session = bluetoothDisableSession ?: return false
+        session.setup === setup && session.accepted && resources === session.scope && controlConnectionAlive
+    }
 
     private fun scopeFor(owner: Socket): ConnectionResources? = synchronized(connectionLock) {
         resources.takeIf { socket === owner && !owner.isClosed && !it.isClosed }
@@ -514,6 +537,7 @@ class AirPlayClient(
             val progress = RequestProgress()
             var firstResponse = true
             while (owns(owner, scope) && !cancelled && !disposed && !Thread.currentThread().isInterrupted) {
+                evaluateBluetoothDisable(scope)
                 progress.stage = RequestStage.PREPARE
                 try {
                     val response = request(
@@ -573,6 +597,7 @@ class AirPlayClient(
                 eventCommandSocket?.let(owned::add)
                 iapLink?.let(owned::add)
                 feedbackScope = null
+                bluetoothDisableSession = null
                 activeScreen = null
                 socket = null
                 eventCommandSocket = null
@@ -828,8 +853,11 @@ class AirPlayClient(
      * enabledFeatures=[]（视频管线未启用），随后的屏幕流 SETUP 被 400。
      * 清单对照 catplay（真车验证的发送端，含 viewAreas/uiContext 等视频必需项）。
      */
-    fun runSetup(): SetupInfo? {
+    fun runSetup(): SetupInfo? = runSetup(::setupDeviceId)
+
+    internal fun runSetup(resolveDeviceId: () -> String): SetupInfo? {
         val setupGeneration = lifecycleGeneration
+        val setupScope = resources
         log("CONNECT-DIAG: client=${System.identityHashCode(this)} setup-start encrypted=${cipher != null} cancelled=$cancelled disposed=$disposed")
         // 计时端口：catplay 真车实现始终绑定真实 UDP timing server 通告给车机
         // （媒体时钟同步源）；timingPort=0 曾是我们的屏幕流 400 头号嫌疑。
@@ -840,7 +868,8 @@ class AirPlayClient(
         if (timingPort == 0) {
             log("AIRPLAY: 计时服务未启动（继续，但媒体时钟无法同步）")
         }
-        val deviceId = setupDeviceId()
+        val deviceId = resolveDeviceId()
+        val handoff = BluetoothDisableSession(setupScope, deviceId)
         val body = buildSessionSetupBody(deviceId, timingPort, encrypted = cipher != null)
         log(
             "AIRPLAY: 初始 SETUP body=${body.size}B timingPort=$timingPort " +
@@ -855,6 +884,14 @@ class AirPlayClient(
                     "/setup",
                     body,
                     contentType = "application/x-apple-binary-plist",
+                    expectedScope = setupScope,
+                    beforeWrite = {
+                        // 同一 TCP 上重新 SETUP 也必须先退役旧命令及其应答。
+                        synchronized(connectionLock) {
+                            if (!setupOwnerAlive(setupGeneration)) throw IOException("SETUP 所属连接已退役")
+                            bluetoothDisableSession = handoff
+                        }
+                    },
                 )
             } catch (error: IOException) {
                 log("AIRPLAY: SETUP 失败 - ${error.message}")
@@ -909,7 +946,7 @@ class AirPlayClient(
             return null
         }
         // 画布与音频配置固定。显示 UUID 和 HID 描述符取自当前会话。
-        val infoMap = loadInfoWithDiagnostics()
+        val (infoStatus, infoMap) = loadInfoWithDiagnostics()
         if (!checkSetupOwner(setupGeneration, "after-info")) return null
         synchronized(resourceModes) {
             resourceModes.initializeNavigation(infoMap?.get("modes") as? Map<*, *>, navigationSource())
@@ -965,6 +1002,14 @@ class AirPlayClient(
             )
         synchronized(connectionLock) {
             if (!checkSetupOwner(setupGeneration, "publish")) return null
+            if (bluetoothDisableSession !== handoff || resources !== setupScope) return null
+            // bluetoothIDs 是车机能力声明。命令只能使用手机本轮 SETUP 的原始 deviceID。
+            if (statusLine.split(' ').getOrNull(1) == "200" && infoStatus.split(' ').getOrNull(1) == "200" &&
+                DeviceIdentity.normalize(deviceId) != null &&
+                (infoMap?.get("bluetoothIDs") as? List<*>)?.any { it is String && DeviceIdentity.normalize(it) != null } == true
+            ) {
+                handoff.setup = info
+            }
             navigationUnavailableReason = null
         }
         log(
@@ -983,7 +1028,7 @@ class AirPlayClient(
      * 会话内被拒时再补一次**独立短连接**探测：接收端的 AirPlay 服务通常允许未绑定
      * 会话的 `/info`（能力查询），而活跃会话内的 `/info` 反而常被按 455/403 拒掉。
      */
-    private fun loadInfoWithDiagnostics(): Map<*, *>? {
+    private fun loadInfoWithDiagnostics(): Pair<String, Map<*, *>?> {
         var statusLine = "未请求"
         var body = ByteArray(0)
         try {
@@ -1004,9 +1049,9 @@ class AirPlayClient(
         } catch (error: Exception) {
             log("AIRPLAY: /info 请求异常 - ${error.javaClass.simpleName}: ${error.message}")
         }
-        parseInfoBody(statusLine, body)?.let { return it }
+        parseInfoBody(statusLine, body)?.let { return statusLine to it }
         scheduleSideProbe()
-        return null
+        return statusLine to null
     }
 
     /**
@@ -1920,6 +1965,68 @@ class AirPlayClient(
             log("AIRPLAY: RECORD [$stage] 失败 - ${error.message}")
             false
         }
+
+    /** 仅激活成功后登记。CarPlay 先启动时，由已有反馈循环等候当前 CarLife 真源和 Wi-Fi iAP2。 */
+    internal fun disableBluetoothAfterActivation(
+        setup: SetupInfo,
+        recordSucceeded: Boolean,
+        source: () -> (() -> Boolean)?,
+        workCurrent: () -> Boolean,
+        beforeSend: () -> Unit = {},
+        iap2Ready: () -> Boolean = { controlSessionReady },
+    ) {
+        if (!recordSucceeded || !workCurrent()) return
+        val session = synchronized(connectionLock) {
+            val current = bluetoothDisableSession ?: return
+            if (current.setup !== setup || current.attempted.get()) return
+            current.readiness = BluetoothDisableReadiness(source, workCurrent, beforeSend, iap2Ready)
+            current
+        }
+        evaluateBluetoothDisable(session.scope)
+    }
+
+    private fun evaluateBluetoothDisable(scope: ConnectionResources) {
+        val session = bluetoothDisableSession ?: return
+        if (session.scope !== scope || session.attempted.get() || session.queued.get()) return
+        val ready = session.readiness ?: return
+        fun current() = bluetoothDisableSession === session && session.readiness === ready &&
+            resources === scope && controlConnectionAlive && ready.workCurrent() && ready.iap2Ready()
+        if (!current()) return
+        val sourceLive = ready.source() ?: return
+        if (!sourceLive() || !session.queued.compareAndSet(false, true)) return
+        val worker = scope.start("airplay-disable-bluetooth") {
+            try {
+                val body = BinaryPlist.encode(linkedMapOf(
+                    "type" to "disableBluetooth",
+                    "params" to linkedMapOf("deviceID" to session.deviceId),
+                ))
+                val (status, _) = request(
+                    "POST", "/command", body,
+                    contentType = "application/x-apple-binary-plist",
+                    expectedScope = scope,
+                    traceBody = false,
+                    beforeWrite = {
+                        // 在 RTSP 写锁内复核原源和工作归属。等待期间换源不消耗本轮唯一机会。
+                        if (!current() || !sourceLive()) throw IOException("蓝牙交接条件已变")
+                        if (!session.attempted.compareAndSet(false, true)) throw IOException("已尝试蓝牙交接")
+                        ready.beforeSend()
+                        log("BT-DISABLE: request deviceIDSource=session-SETUP channel=control")
+                    },
+                )
+                val accepted = synchronized(connectionLock) {
+                    if (bluetoothDisableSession !== session || resources !== scope || !controlConnectionAlive) return@start
+                    session.accepted = status.split(' ').getOrNull(1) == "200"
+                    session.accepted
+                }
+                log("BT-DISABLE: response accepted=$accepted status=[$status]，蓝牙实际断开未确认")
+            } catch (error: IOException) {
+                if (session.attempted.get()) log("BT-DISABLE: request failed ${error.message}，本轮不重发")
+            } finally {
+                session.queued.set(false)
+            }
+        }
+        if (worker == null) session.queued.set(false)
+    }
 
     /**
      * 连接事件通道（接收端在 SETUP 应答的 eventPort 上等我们）。

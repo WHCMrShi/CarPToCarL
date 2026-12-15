@@ -298,7 +298,7 @@ object CarLifeHijack {
 
     /** 最近一个 GOP 缓存（从关键帧起），供会话建立瞬间「补历史帧」。 */
     private val gop = ArrayDeque<Pair<ByteArray, Boolean>>()
-    @Volatile private var activeSourceIdentity: Any? = null
+    @Volatile private var activeSourceIdentity: CarLifeSourceEvidence? = null
     private var gopSourceIdentity: Any? = null
     private var gopOriginAt = 0L // Diagnostic only; valid while the original keyframe is retained.
     private var gopBytes = 0
@@ -323,6 +323,15 @@ object CarLifeHijack {
 
     /** 已劫持并收到流（车机连接前就该为 true）。 */
     val isStreaming: Boolean get() = running.get() && client?.isRunning == true && hasVideo
+
+    internal fun bluetoothHandoffSource(owner: VideoSender): (() -> Boolean)? {
+        val hu = client ?: return null
+        val source = activeSourceIdentity ?: return null
+        return source.lease {
+            running.get() && client === hu && hu.isRunning && activeSourceIdentity === source &&
+                sender === owner && owner.isRunning && projectionOwner.isCurrent(owner)
+        }
+    }
 
     /** 当前接管会话的源端数据，冷启动预热接管同样可见。 */
     internal fun outputStatus(): CarLifeHuClient.OutputStatus? {
@@ -752,7 +761,7 @@ object CarLifeHijack {
             // CarLife mixes music/navigation/prompts; no music-pause gate on this stream.
             val mediaState = CarLifeNowPlayingState()
             nowPlayingState = mediaState
-            val sourceIdentity = Any()
+            val sourceIdentity = CarLifeSourceEvidence { android.os.SystemClock.uptimeMillis() }
             synchronized(this) {
                 if (!scope.isClosed && running.get()) io.github.shaonialife.carptocar.media.NavigationNowPlaying.begin(sourceIdentity)
             }
@@ -866,6 +875,7 @@ object CarLifeHijack {
             while (running.get() && !scope.isClosed && hu.isRunning && !prompt.requestedFor(sourceIdentity)) {
                 sleep(500)
             }
+            sourceIdentity.retire()
             hu.stop()
             if (nowPlayingState === mediaState) {
                 nowPlayingState = null
@@ -948,7 +958,7 @@ object CarLifeHijack {
         data: ByteArray,
         keyFrame: Boolean,
         sourceTimestampMs: Long,
-        sourceIdentity: Any,
+        sourceIdentity: CarLifeSourceEvidence,
     ) {
         recvWindowFrames++
         recvWindowBytes += data.size
@@ -956,6 +966,7 @@ object CarLifeHijack {
         // 停摆检测的打卡点（来电时引擎会整段不出帧，只能靠这里判断「是源没画面」还是链路断）
         val now = android.os.SystemClock.uptimeMillis()
         lastSourceFrameAt = now
+        sourceIdentity.frame(data.size, now)
         if (data.isNotEmpty() && activeSourceIdentity === sourceIdentity) frameSeq++
         val stalledSince = stallSince
         if (stalledSince > 0) {
