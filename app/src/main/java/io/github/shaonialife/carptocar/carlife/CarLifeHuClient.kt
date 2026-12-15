@@ -45,7 +45,7 @@ class CarLifeHuClient(
      * @param sourceTimestampMs 引擎帧头 `[4..7]` 的毫秒时间戳，原样带过去（不做基准换算）。
      *   下游 [io.github.shaonialife.carptocar.video.VideoDeliveryGate] 用它算排队延迟。
      */
-    private val onVideoFrame: (data: ByteArray, keyFrame: Boolean, sourceTimestampMs: Long) -> Unit,
+    private val onVideoFrame: (data: ByteArray, kind: FrameKind, sourceTimestampMs: Long) -> Unit,
     private val onVideoParams: (width: Int, height: Int, fps: Int) -> Unit = { _, _, _ -> },
     /**
      * **码流真实分辨率**（SPS 解析值）确认/变更时回调。
@@ -424,28 +424,15 @@ class CarLifeHuClient(
     /** 当前视频分辨率是否已由 SPS 确认（诊断用）。 */
     val videoSizeConfirmed: Boolean get() = streamWidth > 0 && streamHeight > 0
 
-    /** 尚未从当前视频通道取得 SPS 时，用缓存的 SPS 预置码流尺寸。 */
-    fun seedSps(annexB: ByteArray) {
-        if (streamWidth > 0) return
-        val sps = H264Sps.parseAnnexB(annexB) ?: return
-        if (!isPlausibleSize(sps.first, sps.second)) return
-        streamWidth = sps.first
-        streamHeight = sps.second
-        log("CARLIFE: 码流尺寸取自缓存 SPS ${sps.first}x${sps.second}")
-        onStreamSize(sps.first, sps.second)
-    }
-
     /** 已收到的音频包计数（诊断用）。 */
     @Volatile
     var audioPacketCount: Long = 0
         private set
 
-    /** 连接并开始握手。阻塞不超过 [connectTimeoutMs] × 端口数，需在后台线程调用。 */
-    fun start(): Boolean = start { true }
-
     @Volatile internal var controlConnected = false
         private set
 
+    /** 连接并开始握手。由接管方采用此连接后再调用 [startVideoReaders]。 */
     internal fun start(
         quietWhenUnavailable: Boolean = false,
         connectionAttempts: Int = 1,
@@ -453,6 +440,7 @@ class CarLifeHuClient(
     ): Boolean {
         if (!keepStarting()) return false
         if (running.get()) return true
+        sourceFrames = CarLifeVideoFrames()
         controlConnected = false
         controlEndReason.set(null)
         versionMatched = false
@@ -522,19 +510,23 @@ class CarLifeHuClient(
         })
 
         startReader("carlife-cmd") { cmdReader(cmd.getInputStream()) }
-        sockets[CarLifeProtocol.PORT_VIDEO]?.let { video ->
-            startReader("carlife-video") { videoReader(video.getInputStream(), video) }
-        }
         // 音频：媒体（9240）/ TTS（9241）各挂一条读线程，挂上即为沉默判定的宽限起点
         sockets[CarLifeProtocol.PORT_MEDIA]?.let { openAudio(mediaChan, it) }
         sockets[CarLifeProtocol.PORT_TTS]?.let { openAudio(ttsChan, it) }
         startReader("carlife-heartbeat") { heartbeatLoop() }
-        // 视频通道看门狗：冷启动期被引擎 reset、或中途断链时自动重连并重发编码初始化。
-        startReader("carlife-video-dog") { videoSupervisor() }
         // 音频通道看门狗：补上「断链后没人管」的窟窿（画面早就有、声音却要等 88 秒的真因）
         startReader("carlife-audio-dog") { audioSupervisor() }
 
         return sendVersionNegotiation()
+    }
+
+    /** 7240 协商与视频接收独立。换源时先清掉旧发送队列，再读取新连接上的首帧。 */
+    internal fun startVideoReaders() {
+        if (!running.get()) return
+        sockets[CarLifeProtocol.PORT_VIDEO]?.let { video ->
+            startReader("carlife-video") { videoReader(video.getInputStream(), video) }
+        }
+        startReader("carlife-video-dog") { videoSupervisor() }
     }
 
     fun stop() {
@@ -1049,24 +1041,6 @@ class CarLifeHuClient(
                 lastFrameAt = android.os.SystemClock.uptimeMillis()
                 reinitCount = 0
                 windowFrames++
-                // 从 SPS 读取实际码流尺寸，不回写 Q4 申请画布。
-                // 只在 I 帧上做（20fps 下很稀疏），开销可忽略。
-                if (length > 32 && (isSpsCandidate(payload) || (streamWidth == 0 && videoFrameCount < 300))) {
-                    val sps = H264Sps.parseAnnexB(payload)?.takeIf { isPlausibleSize(it.first, it.second) }
-                    if (sps != null && (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner)) {
-                        receivedVideoSize = sps
-                    }
-                    if (sps != null && (sps.first != streamWidth || sps.second != streamHeight)) {
-                        val previous = "$streamWidth x $streamHeight"
-                        streamWidth = sps.first
-                        streamHeight = sps.second
-                        log(
-                            "CARLIFE: 码流真实分辨率 ${sps.first}x${sps.second}" +
-                                "（原 $previous，谈好档位 ${videoWidth}x$videoHeight）",
-                        )
-                        onStreamSize(sps.first, sps.second)
-                    }
-                }
                 val now = android.os.SystemClock.uptimeMillis()
                 if (now - windowStart >= VIDEO_FPS_WINDOW_MS) {
                     val fps = windowFrames * 1000.0 / (now - windowStart)
@@ -1080,7 +1054,13 @@ class CarLifeHuClient(
                 }
                 val workStarted = System.nanoTime()
                 phase("source-callback")
-                onVideoFrame(payload, isKeyFrame(payload), sourceTimestampMs)
+                if (owner != null && sockets[CarLifeProtocol.PORT_VIDEO] !== owner) break
+                sourceFrames.inspect(payload) { frame, kind, hasSps ->
+                    if (hasSps || (length > 32 && streamWidth == 0 && videoFrameCount < 300)) {
+                        updateSourceSize(payload, owner)
+                    }
+                    onVideoFrame(frame, kind, sourceTimestampMs)
+                }
                 val done = System.nanoTime()
                 metrics.record(length, length + headerAllocation, done - workStarted, now = done)?.let(log)
                 headerAllocation = 0
@@ -1417,21 +1397,25 @@ class CarLifeHuClient(
             drawUIOutsideSafeArea = drawUIOutsideSafeArea,
         )
 
-    /** AnnexB 首个 NAL：7=SPS / 5=IDR 视为关键帧。 */
-    private fun isKeyFrame(data: ByteArray): Boolean {
-        var index = 0
-        while (index + 4 < data.size) {
-            if (data[index] == 0.toByte() && data[index + 1] == 0.toByte() &&
-                data[index + 2] == 0.toByte() && data[index + 3] == 1.toByte()
-            ) {
-                val type = data[index + 4].toInt() and 0x1F
-                return type == 5 || type == 7
-            }
-            index++
+    enum class FrameKind { IDR, DELTA, METADATA, NO_PICTURE }
+
+    private var sourceFrames = CarLifeVideoFrames()
+    internal val videoConfig: ByteArray? get() = sourceFrames.config
+
+    internal fun updateSourceSize(payload: ByteArray, owner: Socket? = null) {
+        val sps = H264Sps.parseAnnexB(payload)?.takeIf { isPlausibleSize(it.first, it.second) } ?: return
+        if (owner != null && sockets[CarLifeProtocol.PORT_VIDEO] !== owner) return
+        receivedVideoSize = sps
+        if (sps.first != streamWidth || sps.second != streamHeight) {
+            val previous = "$streamWidth x $streamHeight"
+            streamWidth = sps.first
+            streamHeight = sps.second
+            log(
+                "CARLIFE: 码流真实分辨率 ${sps.first}x${sps.second}" +
+                    "（原 $previous，谈好档位 ${videoWidth}x$videoHeight）",
+            )
+            onStreamSize(sps.first, sps.second)
         }
-        // 没有起始码时按裸 NAL 处理
-        val type = data[0].toInt() and 0x1F
-        return type == 5 || type == 7
     }
 
     /** 尺寸合理性校验：拦掉解析出错产生的荒谬值（会让车机建错解码器，直接黑屏）。 */
@@ -1441,26 +1425,6 @@ class CarLifeHuClient(
         return ar in 0.3f..4.0f
     }
 
-    /** 帧内是否含 SPS（NAL type 7），命中才值得跑一次完整解析。 */
-    private fun isSpsCandidate(data: ByteArray): Boolean {
-        var index = 0
-        while (index + 4 < data.size) {
-            if (data[index] == 0.toByte() && data[index + 1] == 0.toByte()) {
-                if (data[index + 2] == 1.toByte()) {
-                    if ((data[index + 3].toInt() and 0x1F) == 7) return true
-                    index += 3
-                    continue
-                }
-                if (data[index + 2] == 0.toByte() && data[index + 3] == 1.toByte()) {
-                    if (index + 4 < data.size && (data[index + 4].toInt() and 0x1F) == 7) return true
-                    index += 4
-                    continue
-                }
-            }
-            index++
-        }
-        return false
-    }
 
     // ---- 音频接收 ----
 

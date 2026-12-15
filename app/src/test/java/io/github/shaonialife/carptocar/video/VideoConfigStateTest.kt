@@ -286,6 +286,19 @@ class VideoConfigStateTest {
             assertEquals(2,out.configs)
         } finally { s.stop() }
     }
+    @Test fun newHuCannotReusePreviousConfigButCanSeedItsOwnForBareIdr() {
+        val out = Output(); val s = sender(out)
+        try {
+            assertTrue(s.submitSourceH264(sps + pps + idr, true))
+            s.onSourceRestart("new HU")
+            assertFalse(s.submitSourceH264(idr, true))
+            assertEquals(1, out.configs)
+            s.seedCsd(sps + pps)
+            assertTrue(s.submitSourceH264(idr, true))
+            assertEquals(2, out.configs)
+        } finally { s.stop() }
+    }
+
     @Test fun sourceRestartStillResendsConfigForIdenticalParameters() {
         val out = Output(); val s = sender(out)
         try {

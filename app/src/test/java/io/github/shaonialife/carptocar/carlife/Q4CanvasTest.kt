@@ -16,7 +16,7 @@ class Q4CanvasTest {
     fun sourceSpsCanDifferFromTheRequestedCanvas() {
         val hu = CarLifeHuClient(log = {}, onVideoFrame = { _, _, _ -> })
         // Baseline 1280×720，后接 PPS 起始码。
-        hu.seedSps(byteArrayOf(0, 0, 0, 1, 0x67, 66, 0, 31, -12, 2, -128, 45, -56, 0, 0, 0, 1, 0x68))
+        hu.updateSourceSize(byteArrayOf(0, 0, 0, 1, 0x67, 66, 0, 31, -12, 2, -128, 45, -56, 0, 0, 0, 1, 0x68))
         assertTrue(hu.videoSizeConfirmed)
         assertEquals(1280 to 720, hu.videoSize)
         assertEquals(1412 to 654, Q4HeadUnit.canvas)

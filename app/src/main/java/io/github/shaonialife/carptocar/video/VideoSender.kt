@@ -218,13 +218,7 @@ class VideoSender(
     private var idleSourceGeneration: Long? = null
     private var newerSourcePicture = false
 
-    /**
-     * 最近一次成功发出的 csd（SPS/PPS NAL，含 NAL 头、不含起始码）。
-     *
-     * CarLife 换一轮会话后，新编码器**未必**在首个 IDR 里带 SPS/PPS；此时若手上没有
-     * 缓存就发不出 VideoConfig，`configSent` 永远 false → 每一帧都被丢弃。
-     * 缓存它就能在源重启后立刻用旧参数重发 config 兜底（新 SPS 到达时再覆盖）。
-     */
+    /** 同一源的 SPS/PPS。换屏可预置，切换 CarLife 连接后由新源提供。 */
     @Volatile
     private var cachedCsd: List<NalSlice>? = null
 
@@ -663,6 +657,7 @@ class VideoSender(
         synchronized(submissionLock) {
             if (!running.get() || !q4Handover.isSourceCurrent(retiredGeneration)) return
             configSent = false
+            cachedCsd = null
             q4Handover.arm("source-restart")
             beginAwaitingKeyFrame()
         // 不在这里清 lastIdrNals：源重启到新源出首帧之间可能有几秒空窗，
@@ -833,7 +828,7 @@ class VideoSender(
                 if (hasSps) {
                     if (!sendConfigFromNals(nalUnits, output, "当期帧自带SPS", cacheForSource = sourceFrame)) return false
                 } else {
-                    // 新源的首个 IDR 没带 SPS/PPS：用上一轮缓存的 csd 兜底重发。
+                    // IDR 没带 SPS/PPS 时只使用当前源缓存。
                     // 没这层兜底就是「configSent 永远 false → 每帧丢弃 → 永久黑屏」。
                     val csd = cachedCsd
                     if (csd != null) {

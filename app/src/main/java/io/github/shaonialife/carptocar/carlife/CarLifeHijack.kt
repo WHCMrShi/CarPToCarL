@@ -304,17 +304,6 @@ object CarLifeHijack {
     private var gopBytes = 0
     private val gopLock = Any()
 
-    /**
-     * 最近一次见到的 SPS+PPS（含起始码）。
-     *
-     * CarLife 引擎**只在编码器刚初始化时**的那一个 IDR 里带 SPS/PPS，之后的周期性 IDR
-     * （码率自适应会频繁插入）只有裸 IDR 片。若会话恰好在「带 SPS 的那帧」已经滚出缓存
-     * 之后才建立，`VideoSender` 的 configSent 会永远为 false → **每一帧都被丢弃**，
-     * 表现为「车机连上了但永久黑屏」（2026-10-24 实机复现：已补 8 帧 / 实际推送 0）。
-     * 所以这里把 SPS/PPS 单独留存，遇到裸 IDR 时临时补回去。
-     */
-    @Volatile
-    private var spsPps: ByteArray? = null
 
     /** 已收到过至少一帧（用于 UI 判断「可以连车机了」）。 */
     @Volatile
@@ -519,8 +508,7 @@ object CarLifeHijack {
      * 4580 的 HMI 在屏幕流 SETUP 之后只等很短时间就要画面，这个空窗可能就是
      * 「连上、有声、全黑」的原因。
      *
-     * 所以默认改成：缓存 GOP 的首帧**自带 SPS** 时立即回放（SPS 与参考帧同代，不存在
-     * 「旧 SPS + 新参考帧」的混搭）；不带 SPS 才退回旧行为等当期 IDR。
+     * 默认只回放当前 HU 以完整 SPS/PPS 和 IDR 起头的 GOP。
      * 开关见 [io.github.shaonialife.carptocar.video.FirstFramePolicy]（可一键回退）。
      */
     @Synchronized
@@ -548,8 +536,8 @@ object CarLifeHijack {
             gopBytes = 0
             snapshot
         }
-        // 缓存 SPS/PPS 只作兜底：当期/回放帧自带 SPS 会覆盖它。
-        spsPps?.let { videoSender.seedCsd(it) }
+        // 同一 HU 换屏时可以预置参数。新 HU 不继承旧源的编码配置。
+        attachSource?.videoConfig?.let { videoSender.seedCsd(it) }
         // attach 期间暂存进 GOP 的帧属于上一轮时间基准，一律丢弃（不回放）。
         val late = synchronized(gopLock) {
             val snapshot = gop.toList()
@@ -560,17 +548,17 @@ object CarLifeHijack {
             snapshot
         }
         val firstPending = pending.firstOrNull()
+        val sameSource = attachIdentity != null && cachedIdentity === attachIdentity && attachSource?.isRunning == true
         val replay = FirstFramePolicy.shouldReplay(
-            policyEnabled = FirstFramePolicy.useCachedGop,
-            firstFrameIsKey = firstPending?.second == true,
-            firstFrameHasSps = firstPending?.let { hasSpsNal(it.first) } == true,
+            firstFrameIsConfiguredIdr = firstPending?.second == true,
+            sameSource = sameSource,
         )
-        runCatching { log("PATH-DIAG: videoAttach cachedFrames=${pending.size} cachedBytes=${pending.sumOf { it.first.size.toLong() }} lateFrames=${late.size} replay=$replay firstKey=${firstPending?.second} firstSps=${firstPending?.let { hasSpsNal(it.first) }} lastSourceAgeMs=${if (observedSourceAt > 0) android.os.SystemClock.uptimeMillis() - observedSourceAt else null} cachedGopAgeMs=${if (cachedOriginAt > 0) android.os.SystemClock.uptimeMillis() - cachedOriginAt else null}") }
+        runCatching { log("PATH-DIAG: videoAttach cachedFrames=${pending.size} cachedBytes=${pending.sumOf { it.first.size.toLong() }} lateFrames=${late.size} replay=$replay configuredIdr=${firstPending?.second} sameSource=$sameSource lastSourceAgeMs=${if (observedSourceAt > 0) android.os.SystemClock.uptimeMillis() - observedSourceAt else null} cachedGopAgeMs=${if (cachedOriginAt > 0) android.os.SystemClock.uptimeMillis() - cachedOriginAt else null}") }
         var cachedDelivered = 0
         if (!replay && !recoveringScreen) videoSender.armSourceHandover("attach-without-cached-idr")
         if (replay) {
             log(
-                "CARLIFE: 回放缓存 ${pending.size} 帧立即起播（首帧自带 SPS，" +
+                "CARLIFE: 回放缓存 ${pending.size} 帧立即起播（首帧为同源 SPS/PPS + IDR，" +
                     "策略=${FirstFramePolicy.describe()}；丢弃 attach 期间 ${late.size} 帧）",
             )
             var pushed = 0
@@ -591,8 +579,8 @@ object CarLifeHijack {
                     when {
                         !FirstFramePolicy.useCachedGop -> "策略=等当期 IDR（可用偏好回退到立即起播）"
                         firstPending == null -> "缓存里没有帧，等引擎当期 IDR"
-                        firstPending.second != true -> "缓存首帧不是关键帧，等当期 IDR 更安全"
-                        else -> "缓存首帧不是自带 SPS 的关键帧，等当期 IDR 更安全"
+                        !sameSource -> "缓存已换源，等当前源 IDR"
+                        else -> "缓存缺少带完整参数的 IDR"
                     },
             )
         }
@@ -636,28 +624,6 @@ object CarLifeHijack {
         runCatching { log("PATH-DIAG: videoAttach event=END durationMs=${android.os.SystemClock.uptimeMillis() - attachAt} senderRunning=${videoSender.isRunning}; write success is not display confirmation") }
     }
 
-    /**
-     * 帧数据里有没有 SPS（NAL 类型 7）。
-     *
-     * 只用来判断「缓存 IDR 是否自带 SPS」——带就说明它和后面的 P 帧同属一代编码器，
-     * 回放不会出现「旧 csd + 新参考帧」的混搭。
-     */
-    private fun hasSpsNal(data: ByteArray): Boolean {
-        var index = 0
-        while (index + 3 < data.size) {
-            val startCode =
-                data[index] == 0.toByte() &&
-                    data[index + 1] == 0.toByte() &&
-                    data[index + 2] == 1.toByte()
-            if (startCode) {
-                if ((data[index + 3].toInt() and 0x1F) == 7) return true
-                index += 3
-            } else {
-                index++
-            }
-        }
-        return false
-    }
 
     /** 接屏 3 秒或换源 4 秒后，仅同一源有新输入却零送达时补请求关键帧。 */
     private fun startFirstFrameWatchdog(
@@ -771,10 +737,12 @@ object CarLifeHijack {
                 // routeAudio → sink.write → feedPcm 返回前已消费或复制；GOP 视频仍独立持有数组。
                 borrowPcmInput = true,
                 log = { line -> logSink?.invoke(line) },
-                onVideoFrame = { data, key, ts -> if (!scope.isClosed) {
-                    zeroFrameRecovery.reset()
-                    onFrame(data, key, ts, sourceIdentity)
-                } },
+                onVideoFrame = { data, kind, ts ->
+                    if (!scope.isClosed && activeSourceIdentity === sourceIdentity) {
+                        zeroFrameRecovery.reset()
+                        onFrame(data, kind, ts, sourceIdentity)
+                    }
+                },
                 requestZeroFrameRecovery = { idle, hasFrame, retries ->
                     !scope.isClosed && running.get() && zeroFrameRecovery.acquire(idle, hasFrame, retries, sender != null)
                 },
@@ -855,18 +823,13 @@ object CarLifeHijack {
             }
             if (adopted) {
                 announcedWait = false
-                // 源的 SPS 可能早于会话接入。补齐视频尺寸观测，触摸仍走视图坐标系。
-                spsPps?.let { hu.seedSps(it) }
-                // CarPlay 会话仍在、CarLife 换了一轮（引擎掉线重连 / 用户重开「无线连接」）：
-                // 车机手里的 avcC 与参考帧都是上一轮的，必须让视频层重发 VideoConfig、
-                // 并等到新 IDR 再送帧，否则「CarPlay 不掉、CarLife 重连后永久没画面」
-                // （2026-10-25 用户实测）。首次劫持时 sender 还是 null，这里是空操作。
                 sender?.let { target ->
                     val received = frameSeq
                     val delivered = framesDelivered
                     target.onSourceRestart("CarLife 会话重建（引擎重连）")
                     startFirstFrameWatchdog(target, hu, 4_000L, received, delivered)
                 }
+                hu.startVideoReaders()
                 logSink?.invoke("CARLIFE: 劫持成功，已接管本机 CarLife 码流（等待连接车机）")
             } else if (!scope.isClosed && hu.controlConnected) {
                 logSink?.invoke("CARLIFE: 握手失败，1500ms 后重试（确认 CarLife 停在「正在连接」）")
@@ -956,10 +919,11 @@ object CarLifeHijack {
     /** 一节视频帧：有会话就直通，没有就缓存（从关键帧开始）。 */
     private fun onFrame(
         data: ByteArray,
-        keyFrame: Boolean,
+        kind: CarLifeHuClient.FrameKind,
         sourceTimestampMs: Long,
         sourceIdentity: CarLifeSourceEvidence,
     ) {
+        val keyFrame = kind == CarLifeHuClient.FrameKind.IDR
         recvWindowFrames++
         recvWindowBytes += data.size
         if (keyFrame) recvWindowKeys++
@@ -979,11 +943,11 @@ object CarLifeHijack {
             // 排查编码器被配置搞挂时，这是唯一的直接证据。
             logSink?.invoke("CARLIFE: ✓ 收到 CarLife 首帧（${data.size}B，keyFrame=$keyFrame）")
         }
-        rememberSpsPps(data)
-        val frame = ensureSpsPps(data)
+        if (kind == CarLifeHuClient.FrameKind.METADATA) return
         val target = sender
         if (target != null) {
-            target.enqueueSourceH264(frame, sourceTimestampMs) { size ->
+            if (kind == CarLifeHuClient.FrameKind.NO_PICTURE) return
+            target.enqueueSourceH264(data, sourceTimestampMs) { size ->
                 if (sender === target && running.get()) {
                     noteDelivered(size)
                 }
@@ -991,92 +955,21 @@ object CarLifeHijack {
             return
         }
         synchronized(gopLock) {
-            if (keyFrame) {
+            // 只保留从完整 IDR 起连续可用的部分。丢掉开头后，剩余 P 帧没有回放价值。
+            if (keyFrame || kind == CarLifeHuClient.FrameKind.NO_PICTURE || gopSourceIdentity !== sourceIdentity ||
+                gop.size >= MAX_GOP_FRAMES || gopBytes + data.size > MAX_GOP_BYTES) {
                 gop.clear()
                 gopOriginAt = 0L
                 gopSourceIdentity = null
                 gopBytes = 0
-            } else if (gop.isEmpty()) {
-                return // 没有关键帧打头，非关键帧单独送过去也解不出画面
             }
-            if (keyFrame) {
+            if (keyFrame && data.size <= MAX_GOP_BYTES) {
                 gopOriginAt = now
                 gopSourceIdentity = sourceIdentity
-            } else if (gopSourceIdentity !== sourceIdentity) gopSourceIdentity = null
-            gop.addLast(frame to keyFrame)
-            gopBytes += frame.size
-            while (gop.size > MAX_GOP_FRAMES || gopBytes > MAX_GOP_BYTES) {
-                val removed = gop.removeFirstOrNull() ?: break
-                gopBytes -= removed.first.size
-                if (removed.second) { gopOriginAt = 0L; gopSourceIdentity = null }
-            }
+            } else if (gop.isEmpty()) return
+            gop.addLast(data to keyFrame)
+            gopBytes += data.size
         }
-    }
-
-    /** AnnexB 起始码长度（3 或 4），非起始码返回 0。 */
-    private fun startCodeLen(
-        data: ByteArray,
-        index: Int,
-    ): Int =
-        when {
-            index + 4 <= data.size && data[index] == 0.toByte() && data[index + 1] == 0.toByte() &&
-                data[index + 2] == 0.toByte() && data[index + 3] == 1.toByte() -> 4
-            index + 3 <= data.size && data[index] == 0.toByte() && data[index + 1] == 0.toByte() &&
-                data[index + 2] == 1.toByte() -> 3
-            else -> 0
-        }
-
-    /**
-     * 从帧里摘出 SPS(7)+PPS(8) 留存。CarLife 只在编码器初始化后的第一个 IDR 里带它们，
-     * 之后周期性 IDR 是裸片——必须自己记住。
-     */
-    private fun rememberSpsPps(data: ByteArray) {
-        val headPrefix = startCodeLen(data, 0)
-        if (headPrefix == 0) return
-        val headType = data[headPrefix].toInt() and 0x1F
-        // 快路径：普通 P 帧（类型 1）不可能带 SPS，直接跳过整帧扫描。
-        val couldCarrySps = headType == 7 || headType == 9 || (spsPps == null && headType == 5)
-        if (!couldCarrySps) return
-        var spsAt = -1
-        var ppsEnd = -1
-        var index = 0
-        while (index < data.size) {
-            val prefix = startCodeLen(data, index)
-            if (prefix == 0) {
-                index++
-                continue
-            }
-            val nalStart = index
-            val bodyStart = index + prefix
-            if (bodyStart >= data.size) break
-            val type = data[bodyStart].toInt() and 0x1F
-            var next = bodyStart + 1
-            while (next < data.size && startCodeLen(data, next) == 0) next++
-            if (type == 7 && spsAt < 0) spsAt = nalStart
-            if (type == 8) ppsEnd = next
-            index = next
-        }
-        if (spsAt < 0 || ppsEnd <= spsAt) return
-        val snapshot = data.copyOfRange(spsAt, ppsEnd)
-        if (snapshot.size > 4) spsPps = snapshot
-    }
-
-    /**
-     * 关键帧若是裸 IDR（不含 SPS），把留存的 SPS/PPS 补到前面，保证 `VideoSender`
-     * 能发出 VideoConfig；否则 configSent 永远为 false，每一帧都会被静默丢弃。
-     */
-    private fun ensureSpsPps(data: ByteArray): ByteArray {
-        if (data.size < 5) return data
-        val prefix = startCodeLen(data, 0)
-        if (prefix == 0) return data
-        val type = data[prefix].toInt() and 0x1F
-        if (type == 7) return data // 自带 SPS
-        if (type != 5) return data // 只有 IDR 才需要补
-        val csd = spsPps ?: return data
-        val merged = ByteArray(csd.size + data.size)
-        System.arraycopy(csd, 0, merged, 0, csd.size)
-        System.arraycopy(data, 0, merged, csd.size, data.size)
-        return merged
     }
 
     /**
