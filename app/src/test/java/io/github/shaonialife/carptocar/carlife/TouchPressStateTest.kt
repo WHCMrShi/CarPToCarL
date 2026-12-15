@@ -39,6 +39,19 @@ class TouchPressStateTest {
         assertEquals(TouchPressState.Change.DOWN, state.accept(true))
     }
 
+    @Test fun retiredHoldEndsAtRealReleaseOrReaderReplacement() {
+        val state = TouchPressState()
+        assertEquals(TouchPressState.Change.DOWN, state.accept(true))
+        state.retireGesture()
+        state.retireGesture()
+        assertEquals(TouchPressState.Change.IDLE, state.accept(true))
+        state.newSession()
+        assertEquals(TouchPressState.Change.DOWN, state.accept(true))
+        assertEquals(TouchPressState.Change.UP, state.accept(false))
+        state.retireGesture()
+        assertEquals(TouchPressState.Change.DOWN, state.accept(true))
+    }
+
     @Test fun screenReplacementReleasesGestureButRetainsEventReaderUntilControlEnds() {
         fun screen() = VideoSender("127.0.0.1", 5000, StreamFrameCipher.ChaCha(ByteArray(32)), 1412, 654, log = {})
         val state = CarLifeHijack::class.java.getDeclaredField("touchState")
@@ -53,6 +66,8 @@ class TouchPressStateTest {
             assertFalse(state.pressed)
             CarLifeHijack.bindProjection(next)
             assertTrue(state.isCurrent(reader))
+            repeat(3) { assertEquals(TouchPressState.Change.IDLE, state.accept(true)) }
+            assertEquals(TouchPressState.Change.IDLE, state.accept(false))
             assertEquals(TouchPressState.Change.DOWN, state.accept(true))
             CarLifeHijack.detach(old, retainingControl = true)
             assertTrue(state.pressed)

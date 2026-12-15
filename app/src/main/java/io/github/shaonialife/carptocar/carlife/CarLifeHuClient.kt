@@ -607,8 +607,7 @@ class CarLifeHuClient(
     internal fun startTouchForwarding(output: OutputStream) {
         touchForwarder = TouchForwarder(
             output,
-            onWrite = { sentTouchCount++ },
-            onStats = log,
+            log = log,
             reconnect = ::reconnectTouch,
             onFailure = { error ->
                 val wasRunning = running.get()
@@ -616,7 +615,7 @@ class CarLifeHuClient(
                 stop()
                 if (wasRunning) log("CARLIFE: 触摸通道写入失败，已停止本轮连接，等待重新接管 - ${error.message}")
             },
-            onOverflow = { log("CARLIFE: 触摸边界队列已满——收尾已发送手势，等待物理抬起后恢复") },
+            onOverflow = { log("CARLIFE: 触摸边界队列已满，已清除积压并收尾已发送手势") },
         ).also { it.start() }
     }
 
@@ -624,10 +623,6 @@ class CarLifeHuClient(
         touchForwarder?.enqueue(serviceType, x, y, action)
     }
 
-    /** 已下发的触摸报文条数（诊断：确认车机事件真的写进了通道）。 */
-    @Volatile
-    var sentTouchCount = 0
-        private set
 
     // ---- 握手 ----
 

@@ -1,6 +1,5 @@
 package io.github.shaonialife.carptocar.carlife
 
-import io.github.shaonialife.carptocar.util.PipelineWindow
 import java.io.OutputStream
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -8,20 +7,19 @@ import kotlin.concurrent.withLock
 /** 有界、单消费者触摸发送。队列和输出流属于同一连接，stop 后不再接受事件。 */
 internal class TouchForwarder(
     private var output: OutputStream,
-    private val onWrite: () -> Unit = {},
     private val onFailure: (Exception) -> Unit = {},
     private val onOverflow: () -> Unit = {},
-    private val onStats: (String) -> Unit = {},
+    private val log: (String) -> Unit = {},
     private val reconnect: (() -> OutputStream?)? = null,
 ) {
     private val lock = ReentrantLock()
     private val ready = lock.newCondition()
     private val entries = IntArray(CAPACITY * 4)
-    private val queuedAt = LongArray(CAPACITY)
     private var head = 0
     private var size = 0
     private var stopped = false
-    private var resetting = false
+    private enum class Reset { RETIRE, OVERFLOW }
+    private var pendingReset: Reset? = null
     private var dropping = false
     private var freshDownRequired = false
     private var worker: Thread? = null
@@ -51,7 +49,7 @@ internal class TouchForwarder(
         lock.withLock {
             if (stopped) return
             size = 0
-            resetting = true
+            if (pendingReset == null) pendingReset = Reset.RETIRE
             dropping = false
             ready.signal()
         }
@@ -68,7 +66,6 @@ internal class TouchForwarder(
         y: Int,
         action: Int = -1,
     ) {
-        var overflow = false
         lock.withLock {
             if (stopped) return
             if (freshDownRequired) {
@@ -92,7 +89,6 @@ internal class TouchForwarder(
                 if (entries[last] == service && entries[last + 3] == action) {
                     entries[last + 1] = px
                     entries[last + 2] = py
-                    queuedAt[last / 4] = System.nanoTime()
                     return
                 }
             }
@@ -110,24 +106,20 @@ internal class TouchForwarder(
                         val from = index(i + 1)
                         val to = index(i)
                         for (j in 0..3) entries[to + j] = entries[from + j]
-                        queuedAt[to / 4] = queuedAt[from / 4]
                     }
                     size--
                 } else {
                     // 边界事件也积满：不能只丢 UP。清除尚未发送的手势，由 worker
                     // 收尾实际已写出的触点；等物理 UP 后才接受下一笔，保持有界且不堵读线程。
                     size = 0
-                    resetting = true
+                    pendingReset = Reset.OVERFLOW
                     dropping = !terminal
                     ready.signal()
-                    overflow = true
+                    return
                 }
             }
-            if (!overflow) {
-                append(service, px, py, action)
-            }
+            append(service, px, py, action)
         }
-        if (overflow) onOverflow()
     }
 
     private fun index(offset: Int) = ((head + offset) % CAPACITY) * 4
@@ -138,15 +130,12 @@ internal class TouchForwarder(
         entries[at + 1] = x
         entries[at + 2] = y
         entries[at + 3] = action
-        queuedAt[at / 4] = System.nanoTime()
         ready.signal()
     }
 
     private fun run() {
         val event = IntArray(4)
         val encoder = TouchFrameEncoder()
-        val metrics = PipelineWindow("CarLife-touch-write")
-        var eventQueuedAt = 0L
         var pressed = false
         var second = false
         var compound = false
@@ -160,36 +149,30 @@ internal class TouchForwarder(
             px: Int,
             py: Int,
             action: Int = -1,
-            queueNs: Long = 0L,
         ) {
-            val started = System.nanoTime()
             val length = encoder.encode(service, px, py, action)
             output.write(encoder.bytes, 0, length)
             output.flush()
-            onWrite()
-            val done = System.nanoTime()
-            metrics.record(length, 0, done - started, queueNs, done)?.let(onStats)
         }
         try {
             while (true) {
               try {
                 val reset =
                     lock.withLock {
-                        while (!stopped && !resetting && size == 0) ready.await()
+                        while (!stopped && pendingReset == null && size == 0) ready.await()
                         if (stopped) return
-                        if (resetting) {
-                            resetting = false
-                            true
+                        val pending = pendingReset
+                        if (pending != null) {
+                            pendingReset = null
                         } else {
                             val at = index(0)
                             for (i in 0..3) event[i] = entries[at + i]
-                            eventQueuedAt = queuedAt[at / 4]
                             head = (head + 1) % CAPACITY
                             size--
-                            false
                         }
+                        pending
                     }
-                if (reset) {
+                if (reset != null) {
                     if (pressed) {
                         if (compound && second) {
                             write(
@@ -209,6 +192,8 @@ internal class TouchForwarder(
                     pressed = false
                     second = false
                     compound = false
+                    // 入队方可能正持有触摸状态锁。过载通知由写线程在收尾后发出。
+                    if (reset == Reset.OVERFLOW) onOverflow()
                     continue
                 }
                 val service = event[0]
@@ -219,14 +204,14 @@ internal class TouchForwarder(
                         output.write(frame)
                         output.flush()
                     } catch (error: java.io.IOException) {
-                        onStats("CARLIFE: 硬键 0x${keycode.toString(16)} 9340 本地写入失败 ${error.javaClass.simpleName}")
+                        log("CARLIFE: 硬键 0x${keycode.toString(16)} 9340 本地写入失败 ${error.javaClass.simpleName}")
                         throw error
                     }
-                    onStats("CARLIFE: 硬键 0x${keycode.toString(16)} 9340 本地写入完成")
+                    log("CARLIFE: 硬键 0x${keycode.toString(16)} 9340 本地写入完成")
                     continue
                 }
                 val action = event[3]
-                write(service, event[1], event[2], action, System.nanoTime() - eventQueuedAt)
+                write(service, event[1], event[2], action)
                 if (service == CarLifeProtocol.TOUCH_ACTION) {
                     compound = true
                     when (action and 255) {
@@ -269,10 +254,13 @@ internal class TouchForwarder(
                 // A failed cancellation escapes this catch and escalates to owner recovery.
                 write(CarLifeProtocol.TOUCH_ACTION, 0, 0, CarLifeProtocol.TouchAction.CANCEL)
                 lock.withLock {
-                    size = 0; resetting = false; dropping = false; freshDownRequired = true
+                    size = 0
+                    pendingReset = null
+                    dropping = false
+                    freshDownRequired = true
                 }
                 pressed = false; second = false; compound = false
-                onStats("TOUCH-RECOVERY: local=ready oldGesture=cancelled queued=dropped next=fresh-down")
+                log("TOUCH-RECOVERY: local=ready oldGesture=cancelled queued=dropped next=fresh-down")
               }
             }
         } catch (error: InterruptedException) {

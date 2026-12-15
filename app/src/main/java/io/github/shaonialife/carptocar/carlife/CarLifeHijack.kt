@@ -142,7 +142,10 @@ object CarLifeHijack {
     @Volatile
     private var client: CarLifeHuClient? = null
         set(value) {
-            field = value
+            synchronized(touchLock) {
+                resetTouchStateLocked()
+                field = value
+            }
             onNavigationChanged()
         }
 
@@ -241,15 +244,12 @@ object CarLifeHijack {
     @Volatile
     private var logSink: ((String) -> Unit)? = null
 
-    /** 会话的触摸坐标系，独立于 98311 申请尺寸和源 SPS 的实际编码尺寸。 */
-    @Volatile
-    private var viewW = 0
-
-    @Volatile
-    private var viewH = 0
-
-    /** 触摸按下状态（HID 只给 down 布尔，需要自己合成 DOWN/MOVE/UP）。 */
+    // 生命周期操作按 this → touchLock → 发送队列加锁；输入不取 this，不等待 attach 回放。
+    // touchLock 内仅更新手势、客户端及视图尺寸，或把指令交给队列。写出与回调在锁外。
+    private val touchLock = Any()
     private val touchState = TouchPressState()
+    private var viewW = 0
+    private var viewH = 0
 
     // ---- 双指（HID 槽 1）----
     //
@@ -266,14 +266,8 @@ object CarLifeHijack {
     private var slot1X = 0
     private var slot1Y = 0
 
-    /** 本次手势是否已切换到复合动作通道（从第二根手指按下的那一刻起，直到整笔结束）。 */
-    @Volatile
+    /** 切到复合动作后，即使第二指先抬起也保留到整笔结束。 */
     private var multiActive = false
-
-    /** 本次双指手势内已发出的 MOVE 条数（日志节流 + 摘要用）。 */
-    private var multiMoves = 0
-
-    private var touchCount = 0
 
     /** 按下点（视频坐标），用于短促点击的坐标回吸。 */
     private var downX = 0
@@ -282,15 +276,6 @@ object CarLifeHijack {
     /** 本次按下的起始时刻（点击判定用）。 */
     private var tapStartedAt = 0L
 
-    /** 本次手势内已发送的 MOVE 条数（手势日志用）。 */
-    private var gestureMoves = 0
-
-    /** 本次手势起始时刻（手势日志用）。 */
-    private var gestureStartAt = 0L
-
-    /** 观测到的上报坐标最大值，用于发现「上报域 ≠ 视图域」。 */
-    private var observedMaxX = 0
-    private var observedMaxY = 0
 
     /** 未开启音频通道时被丢弃的 PCM 累计字节（限频提示）。 */
     private var audioDroppedBytes = 0L
@@ -400,14 +385,6 @@ object CarLifeHijack {
     val videoSize: Pair<Int, Int>
         get() = client?.negotiatedSize ?: (1280 to 720)
 
-    /**
-     * 码流真实分辨率（SPS），**仅用于诊断与画面比例判断，不参与触摸映射**。
-     *
-     * v0.2.15 曾用它当触摸基准，是错的：引擎 `getTouchXOffset()` 的输入域是车机容器坐标，
-     * 换算在引擎侧完成，我们再按码流缩一次就是二次缩放。v0.2.17 起触摸坐标原样透传。
-     */
-    val touchVideoSize: Pair<Int, Int>
-        get() = client?.videoSize ?: (1280 to 720)
 
     /**
      * 码流**实际**分辨率（SPS 解析值）；还没解析到 SPS 时返回 null。
@@ -454,10 +431,6 @@ object CarLifeHijack {
         val app = context.applicationContext
         val (canvasWidth, canvasHeight) = Q4HeadUnit.canvas
         log("CARLIFE: Q4 固定申请画布 $canvasWidth×$canvasHeight（含重连）")
-        resetTouchState()
-        touchCount = 0
-        observedMaxX = 0
-        observedMaxY = 0
         hasVideo = false
         lastSourceFrameAt = 0L
         stallSince = 0L
@@ -658,8 +631,10 @@ object CarLifeHijack {
             if (owner != null && !projectionOwner.end(owner)) return
             if (owner == null) projectionOwner.clear()
         }
-        releaseTouch()
-        if (!retainingControl) touchState.newSession()
+        synchronized(touchLock) {
+            releaseTouchLocked()
+            if (!retainingControl) touchState.newSession()
+        }
         sender = null
         hasDeliveredVideo = false
         deliverWindowFrames = 0
@@ -673,7 +648,7 @@ object CarLifeHijack {
     fun stop() {
         projectionOwner.clear()
         startupPrewarmAllowed = false
-        running.set(false)
+        synchronized(touchLock) { running.set(false) }
         warmScope.close()
         launchGate = CarLifeLaunchGate()
         artworkRepository = null
@@ -689,7 +664,6 @@ object CarLifeHijack {
         activeSourceIdentity = null
         audioSink?.stop()
         audioSink = null
-        resetTouchState()
         worker?.interrupt()
         worker = null
         logSink = null
@@ -815,7 +789,6 @@ object CarLifeHijack {
                 }
                 if (!connected || !hu.isRunning) false
                 else {
-                    resetTouchState()
                     client = hu
                     activeSourceIdentity = sourceIdentity
                     true
@@ -855,7 +828,6 @@ object CarLifeHijack {
                     }
                     client = null
                     activeSourceIdentity = null
-                    resetTouchState()
                 }
             }
             sink.stop()
@@ -1021,7 +993,7 @@ object CarLifeHijack {
     fun setViewSize(
         width: Int,
         height: Int,
-    ) {
+    ) = synchronized(touchLock) {
         viewW = width
         viewH = height
     }
@@ -1081,9 +1053,9 @@ object CarLifeHijack {
 
     /** 事件连接独占的触摸代次；旧 reader 即使晚到也不得操作下一轮手势。 */
     @Synchronized
-    fun beginTouchInput(): Long {
-        releaseTouch()
-        return touchState.newSession()
+    fun beginTouchInput(): Long = synchronized(touchLock) {
+        releaseTouchLocked()
+        touchState.newSession()
     }
 
     /**
@@ -1101,87 +1073,51 @@ object CarLifeHijack {
     fun handleTouch(slot: Int, x: Int, y: Int, down: Boolean): Boolean =
         handleTouch(slot, x, y, down, 0L)
 
-    @Synchronized
     fun handleTouch(
         slot: Int,
         x: Int,
         y: Int,
         down: Boolean,
         generation: Long,
-    ): Boolean {
+    ): Boolean = synchronized(touchLock) {
         if (generation != 0L && !touchState.isCurrent(generation)) return true
-        if (!isActive) return false
-        // HID 触摸报文最多两槽（TouchReports.SLOTS）；再多的槽位直接吞掉，避免漏到注入路径
-        if (slot < 0 || slot > 1) return true
-        val hu = client ?: return true
-        if (viewW <= 0 || viewH <= 0) return true
+        val hu = client
+        if (!running.get() || hu == null || !hu.isRunning) {
+            // 旧客户端可能刚停下，也可能已清空。即使没有可写通道，仍要接收本代主指释放。
+            if (slot == 0 && !down) touchState.reset()
+            return false
+        }
+        if (slot !in 0..1 || viewW <= 0 || viewH <= 0) return true
 
-        val now = android.os.SystemClock.uptimeMillis()
         val tx = x.coerceIn(0, viewW - 1)
         val ty = y.coerceIn(0, viewH - 1)
-        if (x > observedMaxX) observedMaxX = x
-        if (y > observedMaxY) observedMaxY = y
-
-        // 槽 1 单独处理：它只会让整笔手势切换到复合动作通道，不参与单点状态机。
         if (slot == 1) {
-            onSecondPointer(hu, tx, ty, down, x, y)
+            onSecondPointer(hu, tx, ty, down)
             return true
         }
 
-        // 持续按下是同一手势，不能用报告间隔猜测丢失 UP。
+        // 连续按住即同一手势。只在点击边界读单调时钟，不对 MOVE 限频或按间隔补 UP。
         when (touchState.accept(down)) {
             TouchPressState.Change.DOWN -> {
-                gestureStartAt = now
-                gestureMoves = 0
                 downX = tx
                 downY = ty
-                tapStartedAt = now
+                tapStartedAt = System.nanoTime() / 1_000_000L
                 hu.touchDown(tx, ty)
-                logSink?.invoke(
-                    "CARLIFE: 触控 ↓ ($x,$y)→($tx,$ty)（视图 ${viewW}x$viewH）",
-                )
             }
-
             TouchPressState.Change.MOVE -> {
-                // 不做本地节流：引擎 dispatchTouchEvent 自带 10ms 限频，
-                // 本地再丢一次只会让拖拽变成「跳跃采样」。发送队列已按
-                // 「MOVE 只留最新」合并，不会积压。
-                gestureMoves++
-                if (multiActive) {
-                    // 双指手势已切换到复合动作通道，第一根手指的移动也得走同一条通道，
-                    // 否则引擎会在两条通道上各维护一套指针状态（实测会互相覆盖）。
-                    multiMoves++
-                    hu.touchAction(CarLifeProtocol.TouchAction.MOVE, tx, ty)
-                } else {
-                    hu.touchMove(tx, ty)
-                }
+                if (multiActive) hu.touchAction(CarLifeProtocol.TouchAction.MOVE, tx, ty)
+                else hu.touchMove(tx, ty)
             }
-
             TouchPressState.Change.UP -> {
-                // 短促且几乎没有位移 = 点击：用按下点收尾，避免车机端把轻微抖动
-                // 当拖动、或把抬起坐标算到相邻控件上。双指手势不算点击。
                 val isTap = !multiActive &&
-                    now - tapStartedAt <= TAP_MAX_MS &&
                     kotlin.math.abs(tx - downX) <= TAP_MAX_DRIFT_PX &&
-                    kotlin.math.abs(ty - downY) <= TAP_MAX_DRIFT_PX
-                finishGesture(
-                    hu,
-                    if (isTap) downX else tx,
-                    if (isTap) downY else ty,
-                    now,
-                )
+                    kotlin.math.abs(ty - downY) <= TAP_MAX_DRIFT_PX &&
+                    System.nanoTime() / 1_000_000L - tapStartedAt <= TAP_MAX_MS
+                finishGesture(hu, if (isTap) downX else tx, if (isTap) downY else ty)
             }
-
-            else -> return true
+            TouchPressState.Change.IDLE -> Unit
         }
-        touchCount++
-        if (touchCount % 200 == 0) {
-            logSink?.invoke(
-                "CARLIFE: 触控累计 $touchCount 条（已写入通道 ${hu.sentTouchCount} 条，" +
-                    "坐标观测上限 ${observedMaxX}x${observedMaxY}，视图 ${viewW}x$viewH）",
-            )
-        }
-        return true
+        true
     }
 
     /**
@@ -1196,8 +1132,6 @@ object CarLifeHijack {
         tx: Int,
         ty: Int,
         down: Boolean,
-        rawX: Int,
-        rawY: Int,
     ) {
         val act = CarLifeProtocol.TouchAction
         if (!down) {
@@ -1205,92 +1139,49 @@ object CarLifeHijack {
             slot1Down = false
             if (multiActive && touchState.pressed) {
                 hu.touchAction(act.withPointer(act.POINTER_UP, 1), slot1X, slot1Y)
-                logSink?.invoke("CARLIFE: 多指 ↑2 ($slot1X,$slot1Y) → POINTER_UP（手指 1）")
             }
             return
         }
-        // 第一根手指还没按下就来了槽 1：多半是车机把占位槽报成按下，忽略
         if (!touchState.pressed) return
         if (!slot1Down) {
             slot1Down = true
             slot1X = tx
             slot1Y = ty
-            if (!multiActive) {
-                multiActive = true
-                multiMoves = 0
-                gestureMoves = 0
-                hu.touchAction(act.withPointer(act.POINTER_DOWN, 1), tx, ty)
-                logSink?.invoke(
-                    "CARLIFE: 多指 ↓2 ($rawX,$rawY)→($tx,$ty) 进入双指模式" +
-                        "（复合动作 0x68001，手指 1 按下）",
-                )
-            }
+            // 通用双槽设备可在主指仍按住时反复落下第二指，每次都需要新的 POINTER_DOWN。
+            multiActive = true
+            hu.touchAction(act.withPointer(act.POINTER_DOWN, 1), tx, ty)
             return
         }
-        // 已按住：坐标变化即该手指移动
         if (tx == slot1X && ty == slot1Y) return
         slot1X = tx
         slot1Y = ty
-        if (!multiActive) return
-        multiMoves++
         hu.touchAction(act.MOVE, tx, ty)
-        if (multiMoves <= 5 || multiMoves % 20 == 0) {
-            logSink?.invoke("CARLIFE: 多指 移动2 ($tx,$ty) MOVE#${multiMoves}")
-        }
     }
 
-    /** 明确的会话断开才收尾；短暂重连保留 CarLife socket 时也不能留下按住状态。 */
-    private fun releaseTouch() {
-        // 前端已收到 UP 时，后端仍可能积压整笔点击，不能只看 pressed。
-        // 由唯一写线程按实际已发送状态收尾，避免把 UP 排在全部旧点击之后。
+    private fun releaseTouchLocked() {
+        // 前端已收到 UP 时，队列中仍可能积压旧点击。由唯一写线程按实际写出的状态收尾。
         client?.retireTouchInput()
-        resetTouchState()
+        resetTouchStateLocked()
     }
 
-    @Synchronized
-    private fun resetTouchState() {
-        touchState.reset()
-        gestureMoves = 0
+    private fun resetTouchStateLocked() {
+        touchState.retireGesture()
         slot1Down = false
         multiActive = false
-        multiMoves = 0
     }
 
-    /** 结束一笔手势：发 UP，并按需打印拖动摘要（点击不刷屏）。 */
-    private fun finishGesture(
-        hu: CarLifeHuClient,
-        ux: Int,
-        uy: Int,
-        now: Long,
-    ) {
-        touchState.reset()
+    private fun finishGesture(hu: CarLifeHuClient, ux: Int, uy: Int) {
         val act = CarLifeProtocol.TouchAction
         if (multiActive) {
-            // 双指手势：先把还按着的手指 1 抬起，再用 ACTION_UP 收尾。
-            // 顺序反了会让引擎留下一个永不放开的幽灵触点。
             if (slot1Down) {
                 hu.touchAction(act.withPointer(act.POINTER_UP, 1), slot1X, slot1Y)
                 slot1Down = false
             }
             hu.touchAction(act.UP, ux, uy)
-            logSink?.invoke(
-                "CARLIFE: 双指手势结束（手指 2 移动 ${multiMoves} 次）→ 复合通道 UP",
-            )
             multiActive = false
-            multiMoves = 0
         } else {
-            slot1Down = false
             hu.touchUp(ux, uy)
         }
-        val duration = now - gestureStartAt
-        val span = kotlin.math.abs(ux - downX) + kotlin.math.abs(uy - downY)
-        if (!multiActive && (gestureMoves >= 3 || duration >= 300L)) {
-            logSink?.invoke(
-                "CARLIFE: 手势结束 ${gestureMoves}次移动 时长${duration}ms " +
-                    "位移${span}px ↓($downX,$downY) → UP($ux,$uy)",
-            )
-        }
-        gestureMoves = 0
     }
 
     /** 点击判定：按住时长上限（毫秒）。 */
