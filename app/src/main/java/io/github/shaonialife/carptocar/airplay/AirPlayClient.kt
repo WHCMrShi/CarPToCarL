@@ -855,7 +855,10 @@ class AirPlayClient(
 
     fun close() = synchronized(closeLock) {
         onResourceModesChanged = null
-        synchronized(resourceModes) { modesDeclared = false }
+        synchronized(resourceModes) {
+            modesDeclared = false
+            resourceModes.updatePhone(false)
+        }
         log("CONNECT-DIAG: client=${System.identityHashCode(this)} close pairing=$pairingInProgress disposed=$disposed cancelled=$cancelled pending=${pendingResponses.size} eventSocket=${eventCommandSocket != null} iapLinkPresent=${iapLink != null}")
         val inFlight = pendingResponses.isNotEmpty()
         val closing = synchronized(connectionLock) {
@@ -1569,7 +1572,13 @@ class AirPlayClient(
                         }
                     },
                 ).also {
-                    if (context != null) it.attachPhoneSource(AndroidPhoneSource(context.applicationContext, log))
+                    if (context != null) it.attachPhoneSource(AndroidPhoneSource(context.applicationContext, log)) { active ->
+                        val publish = synchronized(resourceModes) {
+                            generation == lifecycleGeneration && resources === scope && !scope.isClosed &&
+                                resourceModes.updatePhone(active) && modesDeclared
+                        }
+                        if (publish) scheduleModeUpdate()
+                    }
                     if (!scope.own(it) || resources !== scope) { it.close(); return@also }
                     it.onMediaKey = { keyCode -> onMediaKey?.invoke(keyCode) }
                     it.onHidKeysReleased = { usages -> onHidKeysReleased?.invoke(usages) }

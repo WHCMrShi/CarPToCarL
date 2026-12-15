@@ -653,6 +653,7 @@ class VirtualIap2LinkTest {
         val logs = mutableListOf<String>()
         val h = Harness(log = logs::add)
         val feeds = mutableListOf<(Q4PhoneSnapshot) -> Unit>()
+        val phoneModes = mutableListOf<Boolean>()
         var stopped = 0
         h.link.attachPhoneSource(object : Q4PhoneSource {
             override fun listen(includeCalls: Boolean, publish: (Q4PhoneSnapshot) -> Unit): AutoCloseable {
@@ -660,7 +661,7 @@ class VirtualIap2LinkTest {
                 return AutoCloseable { stopped++ }
             }
             override fun control(callId: String, answer: Boolean) = error("unexpected control")
-        })
+        }) { phoneModes.add(it) }
         val request = listOf(0, 1, 2, 3, 4, 8, 9, 10, 12)
             .fold(byteArrayOf()) { body, id -> body + Iap2Csm.param(id, byteArrayOf()) }
         val call = Q4CallUpdate(UUID.randomUUID(), Q4CallUpdate.State.RINGING, name = "SampleCaller")
@@ -696,6 +697,10 @@ class VirtualIap2LinkTest {
             assertEquals(feeds.size, stopped)
             assertTrue(push(call).isEmpty())
             assertTrue(h.carSends(0x4154, request).isEmpty())
+            assertEquals(listOf(true, false), phoneModes)
+            assertEquals(listOf(0x4155), push(call))
+            h.carSends(0x4156)
+            assertEquals(listOf(true, false, true, false), phoneModes)
             assertTrue(logs.none { it.contains("SampleCaller") || it.contains(call.uuid.toString()) })
         } finally {
             h.link.close()

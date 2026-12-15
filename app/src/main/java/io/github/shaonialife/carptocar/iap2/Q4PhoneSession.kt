@@ -18,6 +18,7 @@ internal class Q4PhoneSession(
     private val wake: () -> Unit,
     private val send: (Int, ByteArray) -> Unit,
     private val log: (String) -> Unit,
+    private val onPhoneChanged: (Boolean) -> Unit,
 ) : AutoCloseable {
     private var callRequest: Q4CallUpdate.Request? = null
     private var cellularRequest: Set<Int>? = null
@@ -95,6 +96,7 @@ internal class Q4PhoneSession(
                 }
             }
             next.calls.filterNot { it in latest.calls }.forEach(::report)
+            if (next.calls.isEmpty() != latest.calls.isEmpty()) onPhoneChanged(next.calls.isNotEmpty())
             latest = next
         }
         val fields = cellularRequest ?: return
@@ -117,6 +119,7 @@ internal class Q4PhoneSession(
         listener = null
         // 已排到 Android 主线程的旧回调仍持有原队列，不能进入下一次订阅。
         pending = ConcurrentLinkedQueue()
+        if (latest.calls.isNotEmpty()) onPhoneChanged(false)
         latest = Q4PhoneSnapshot()
         lastRadio = null
     }

@@ -81,7 +81,7 @@ class Q4LiveCallsTest {
         assertEquals(first.uuid, named.uuid)
         assertEquals("Example", named.name)
         source.notifications(emptyList())
-        assertEquals(State.CONNECTING, source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single().state)
+        assertEquals(State.ACTIVE, source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single().state)
         val live = source.notifications(listOf(incoming.copy(key = "b", incoming = false, startedAtUnixSeconds = 123))).single()
         assertEquals(first.uuid, live.uuid)
         assertEquals(State.ACTIVE, live.state)
@@ -96,7 +96,7 @@ class Q4LiveCallsTest {
     @Test
     fun callAlreadyInProgressDoesNotInventAnOutgoingDirectionOrTime() {
         val initial = source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single()
-        assertEquals(State.CONNECTING, initial.state)
+        assertEquals(State.ACTIVE, initial.state)
         assertNull(initial.direction)
         assertNull(initial.startedAtUnixSeconds)
         val call = source.notifications(listOf(incoming.copy(incoming = false))).single()
@@ -106,6 +106,15 @@ class Q4LiveCallsTest {
         assertNull(call.startedAtUnixSeconds)
         assertTrue(source.phoneState(TelephonyManager.CALL_STATE_IDLE).isEmpty())
         assertTrue(source.notifications(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun lateIncomingNoticeCannotDowngradeOffhookOrReviveEndedMobileCall() {
+        val active = source.phoneState(TelephonyManager.CALL_STATE_OFFHOOK).single()
+        assertEquals(State.ACTIVE, active.state)
+        assertEquals(active, source.notifications(listOf(incoming)).single())
+        assertTrue(source.phoneState(TelephonyManager.CALL_STATE_IDLE).isEmpty())
+        assertTrue(source.notifications(listOf(incoming.copy(incoming = false))).isEmpty())
     }
 
     @Test

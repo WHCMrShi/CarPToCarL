@@ -163,9 +163,9 @@ class VirtualIap2Link(
         }
     }
 
-    internal fun attachPhoneSource(source: Q4PhoneSource) {
+    internal fun attachPhoneSource(source: Q4PhoneSource, onPhoneChanged: (Boolean) -> Unit = {}) {
         synchronized(lock) {
-            phone = Q4PhoneSession(source, { LockSupport.unpark(pacer) }, ::sendPhoneLocked, log)
+            phone = Q4PhoneSession(source, { LockSupport.unpark(pacer) }, ::sendPhoneLocked, log, onPhoneChanged)
         }
     }
 

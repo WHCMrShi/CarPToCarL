@@ -13,6 +13,7 @@ internal class ResourceModes {
     )
     private var version = 0L
     private var carLifeNavigating = false
+    private var phoneActive = false
     private var sourceStarted = false
     private var startupNativeTake = false
     data class Snapshot(val version: Long, val params: Map<String, Any>)
@@ -26,9 +27,12 @@ internal class ResourceModes {
         sourceStarted = true
         return true
     }
-    // /info 仅取 TurnByTurn。不能把启动时的借屏等资源描述当作新的 changeModes。
+    // /info 仅取电话与导航状态，不重放启动时的借屏请求。
     @Synchronized fun initializeNavigation(modes: Map<*, *>?, active: Boolean) {
         val states = modes?.get("appStates") as? List<*>
+        val nativePhone = states.orEmpty().filterIsInstance<Map<*, *>>()
+            .firstOrNull { (it["appStateID"] as? Number)?.toInt() == 2 }?.get("state") == true
+        setPhoneOwner(nativePhone)
         val native = states.orEmpty().filterIsInstance<Map<*, *>>()
             .firstOrNull { (it["appStateID"] as? Number)?.toInt() == 3 }?.get("state") == true
         // 重连时旧的 CarLife 路线不算新启动，保留车机明确报告的原生引导。
@@ -38,6 +42,18 @@ internal class ResourceModes {
             active -> 1L
             else -> 0L
         })
+    }
+    // 车机原生电话优先。车机释放后恢复仍在进行的手机通话。
+    @Synchronized fun updatePhone(active: Boolean): Boolean {
+        phoneActive = active
+        return setPhoneOwner(apps.getValue(2)["entity"] == 2L)
+    }
+    private fun setPhoneOwner(native: Boolean): Boolean {
+        val owner = if (native) 2L else if (phoneActive) 1L else 0L
+        if (apps.getValue(2)["entity"] == owner) return false
+        apps[2] = mapOf("appStateID" to 2L, "entity" to owner)
+        version++
+        return true
     }
     // WWDC16 session 723: TurnByTurn 后启动者取得归属，结束只能释放自己持有的归属。
     @Synchronized fun updateNavigation(active: Boolean): Boolean {
@@ -105,7 +121,8 @@ internal class ResourceModes {
                     if (state || apps.getValue(3)["entity"] == 2L) setNavigationOwner(if (state) 2L else 0L)
                     continue
                 }
-                mapOf("appStateID" to id.toLong(), "entity" to if (state) 2L else 0L)
+                setPhoneOwner(state)
+                continue
             }
             if (apps[id] != next) { apps[id] = next; version++ }
         }

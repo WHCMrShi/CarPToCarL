@@ -4,6 +4,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ResourceModesTest {
+    @Test fun nativePhoneTakesPriorityAndReleasesWithoutChangingNavigationOrScreen() {
+        val m = ResourceModes()
+        fun native(active: Boolean) = mapOf("appStates" to listOf(mapOf("appStateID" to 2, "state" to active)))
+        fun owner() = (m.snapshot().params["appStates"] as List<*>).filterIsInstance<Map<*, *>>()
+            .single { it["appStateID"] == 2L }["entity"]
+        m.initializeNavigation(native(true), true)
+        assertFalse(m.updatePhone(true))
+        assertEquals(2L, owner())
+        m.change(native(false))
+        assertEquals(1L, owner())
+        assertFalse(m.updatePhone(true))
+        m.change(native(true))
+        assertFalse(m.updatePhone(false))
+        assertEquals(2L, owner())
+        m.change(native(false))
+        assertEquals(0L, owner())
+        assertTrue(m.updatePhone(true))
+        assertEquals(1L, owner())
+        assertEquals(1L, navigation(m))
+        assertTrue(m.canRecoverScreen())
+        assertTrue(m.updatePhone(false))
+        assertEquals(0L, owner())
+    }
+
     @Test fun onlyFirstSourceIdrMarksEachSession() {
         val modes = ResourceModes()
         assertTrue(modes.markSourceStarted())

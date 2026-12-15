@@ -62,22 +62,24 @@ internal class Q4LiveCalls(private val dialers: Set<String>) {
 
     private fun current(): List<Q4CallUpdate> {
         val previous = mobile
-        val notice = notices.singleOrNull { it.packageName in dialers }
-        mobile = when (mobileState) {
-            TelephonyManager.CALL_STATE_IDLE -> null
-            TelephonyManager.CALL_STATE_RINGING -> {
-                val call = previous ?: Q4CallUpdate(UUID.randomUUID(), State.RINGING, telephony = true)
-                val caller = notice?.takeIf { it.incoming }
-                call.copy(state = State.RINGING, direction = Direction.INCOMING,
-                    name = caller?.name ?: call.name, number = caller?.number ?: call.number)
-            }
-            // OFFHOOK 同时包含拨号、接通和保持，不能单凭它上报 ACTIVE 或去电方向。
-            TelephonyManager.CALL_STATE_OFFHOOK -> when {
-                notice != null && !notice.incoming -> fromNotice(notice, previous).copy(telephony = true)
-                previous?.state == State.RINGING -> previous.copy(state = State.CONNECTING)
-                else -> previous ?: Q4CallUpdate(UUID.randomUUID(), State.CONNECTING, telephony = true)
-            }
-            else -> null // 等待电话回调的首个快照
+        // 蜂窝状态仅由系统回调决定。拨号、接通和保持统一显示为 ACTIVE。
+        val state = when (mobileState) {
+            TelephonyManager.CALL_STATE_RINGING -> State.RINGING
+            TelephonyManager.CALL_STATE_OFFHOOK -> State.ACTIVE
+            else -> null
+        }
+        mobile = state?.let {
+            val ringing = state == State.RINGING
+            val notice = notices.singleOrNull { it.packageName in dialers }?.takeIf { it.incoming == ringing }
+            Q4CallUpdate(
+                uuid = previous?.uuid ?: UUID.randomUUID(),
+                state = state,
+                direction = if (ringing) Direction.INCOMING else previous?.direction,
+                name = notice?.name ?: previous?.name,
+                number = notice?.number ?: previous?.number,
+                startedAtUnixSeconds = if (ringing) null else notice?.startedAtUnixSeconds ?: previous?.startedAtUnixSeconds,
+                telephony = true,
+            )
         }
         return listOfNotNull(mobile) + otherCalls.values
     }
