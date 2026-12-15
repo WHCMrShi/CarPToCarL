@@ -1,7 +1,7 @@
 package io.github.shaonialife.carptocar.airplay
 
 import io.github.shaonialife.carptocar.claimEndpointSetup
-import io.github.shaonialife.carptocar.hasLiveAirPlayStream
+import io.github.shaonialife.carptocar.hasActiveTransport
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.util.WorkEpoch
 import io.github.shaonialife.carptocar.video.VideoSender
@@ -19,34 +19,34 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class AirPlayLifecycleTest {
-    @Test fun freezeRecoveryCanReplaceOnlyTheInterruptedStreamWithClosedControl() {
+    @Test fun stallCannotReplaceAnActiveAttemptUntilItsOwnerRetiresIt() {
         ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use { server ->
             val client = client(server.localPort)
             val sender = VideoSender("127.0.0.1", server.localPort, StreamFrameCipher.ChaCha(ByteArray(32)),
                 1412, 654, log = {}, uptimeMillis = { 1_000L })
             val setups = WorkEpoch()
             val starting = AtomicBoolean(false)
-            fun claim(interrupted: WorkEpoch.Ticket? = null) =
-                setups.replaceIf { claimEndpointSetup(starting, sender.isRunning, client, interrupted) }
+            fun claim() = setups.replaceIf { claimEndpointSetup(starting, hasActiveTransport(sender, client)) }
             val interrupted = requireNotNull(claim())
             try {
                 assertTrue(connect(client))
                 server.accept().use {
-                    assertFalse(hasLiveAirPlayStream(sender, client))
-                    assertNull(claim(interrupted)) // The current SETUP already has a live control connection.
+                    assertTrue(hasActiveTransport(sender, client))
+                    starting.set(false)
+                    assertNull(claim()) // Control alone still owns the projection.
                     assertTrue(sender.startPassthrough())
                     starting.set(false) // SETUP finished, data stream is running.
-                    assertTrue(hasLiveAirPlayStream(sender, client))
-                    assertNull(claim(interrupted))
+                    assertTrue(hasActiveTransport(sender, client))
+                    assertNull(claim())
 
                     client.close()
                     assertTrue(sender.isRunning)
-                    assertFalse(hasLiveAirPlayStream(sender, client))
-                    assertNull(claim()) // Ordinary duplicate endpoint.
-                    val successor = requireNotNull(claim(interrupted))
-
-                    sender.stop() // Successor is negotiating and has no running video yet.
-                    assertNull(claim(interrupted))
+                    assertTrue(hasActiveTransport(sender, client))
+                    assertNull(claim()) // The end handler must first retire the sender.
+                    sender.stop()
+                    val successor = requireNotNull(claim())
+                    assertFalse(interrupted.isCurrent)
+                    assertNull(claim())
                     assertTrue(successor.isCurrent)
                 }
             } finally {
@@ -56,16 +56,13 @@ class AirPlayLifecycleTest {
         }
     }
 
-    @Test fun ordinaryPairingClosePreservesFailureObserverUntilDisposal() {
+    @Test fun ordinaryPairingClosePreservesCompletionObserverUntilDisposal() {
         val client = client(1)
         val observer: () -> Unit = {}
-        client.onAuthenticationFailure = observer
         client.onAuthenticationComplete = observer
         client.close()
-        org.junit.Assert.assertSame(observer, client.onAuthenticationFailure)
         org.junit.Assert.assertSame(observer, client.onAuthenticationComplete)
         client.dispose()
-        org.junit.Assert.assertNull(client.onAuthenticationFailure)
         org.junit.Assert.assertNull(client.onAuthenticationComplete)
     }
     @Test fun lateMfiSuccessNotifiesCurrentParentButOldSuccessCannotResetNewAttempt() {
@@ -97,33 +94,36 @@ class AirPlayLifecycleTest {
         }
     }
 
-    @Test fun mfiExhaustionClosesLiveParentAndNotifiesOnlyOnce() {
+    @Test fun mfiExhaustionRejectsLateSuccessAndKeepsFeedbackOnTheOriginalSocket() {
         ServerSocket(0).use { server ->
             val client = client(server.localPort)
-            val failures = AtomicInteger()
+            val completions = AtomicInteger()
             try {
                 assertTrue(connect(client))
                 server.accept().use { peer ->
                     val socket = field(client, "socket") as java.net.Socket
                     val scope = field(client, "resources") as io.github.shaonialife.carptocar.util.ConnectionResources
                     val generation = field(client, "lifecycleGeneration") as Long
-                    client.onAuthenticationFailure = { failures.incrementAndGet() }
-                    failMfi(client, socket, scope, generation)
+                    client.onAuthenticationComplete = { completions.incrementAndGet() }
+                    repeat(2) { failMfi(client, socket, scope, generation) }
+                    AirPlayClient::class.java.getDeclaredMethod("completeMfiIfCurrent", java.net.Socket::class.java,
+                        io.github.shaonialife.carptocar.util.ConnectionResources::class.java, Long::class.javaPrimitiveType)
+                        .apply { isAccessible = true }.invoke(client, socket, scope, generation)
                     assertTrue(client.authenticationFailed)
-                    assertFalse(client.controlConnectionAlive)
-                    assertPeerClosed(peer)
-                    failMfi(client, socket, scope, generation)
-                    assertEquals(1, failures.get())
-                    assertFalse(client.reconnect())
+                    assertEquals(0, completions.get())
+                    assertFalse(client.controlSessionReady)
+                    assertTrue(client.controlConnectionAlive)
+                    peer.soTimeout = 2_000
+                    client.startFeedbackLoop()
+                    assertEquals("POST /feedback RTSP/1.0", peer.getInputStream().bufferedReader().readLine())
                 }
             } finally { client.dispose() }
         }
     }
 
-    @Test fun retiredMfiFailureCannotCloseReplacementConnectionOrNotify() {
+    @Test fun retiredMfiFailureCannotMarkReplacementConnectionFailed() {
         ServerSocket(0).use { server ->
             val client = client(server.localPort)
-            val failures = AtomicInteger()
             try {
                 assertTrue(connect(client))
                 server.accept().use {
@@ -133,11 +133,9 @@ class AirPlayLifecycleTest {
                     client.close()
                     assertTrue(connect(client))
                     server.accept().use {
-                        client.onAuthenticationFailure = { failures.incrementAndGet() }
                         failMfi(client, old, scope, generation)
                         assertTrue(client.controlConnectionAlive)
                         assertFalse(client.authenticationFailed)
-                        assertEquals(0, failures.get())
                     }
                 }
             } finally { client.dispose() }
@@ -199,6 +197,7 @@ class AirPlayLifecycleTest {
         AirPlayClient(
             Iap2SenderSession.CarPlayEndpoint("test", "", 0, 0, port, null, null, null, listOf("127.0.0.1")),
             {},
+            requestClock = { System.nanoTime() / 1_000_000 },
         )
 
     private fun connect(client: AirPlayClient): Boolean {

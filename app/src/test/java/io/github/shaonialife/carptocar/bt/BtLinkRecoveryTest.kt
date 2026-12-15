@@ -1,111 +1,54 @@
 package io.github.shaonialife.carptocar.bt
 
-import io.github.shaonialife.carptocar.util.WorkEpoch
 import org.junit.Assert.*
 import org.junit.Test
 
 class BtLinkRecoveryTest {
     private class Fixture {
         var now = 1_000L
-        var accepted = false
-        var wifiLive = true
         val links = BtLinkOwnership { now }
         val recovery = BtLinkRecovery({ now }, 180_000L)
         fun claim(direction: String = "outbound") = links.claim(direction)!!
-        fun expect(owner: BtLinkOwnership.Token) = recovery.expectHandoff(owner) { accepted && wifiLive }
         fun close(owner: BtLinkOwnership.Token, peer: String = "car") {
             assertTrue(owner.finish())
             recovery.noteLost(peer, owner)
         }
     }
 
-    @Test fun acceptedCommandThenCloseSuppressesOnlyThisOwnerInEitherDirection() {
+    @Test fun realLossKeepsOriginalRecoveryWindowInEitherDirection() {
         for (direction in listOf("outbound", "inbound")) {
             val f = Fixture()
             val owner = f.claim(direction)
-            f.expect(owner)
-            f.accepted = true
+            owner.markReady()
             f.close(owner)
-            assertTrue(f.recovery.decision(true).expectedHandoff)
-            assertNull(f.recovery.target(true))
             assertNull(f.recovery.target(false))
-            // A later BT link is a different owner, even when the peer address is unchanged.
-            val replacement = f.claim()
-            f.close(replacement)
-            assertFalse(f.recovery.expectedHandoff())
-            assertEquals("car", f.recovery.target(true))
-        }
-    }
-
-    @Test fun closeBeforeResponseRemainsRecoverableUntilAcceptance() {
-        val f = Fixture()
-        val owner = f.claim()
-        f.expect(owner)
-        f.close(owner)
-        assertEquals("car", f.recovery.target(true))
-        f.accepted = true
-        assertNull(f.recovery.target(true))
-        assertTrue(f.recovery.expectedHandoff())
-    }
-
-    @Test fun noCommandOrUnacceptedCommandKeepsOriginalRecoveryWindow() {
-        for (requested in listOf(false, true)) {
-            val f = Fixture()
-            val owner = f.claim()
-            if (requested) f.expect(owner)
-            f.close(owner)
             assertEquals("car", f.recovery.target(true))
             f.now += 180_000
             assertEquals("car", f.recovery.target(true))
             f.now++
-            assertNull(f.recovery.target(true))
-            assertFalse(f.recovery.decision(true).expectedHandoff)
+            val expired = f.recovery.decision(true)
+            assertNull(expired.target)
+            assertTrue(expired.expired)
+            assertSame(owner, expired.owner)
         }
     }
 
-    @Test fun wifiFailureResumesOriginalWindowWithoutRestartingDeadline() {
+    @Test fun unreadyInboundCannotStartRecovery() {
         val f = Fixture()
-        val owner = f.claim()
-        f.expect(owner)
-        f.accepted = true
-        f.close(owner)
-        f.now += 100_000
+        f.close(f.claim("inbound"))
         assertNull(f.recovery.target(true))
-        f.wifiLive = false
-        assertEquals("car", f.recovery.target(true))
-        assertEquals(1_000L, f.recovery.lostAt)
-        f.now += 80_001
-        assertNull(f.recovery.target(true))
+        assertEquals(0L, f.recovery.lostAt)
     }
 
-    @Test fun retiredWorkOrSetupCannotSuppressRecovery() {
-        for (retireConnection in listOf(false, true)) {
-            val f = Fixture()
-            val work = WorkEpoch()
-            val setup = WorkEpoch()
-            val connectionTicket = work.capture()
-            val setupTicket = setup.capture()
-            val owner = f.claim()
-            f.recovery.expectHandoff(owner) { connectionTicket.isCurrent && setupTicket.isCurrent }
-            f.close(owner)
-            assertNull(f.recovery.target(true))
-            if (retireConnection) work.replace() else setup.replace()
-            assertEquals("car", f.recovery.target(true))
-        }
-    }
-
-    @Test fun lateOldOwnerCannotReplaceNewLossOrExpectation() {
+    @Test fun lateOldOwnerCannotReplaceNewLoss() {
         val f = Fixture()
         val old = f.claim()
         f.close(old, "old-car")
         val next = f.claim()
-        f.expect(next)
+        assertNull(f.recovery.target(true))
         f.close(next, "new-car")
-        f.recovery.expectHandoff(old) { true }
         f.recovery.noteLost("old-car", old)
         assertEquals("new-car", f.recovery.target(true))
-        f.accepted = true
-        assertNull(f.recovery.target(true))
     }
 
     @Test fun staleExpiryCleanupCannotClearNewOwnerLoss() {
@@ -120,55 +63,26 @@ class BtLinkRecoveryTest {
         assertEquals("new-car", f.recovery.target(true))
     }
 
-    @Test fun decisionKeepsSuppressionAndTargetFromTheSameObservation() {
-        val f = Fixture()
-        val owner = f.claim()
-        f.expect(owner)
-        f.accepted = true
-        f.close(owner)
-        val suppressed = f.recovery.decision(true)
-        f.wifiLive = false
-        assertNull(suppressed.target)
-        assertTrue(suppressed.expectedHandoff) // caller must not mistake this null for expiry
-        assertEquals("car", f.recovery.decision(true).target)
+    @Test fun lossClearedWhileCheckingDeadlineCannotScheduleAnotherDial() {
+        var onRead: (() -> Unit)? = null
+        val recovery = BtLinkRecovery({ onRead?.invoke(); 1_000L }, 180_000L)
+        val owner = BtLinkOwnership { 1_000L }.claim("outbound")!!
+        assertTrue(owner.finish())
+        recovery.noteLost("car", owner)
+        onRead = { recovery.clearLoss(owner) }
+        assertNull(recovery.target(true))
     }
 
-    @Test fun ownershipChangesDuringReadCannotReturnOldRecoveryTarget() {
+    @Test fun endingRecoveryInvalidatesAlreadyCapturedDialOperation() {
         val f = Fixture()
-        val old = f.claim()
-        f.close(old, "old-car")
-        f.recovery.expectHandoff(old) {
-            val next = f.claim()
-            f.close(next, "new-car")
-            false
-        }
-        assertNull(f.recovery.target(true))
-        assertEquals("new-car", f.recovery.target(true))
-    }
-
-    @Test fun stopClearsExpectationEvenBeforeLateSuccess() {
-        val f = Fixture()
-        val owner = f.claim()
-        f.expect(owner)
-        f.close(owner)
-        f.recovery.reset()
-        f.accepted = true
-        assertNull(f.recovery.address)
-        assertFalse(f.recovery.expectedHandoff())
-        f.recovery.noteLost("car", owner)
-        assertEquals("car", f.recovery.target(true))
-    }
-
-    @Test fun acceptanceInvalidatesAlreadyCapturedDialOperation() {
-        val f = Fixture()
-        val owner = f.claim()
-        f.expect(owner)
-        f.close(owner)
-        val operation = BtProfileOperationScope().capture(f.links) {
+        f.close(f.claim())
+        val operation = BtDialOperationScope().capture(f.links) {
             BtDialPolicy.allows("car", "car", f.links.inbound(), true, f.recovery.target(true))
         }
         assertTrue(operation.isCurrent())
-        f.accepted = true
+        f.recovery.clearLoss()
+        assertNull(f.recovery.address)
+        assertEquals(0L, f.recovery.lostAt)
         assertFalse(operation.isCurrent())
     }
 }

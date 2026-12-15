@@ -26,7 +26,6 @@ import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
-import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
@@ -139,8 +138,51 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { if (!isFinishing && !isDestroyed) snack(message, 6_000L) }
     }
 
-    /** 当前打开的「加入热点」确认弹窗：取消连接时联动关闭（触发流程中止）。 */
-    private var wifiJoinDialog: androidx.appcompat.app.AlertDialog? = null
+    private var wifiPromptDialog: androidx.appcompat.app.AlertDialog? = null
+    private val wifiPromptSink: (SessionController.WifiPrompt) -> Unit = { prompt ->
+        runOnUiThread { showWifiPrompt(prompt) }
+    }
+
+    private fun showWifiPrompt(prompt: SessionController.WifiPrompt) {
+        val decision = prompt.decision
+        if (SessionController.wifiPromptSink !== wifiPromptSink || isFinishing || isDestroyed ||
+            !decision.pending || wifiPromptDialog?.isShowing == true) {
+            decision.complete(null)
+            return
+        }
+        val candidate = prompt.candidate
+        val message = when {
+            candidate != null -> "当前连接的是「$candidate」。确认这是车机热点后再继续。"
+            prompt.expected != null -> "未能自动加入「${prompt.expected}」。可以在 WLAN 设置中连接车机热点，连接后应用会继续。"
+            else -> "车机尚未提供热点信息。可先在 WLAN 设置中连接车机热点，再回来确认。"
+        }
+        val actions = buildList {
+            add(DarkMessageDialog.Action("继续等待") { decision.complete(null) })
+            add(DarkMessageDialog.Action("打开 WLAN 设置") {
+                if (decision.complete(SessionController.WifiChoice.SETTINGS)) {
+                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)) }
+                        .onFailure { snack("无法打开 WLAN 设置") }
+                }
+            })
+            if (candidate != null) add(DarkMessageDialog.Action("确认车机热点", DarkMessageDialog.Emphasis.PRIMARY) {
+                decision.complete(SessionController.WifiChoice.USE_CURRENT)
+            })
+        }
+        val dialog = DarkMessageDialog.show(this, "连接车机热点", message, actions)
+        wifiPromptDialog = dialog
+        val monitor = object : Runnable {
+            override fun run() {
+                if (!dialog.isShowing) return
+                if (!decision.pending) dialog.dismiss() else mainHandler.postDelayed(this, 250)
+            }
+        }
+        dialog.setOnDismissListener {
+            mainHandler.removeCallbacks(monitor)
+            decision.complete(null)
+            if (wifiPromptDialog === dialog) wifiPromptDialog = null
+        }
+        mainHandler.postDelayed(monitor, 250)
+    }
 
     /** MIB3 控制链路的首页监听（onDestroy 摘掉，避免单例持有 Activity）。 */
 
@@ -225,8 +267,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun cancelConnectingFromButton() {
         if (heroState != HeroState.CONNECTING || SessionController.videoSender?.isRunning == true) return
-        wifiJoinDialog?.cancel()
-        wifiJoinDialog = null
         CarApproachPrefs.setSuppressed(this, true)
         SessionController.cancelConnecting(this)
     }
@@ -236,7 +276,6 @@ class MainActivity : AppCompatActivity() {
      *
      * 满足全部前置条件才发起，任一不满足就**原地返回、保留请求**，由对应时机再调一次：
      * - 启动残留扫描进行中 / 有残留待确认 → 等 [detectResidualDisplays] 收尾续上
-     *   （否则「是否清理残留屏」弹窗会和连接流程的热点确认弹窗抢焦点）；
      * - 已在连接/已连接 → 不重复发起。
      *
      * 走的是和手动点「启动连接」完全相同的链路（权限 → 蓝牙开关 → WLAN → 会话），
@@ -476,56 +515,6 @@ class MainActivity : AppCompatActivity() {
         SessionController.logListener = logListener
         // 连接流程的重要提示（WiFi 未开启/热点加入限制等）以 Snackbar 长显
         SessionController.uiHintSink = uiHintSinkRef
-        // 兜底提示弹窗（现在只剩「WiFi 未开启」一种：加入热点的确认框已在 2026-11-08
-        // 全部取消，改为静默自动连）。取消连接时 cancel() 联动关闭（触发 onChoice(null)
-        // → 流程检查取消标志中止）
-        SessionController.dialogSink = { spec, onChoice ->
-            runOnUiThread {
-                if (isFinishing || isDestroyed || !spec.isValid()) {
-                    onChoice(null)
-                    return@runOnUiThread
-                }
-                var answered = false
-                // 取消（返回键/点外部/被 cancelConnecting 联动关闭）= null，流程据此中止；
-                // Navigation belongs to the caller: negative may mean cancel/keep/wait.
-                val dialog =
-                    DarkMessageDialog.show(
-                        activity = this,
-                        title = spec.title,
-                        message = spec.message,
-                        actions =
-                            listOf(
-                                DarkMessageDialog.Action(spec.negative) {
-                                    answered = true
-                                    log("CONNECT-DIAG: wifi-dialog choice=negative title=${spec.title}")
-                                    onChoice(false.takeIf { spec.isValid() })
-                                },
-                                DarkMessageDialog.Action(
-                                    spec.positive,
-                                    DarkMessageDialog.Emphasis.PRIMARY,
-                                ) {
-                                    answered = true
-                                    log("CONNECT-DIAG: wifi-dialog choice=positive title=${spec.title}")
-                                    onChoice(true.takeIf { spec.isValid() })
-                                },
-                            ),
-                        onCancel = { if (!answered) onChoice(null) },
-                    )
-                wifiJoinDialog = dialog
-                log("CONNECT-DIAG: wifi-dialog shown title=${spec.title}")
-                val handler = android.os.Handler(android.os.Looper.getMainLooper())
-                val monitor = object : Runnable {
-                    override fun run() {
-                        if (!dialog.isShowing) return
-                        if (isFinishing || isDestroyed || !spec.isValid()) {
-                            log("CONNECT-DIAG: wifi-dialog retired title=${spec.title}")
-                            dialog.cancel()
-                        } else handler.postDelayed(this, 200)
-                    }
-                }
-                handler.postDelayed(monitor, 200)
-            }
-        }
         SessionController.ssidSink = ssidSink
         refreshWifiMemoryDisplay()
         renderConsole(SessionController.logText())
@@ -1308,26 +1297,6 @@ class MainActivity : AppCompatActivity() {
                 // 先关弹窗再提示：snackbar 在 Activity 窗口内，弹窗未关时会被盖住
                 dialog.dismiss()
                 setTarget(device, name)
-                // 「只配对、不连接」：系统/车机在配对完成后常会自动建立 HFP/A2DP
-                // 连接，而奥迪实测这种「已连接」状态会让车机拒绝 CarPlay。立即与
-                // 1.5s 后各断一次（车机侧重连通常在这两个时间点之间发生）。
-                val app = applicationContext
-                val profileOperation = BtProfiles.captureOperation {
-                    TargetDevicePrefs.get(app)?.address?.equals(address, true) == true
-                }
-                Bg.run("bt-pair-only") {
-                    repeat(2) { attempt ->
-                        if (!profileOperation.isCurrent()) return@run
-                        BtProfiles.disconnect(app, device, profileOperation, source = "pair", log = { log(it) })
-                        if (attempt == 0) {
-                            try {
-                                Thread.sleep(1_500)
-                            } catch (_: InterruptedException) {
-                                return@run
-                            }
-                        }
-                    }
-                }
             }
 
             BluetoothDevice.BOND_NONE -> {
@@ -1717,8 +1686,7 @@ class MainActivity : AppCompatActivity() {
                     applyHeroState(HeroState.IDLE)
                 }
 
-                // 启动自动连接在这里续最后一次：扫描期间英雄卡显示「检查中」，
-                // 且若有残留待确认，连接流程的热点/网络弹窗会和清理弹窗抢焦点，故推迟到这里。
+                // 扫描完成后接续自动连接。
                 permissionGuide.advance()
                 maybeAutoConnect()
             }
@@ -1838,6 +1806,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        SessionController.wifiPromptSink = wifiPromptSink
         WideConnectionWidget.clearSetupHint(this)
         if (::ctaTexture.isInitialized) ctaTexture.resume()
         // 界面在前台 = 用户正看着：车机远离 30 秒后的收摊要让路（别把正在看的界面掐掉）
@@ -1982,6 +1951,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (SessionController.wifiPromptSink === wifiPromptSink) SessionController.wifiPromptSink = null
+        wifiPromptDialog?.dismiss()
         cancelHold?.cancel()
         if (::ctaTexture.isInitialized) ctaTexture.pause()
         super.onPause()
@@ -2011,7 +1982,6 @@ class MainActivity : AppCompatActivity() {
             consoleScheduled = false
         }
         if (SessionController.uiHintSink === uiHintSinkRef) SessionController.uiHintSink = null
-        SessionController.dialogSink = null
         if (SessionController.ssidSink === ssidSink) SessionController.ssidSink = null
     }
 }

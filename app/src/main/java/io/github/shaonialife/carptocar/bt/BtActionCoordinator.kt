@@ -1,8 +1,8 @@
 package io.github.shaonialife.carptocar.bt
 
 /**
- * One local release/dial action at a time. A lease spans both dials, the intervening release,
- * and the final owner claim. Inbound accept never waits for this lease.
+ * One local dial at a time, through the final RFCOMM owner claim.
+ * Inbound accept never waits for this lease.
  * The monitor protects bookkeeping only; platform calls, cancellation and logging run outside it.
  */
 internal class BtActionCoordinator {
@@ -12,7 +12,7 @@ internal class BtActionCoordinator {
 
     inner class Lease internal constructor(
         val id: Long,
-        internal val operation: BtProfileOperation,
+        private val operation: BtDialOperation,
         private val source: String,
         private val log: (String) -> Unit,
     ) : AutoCloseable {
@@ -52,7 +52,7 @@ internal class BtActionCoordinator {
         }
     }
 
-    fun acquire(operation: BtProfileOperation, source: String, log: (String) -> Unit = {}): Lease? {
+    fun acquire(operation: BtDialOperation, source: String, log: (String) -> Unit = {}): Lease? {
         var waitingLogged = false
         while (operation.isCurrent()) {
             val lease = try {
@@ -70,7 +70,7 @@ internal class BtActionCoordinator {
                 return lease
             }
             if (!waitingLogged) {
-                log("BT-ACTION: source=$source waiting for local release/dial action")
+                log("BT-ACTION: source=$source waiting for local dial")
                 waitingLogged = true
             }
         }

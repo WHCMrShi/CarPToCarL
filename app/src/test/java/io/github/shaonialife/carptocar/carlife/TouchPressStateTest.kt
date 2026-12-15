@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.airplay.StreamFrameCipher
+import io.github.shaonialife.carptocar.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -35,5 +37,32 @@ class TouchPressStateTest {
         assertTrue(state.isCurrent(fresh))
         assertFalse(state.pressed)
         assertEquals(TouchPressState.Change.DOWN, state.accept(true))
+    }
+
+    @Test fun screenReplacementReleasesGestureButRetainsEventReaderUntilControlEnds() {
+        fun screen() = VideoSender("127.0.0.1", 5000, StreamFrameCipher.ChaCha(ByteArray(32)), 1412, 654, log = {})
+        val state = CarLifeHijack::class.java.getDeclaredField("touchState")
+            .apply { isAccessible = true }.get(CarLifeHijack) as TouchPressState
+        val old = screen()
+        val next = screen()
+        val reader = CarLifeHijack.beginTouchInput()
+        try {
+            CarLifeHijack.bindProjection(old)
+            assertEquals(TouchPressState.Change.DOWN, state.accept(true))
+            CarLifeHijack.detach(old, retainingControl = true)
+            assertFalse(state.pressed)
+            CarLifeHijack.bindProjection(next)
+            assertTrue(state.isCurrent(reader))
+            assertEquals(TouchPressState.Change.DOWN, state.accept(true))
+            CarLifeHijack.detach(old, retainingControl = true)
+            assertTrue(state.pressed)
+            // Control can close before a failed screen is replaced.
+            CarLifeHijack.detach(next, retainingControl = true)
+            assertTrue(state.isCurrent(reader))
+            CarLifeHijack.detach(next)
+            assertFalse(state.isCurrent(reader))
+        } finally {
+            CarLifeHijack.detach(null)
+        }
     }
 }

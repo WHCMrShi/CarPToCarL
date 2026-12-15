@@ -11,7 +11,7 @@ import org.junit.Test
 
 class BtActionCoordinatorTest {
     private val links = BtLinkOwnership { 1L }
-    private val scope = BtProfileOperationScope()
+    private val scope = BtDialOperationScope()
     private val coordinator = BtActionCoordinator()
     private val workers = Executors.newFixedThreadPool(2)
     private fun CountDownLatch.awaitChecked() = assertTrue("worker timed out", await(3, TimeUnit.SECONDS))
@@ -22,62 +22,12 @@ class BtActionCoordinatorTest {
         assertTrue(workers.awaitTermination(3, TimeUnit.SECONDS))
     }
 
-    @Test fun guardAndPairingWaitForDialThenRequeryInsteadOfRepeatingRelease() {
-        val dial = coordinator.acquire(scope.capture(links), "dial")!!
-        val waiting = CountDownLatch(2)
-        val requests = AtomicInteger()
-        var state = BtProfileState.CONNECTED // Accessed only while holding the action lease.
-        val futures = listOf("guard", "pair").map { source ->
-            val operation = scope.capture(links)
-            workers.submit(Callable {
-                coordinator.acquire(operation, source, waitLog(waiting))!!.use {
-                    disconnectProfilesForOperation(
-                        operation, { mapOf("HFP" to state) },
-                        { { requests.incrementAndGet(); BtDisconnectRequest.ACCEPTED } },
-                        { _, _, _ -> state = BtProfileState.DISCONNECTED; mapOf("HFP" to state) },
-                        { error("already offline") },
-                    )
-                }
-            })
-        }
-        try {
-            waiting.awaitChecked()
-            assertEquals(0, requests.get())
-        } finally { dial.close() }
-        val results = futures.map { it.get(3, TimeUnit.SECONDS) }
-        assertEquals(1, requests.get())
-        assertEquals(1, results.count { it.requests.isNotEmpty() })
-        assertTrue(results.all { it.after["HFP"] == BtProfileState.DISCONNECTED })
-    }
-
-    @Test fun dialWaitsForReleaseObservationAndDeviceFallbackToFinish() {
-        val observing = CountDownLatch(1)
-        val finishObservation = CountDownLatch(1)
-        val waiting = CountDownLatch(1)
-        val events = mutableListOf<String>()
-        val release = workers.submit(Callable {
-            val operation = scope.capture(links)
-            coordinator.acquire(operation, "guard")!!.use {
-                disconnectProfilesForOperation(
-                    operation, { mapOf(1 to BtProfileState.CONNECTED) },
-                    { { events += "request"; BtDisconnectRequest.ACCEPTED } },
-                    { _, timeout, _ ->
-                        events += "observe:$timeout"
-                        if (timeout == 1500L) { observing.countDown(); finishObservation.awaitChecked() }
-                        mapOf(1 to BtProfileState.CONNECTED)
-                    },
-                    { events += "device"; BtDisconnectRequest.REJECTED },
-                )
-            }
-        })
-        observing.awaitChecked()
-        val dial = workers.submit(Callable {
-            coordinator.acquire(scope.capture(links), "dial", waitLog(waiting))!!.use { events += "dial" }
-        })
-        try { waiting.awaitChecked(); assertFalse(dial.isDone) } finally { finishObservation.countDown() }
-        release.get(3, TimeUnit.SECONDS)
-        dial.get(3, TimeUnit.SECONDS)
-        assertEquals(listOf("request", "observe:1500", "device", "observe:500", "dial"), events)
+    @Test fun retiredSameOwnerInvalidatesPendingOperation() {
+        val owner = links.claim("inbound")!!
+        val operation = scope.capture(links)
+        owner.retire()
+        assertFalse(operation.isCurrent())
+        assertNull(coordinator.acquire(operation, "outbound"))
     }
 
     @Test fun inboundCancelsCapturedDialWithoutWaitingAndOldWorkNeverRevives() {
@@ -86,13 +36,13 @@ class BtActionCoordinatorTest {
         val closed = AtomicInteger()
         val registration = dial.cancelWith { closed.incrementAndGet() }
         val waiting = CountDownLatch(1)
-        val oldGuard = workers.submit(Callable { coordinator.acquire(oldOperation, "guard", waitLog(waiting)) })
+        val queuedDial = workers.submit(Callable { coordinator.acquire(oldOperation, "outbound", waitLog(waiting)) })
         waiting.awaitChecked()
         val inbound = links.claim("inbound")!! // Deliberately does not acquire the action lease.
         coordinator.cancelObsoleteAction()
         assertEquals(1, closed.get())
         inbound.finish()
-        assertNull(oldGuard.get(3, TimeUnit.SECONDS))
+        assertNull(queuedDial.get(3, TimeUnit.SECONDS))
         assertNull(links.claimObserved("outbound", oldOperation.observation))
         registration.close()
         dial.close()
@@ -115,16 +65,16 @@ class BtActionCoordinatorTest {
         dial.close()
     }
 
-    @Test fun successfulDialKeepsReservationUntilOwnerClaimInvalidatesQueuedCleanup() {
+    @Test fun successfulDialKeepsReservationUntilOwnerClaimInvalidatesQueuedDial() {
         val operation = scope.capture(links)
         val dial = coordinator.acquire(operation, "dial")!!
         val waiting = CountDownLatch(1)
-        val cleanup = workers.submit(Callable { coordinator.acquire(scope.capture(links), "pair", waitLog(waiting)) })
+        val queuedDial = workers.submit(Callable { coordinator.acquire(scope.capture(links), "outbound", waitLog(waiting)) })
         waiting.awaitChecked()
-        assertFalse(cleanup.isDone)
+        assertFalse(queuedDial.isDone)
         assertNotNull(links.claimObserved("outbound", operation.observation))
         dial.close()
-        assertNull(cleanup.get(3, TimeUnit.SECONDS))
+        assertNull(queuedDial.get(3, TimeUnit.SECONDS))
     }
 
     @Test fun stopOrTargetChangeCancelsOldSocketButHoldsLeaseUntilOldActionReturns() {

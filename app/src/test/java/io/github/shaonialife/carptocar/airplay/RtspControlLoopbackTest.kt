@@ -5,18 +5,21 @@ import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RtspControlLoopbackTest {
-    private class Fixture : AutoCloseable {
+    private class Fixture(requestClock: () -> Long = { System.nanoTime() / 1_000_000 }) : AutoCloseable {
         @Volatile var navigating = false
+        @Volatile var onLog: ((String) -> Unit)? = null
         private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val logs = ConcurrentLinkedQueue<String>()
         val feedbackExit = CountDownLatch(1)
@@ -25,8 +28,9 @@ class RtspControlLoopbackTest {
             {
                 logs.add(it)
                 if (it.startsWith("CONNECT-DIAG: feedback ended")) feedbackExit.countDown()
+                onLog?.invoke(it)
             },
-            requestClock = { System.nanoTime() / 1_000_000 },
+            requestClock = requestClock,
             navigationSource = { navigating },
         )
         val calls = Executors.newFixedThreadPool(2)
@@ -37,7 +41,15 @@ class RtspControlLoopbackTest {
         private val input = peer.getInputStream().buffered()
 
         fun controlSocket(): Socket =
-            AirPlayClient::class.java.getDeclaredField("socket").apply { isAccessible = true }.get(client) as Socket
+            field("socket") as Socket
+
+        fun field(name: String): Any? =
+            AirPlayClient::class.java.getDeclaredField(name).apply { isAccessible = true }.get(client)
+
+        fun reconnect(): Socket {
+            check(client.reconnect(2_000))
+            return server.accept().apply { soTimeout = 3_000 }
+        }
 
         fun readCSeq(method: String, input: InputStream = this.input, onBody: (ByteArray) -> Unit = {}): Int {
             val head = StringBuilder()
@@ -58,6 +70,37 @@ class RtspControlLoopbackTest {
         fun respond(cseq: Int, status: String, marker: String, body: ByteArray = byteArrayOf()) {
             val text = "RTSP/1.0 $status\r\nCSeq: $cseq\r\nX-Probe: $marker\r\nContent-Length: ${body.size}\r\n\r\n"
             peer.getOutputStream().write(text.toByteArray() + body)
+        }
+
+        fun negotiateScreen(secret: ByteArray? = null): AirPlayClient.ScreenStreamInfo {
+            val setup = calls.submit<AirPlayClient.ScreenStreamInfo?> { client.runScreenStream(secret, "display") }
+            val id = acceptScreen(7100)
+            return checkNotNull(setup.get(3, TimeUnit.SECONDS)).also { assertEquals(id, it.streamConnectionId) }
+        }
+
+        fun acceptScreen(port: Long): Long {
+            var id = 0L
+            val seq = readCSeq("SETUP /") { body ->
+                val root = BinaryPlist.parse(body) as Map<*, *>
+                val stream = (root["streams"] as List<*>).single() as Map<*, *>
+                assertEquals(110L, stream["type"])
+                assertEquals("display", stream["uuid"])
+                id = stream["streamConnectionID"] as Long
+                assertTrue(id > 0)
+            }
+            val screen = mapOf("type" to 110L, "streamConnectionID" to id, "dataPort" to port)
+            respond(seq, "200 OK", "screen", BinaryPlist.encode(mapOf("streams" to listOf(screen))))
+            return id
+        }
+
+        fun readScreenTeardown(): Int = readCSeq("TEARDOWN /") { body ->
+            assertEquals(mapOf("streams" to listOf(mapOf("type" to 110L))), BinaryPlist.parse(body))
+        }
+
+        fun assertFeedbackStillWorks() {
+            client.startFeedbackLoop()
+            respond(readCSeq("POST /feedback"), "200 OK", "live")
+            assertTrue(client.controlConnectionAlive)
         }
 
         fun assertNoPending() {
@@ -131,6 +174,68 @@ class RtspControlLoopbackTest {
         assertTrue(f.logs.single { it.startsWith("AIRPLAY: 流协商应答 [RTSP/1.0 403") }.contains("X-Probe: other"))
         assertTrue(f.logs.single { it.startsWith("AIRPLAY: 流协商应答 [RTSP/1.0 400") }.contains("X-Probe: screen"))
         f.assertNoPending()
+    }
+
+    @Test fun onlyFailedScreenIsReplacedOnItsOriginalControlSocket() = Fixture().use { f ->
+        val owner = f.controlSocket()
+        val key = ByteArray(32)
+        val old = f.negotiateScreen(key)
+        val recovery = f.calls.submit<AirPlayClient.ScreenStreamInfo?> {
+            f.client.recoverScreenStream(old, key, "display") { true }
+        }
+        val teardown = f.readScreenTeardown()
+        assertNull(f.client.recoverScreenStream(old, key, "display") { true })
+        f.respond(teardown, "200 OK", "released")
+        val newId = f.acceptScreen(7200)
+        val next = checkNotNull(recovery.get(3, TimeUnit.SECONDS))
+        assertTrue(newId != old.streamConnectionId)
+        assertEquals(newId, next.streamConnectionId)
+        assertEquals(7200, next.dataPort)
+        val newKey = (next.cipher as StreamFrameCipher.ChaCha).key
+        assertTrue(newKey.contentEquals(AirPlayStreamKeys.chachaStreamKey(key, newId)))
+        assertFalse(newKey.contentEquals((old.cipher as StreamFrameCipher.ChaCha).key))
+        assertTrue(f.controlSocket() === owner)
+        assertNull(f.client.recoverScreenStream(old, key, "display") { true })
+        f.assertFeedbackStillWorks() // No RECORD or other control command in between.
+    }
+
+    @Test fun ambiguousOrRejectedScreenRecoveryNeverRetriesOrClosesControl() {
+        for (stage in listOf("TEARDOWN", "SETUP")) for (timeout in listOf(false, true)) Fixture().use { f ->
+            val old = f.negotiateScreen()
+            val recovery = f.calls.submit<AirPlayClient.ScreenStreamInfo?> {
+                f.client.recoverScreenStream(old, null, "display", timeoutMillis = 250) { true }
+            }
+            var seq = f.readScreenTeardown()
+            if (stage == "SETUP") {
+                f.respond(seq, "200 OK", "released")
+                seq = f.readCSeq("SETUP /")
+            }
+            if (!timeout) f.respond(seq, "455 Not 200", "rejected")
+            assertNull(recovery.get(3, TimeUnit.SECONDS))
+            if (timeout) f.respond(seq, "200 OK", "late")
+            assertNull(f.client.recoverScreenStream(old, null, "display") { true })
+            f.assertNoPending()
+            f.assertFeedbackStillWorks()
+        }
+    }
+
+    @Test fun cancelledScreenRecoveryCannotSendSetupOrTearDownAReplacement() = Fixture().use { f ->
+        val old = f.negotiateScreen()
+        val current = java.util.concurrent.atomic.AtomicBoolean(true)
+        val recovery = f.calls.submit<AirPlayClient.ScreenStreamInfo?> {
+            f.client.recoverScreenStream(old, null, "display", current = current::get)
+        }
+        val seq = f.readScreenTeardown()
+        current.set(false)
+        f.respond(seq, "200 OK", "released")
+        assertNull(recovery.get(3, TimeUnit.SECONDS))
+        f.assertFeedbackStillWorks()
+        f.client.close()
+        f.reconnect().use { replacement ->
+            assertNull(f.client.recoverScreenStream(old, null, "display") { true })
+            f.client.startFeedbackLoop()
+            assertTrue(f.readCSeq("POST /feedback", replacement.getInputStream().buffered()) > 0)
+        }
     }
 
     @Test fun q4DeclaresInputModeOncePerPhaseUsingTheFirstValidDevice() = Fixture().use { f ->
@@ -220,47 +325,226 @@ class RtspControlLoopbackTest {
         f.assertNoPending()
     }
 
-    @Test fun missedFeedbackLogsOnlyTheTimeoutAndLeavesTheSocketUsable() = Fixture().use { f ->
-        f.client.startFeedbackLoop()
-        val seq = f.readCSeq("POST /feedback")
-        assertTrue(f.feedbackExit.await(15, TimeUnit.SECONDS))
-        val diagnostic = f.logs.single { it.startsWith("CONNECT-DIAG: feedback ended") }
-        assertTrue(diagnostic.contains("stage=WAIT_TIMEOUT error=IOException"))
-        assertTrue(diagnostic.contains("owner=${System.identityHashCode(f.controlSocket())}"))
-        assertTrue(diagnostic.contains("generation="))
-        assertTrue(diagnostic.substringAfter("elapsedMs=").substringBefore(' ').toLong() >= 9_900)
+    @Test fun endpointAnnouncementsNeverCloseAnIdleOrBusyControlConnection() = Fixture().use { f ->
+        val owner = f.controlSocket()
+        val endpoint = f.client.currentEndpoint
+        assertTrue(f.client.updateEndpoint(endpoint.copy(airPlayPort = 7001), "idle"))
         assertTrue(f.client.controlConnectionAlive)
-        f.assertNoPending()
-        // A late reply cannot wake a new waiter. The next request is the explicit RECORD.
-        f.respond(seq, "200 OK", "late")
-        val next = f.calls.submit<Boolean> { f.client.record() }
-        assertEquals(seq + 1, f.readCSeq("RECORD"))
-        f.respond(seq + 1, "200 OK", "record")
-        assertTrue(next.get(3, TimeUnit.SECONDS))
+        val response = f.calls.submit<Boolean> { f.client.record() }
+        val seq = f.readCSeq("RECORD /")
+        assertTrue(f.client.updateEndpoint(endpoint.copy(airPlayPort = 7002), "busy"))
+        f.respond(seq, "200 OK", "recorded")
+        assertTrue(response.get(3, TimeUnit.SECONDS))
+        assertTrue(f.controlSocket() === owner)
+        assertEquals(7002, f.client.currentEndpoint.airPlayPort)
+    }
+
+    @Test fun isolatedFeedbackTimeoutRecoversOnTheSameSocket() = Fixture().use { f ->
+        val owner = f.controlSocket()
+        val reasons = ConcurrentLinkedQueue<String>()
+        f.client.onControlTerminated = { reasons.add(it) }
+        f.client.startFeedbackLoop(intervalMillis = 250)
+        val seq = f.readCSeq("POST /feedback")
+        val retry = f.readCSeq("POST /feedback")
+        assertEquals(seq + 1, retry)
+        f.respond(seq, "410 Gone", "late")
+        f.respond(retry, "200 OK", "recovered")
+        assertEquals(retry + 1, f.readCSeq("POST /feedback"))
+        assertFalse(f.logs.any { it.contains("feedback #1 [RTSP/1.0 410") })
+        assertTrue(f.logs.any { it.contains("feedback #1 [RTSP/1.0 200 OK]") })
+        assertTrue(f.controlSocket() === owner)
+        assertTrue(reasons.isEmpty())
+    }
+
+    @Test fun consecutiveLateRepliesKeepControlAliveWithoutCompletingTheNextRequest() = Fixture().use { f ->
+        val owner = f.controlSocket()
+        f.client.startFeedbackLoop(intervalMillis = 200)
+        var previous = f.readCSeq("POST /feedback")
+        repeat(3) {
+            val next = f.readCSeq("POST /feedback")
+            f.respond(previous, "410 Gone", "late")
+            previous = next
+        }
+        f.respond(previous, "200 OK", "current")
+        assertEquals(previous + 1, f.readCSeq("POST /feedback"))
+        assertTrue(f.controlSocket() === owner)
+        assertTrue(f.logs.any { it.contains("feedback #1 [RTSP/1.0 200 OK]") })
+        assertFalse(f.logs.any { it.contains("feedback #1 [RTSP/1.0 410") })
     }
 
     @Test fun feedbackWriteFailureReportsStageWithoutLoggingExceptionText() = Fixture().use { f ->
+        val reasons = ConcurrentLinkedQueue<String>()
+        val ended = CountDownLatch(1)
+        f.client.onControlTerminated = { reasons.add(it); ended.countDown() }
         f.controlSocket().shutdownOutput()
         f.client.startFeedbackLoop()
         assertTrue(f.feedbackExit.await(3, TimeUnit.SECONDS))
+        assertTrue(ended.await(3, TimeUnit.SECONDS))
         val diagnostic = f.logs.single { it.startsWith("CONNECT-DIAG: feedback ended") }
-        assertTrue(diagnostic.contains("stage=WRITE error=SocketException elapsedMs="))
+        assertTrue(diagnostic.contains("stage=WRITE error=SocketException"))
         assertFalse(diagnostic.contains("shutdown", ignoreCase = true))
+        assertEquals(listOf("feedback-write-failed"), reasons.toList())
+        assertFalse(f.client.controlConnectionAlive)
         f.assertNoPending()
+    }
+
+    // Run the request clock at 20x so the missing replies span more than 10 seconds of phone time.
+    @Test fun unansweredFeedbackStaysOnOneSocketAndOnlyPeerEofRetiresIt() = Fixture { System.nanoTime() / 50_000 }.use { f ->
+        val reports = ConcurrentLinkedQueue<Pair<String, Boolean>>()
+        val ended = CountDownLatch(1)
+        val locks = listOf("connectionLock", "closeLock", "rtspWriteLock").map { requireNotNull(f.field(it)) }
+        f.client.onControlTerminated = { reason ->
+            reports.add(reason to locks.any { Thread.holdsLock(it) })
+            ended.countDown()
+        }
+        val owner = f.controlSocket()
+        val started = System.nanoTime()
+        repeat(2) { f.client.startFeedbackLoop(intervalMillis = 100) }
+        val first = f.readCSeq("POST /feedback")
+        val reader = f.field("readerThread") as Thread
+        val pending = f.field("pendingResponses") as Map<*, *>
+        for (i in 1..10) {
+            assertEquals(first + i, f.readCSeq("POST /feedback"))
+            assertTrue(pending.size <= 1)
+        }
+        assertTrue(System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(1))
+        assertTrue(f.controlSocket() === owner)
+        assertTrue(reports.isEmpty())
+        assertFalse(f.logs.any { it.contains("feedback retrying") })
+        f.peer.shutdownOutput()
+        assertTrue(ended.await(3, TimeUnit.SECONDS))
+        reader.join(3_000)
+        assertEquals(listOf("control-reader-eof" to false), reports.toList())
+        assertFalse(f.client.controlConnectionAlive)
+        f.assertNoPending()
+    }
+
+    @Test fun missingFeedbackDoesNotBlockRecordOnTheSameControlSocket() = Fixture().use { f ->
+        val reasons = ConcurrentLinkedQueue<String>()
+        f.client.onControlTerminated = { reasons.add(it) }
+        f.client.startFeedbackLoop(intervalMillis = 200)
+        f.readCSeq("POST /feedback")
+        f.readCSeq("POST /feedback")
+        val record = f.calls.submit<Boolean> { f.client.record() }
+        f.respond(f.readCSeq("RECORD"), "200 OK", "live-control")
+        assertTrue(record.get(3, TimeUnit.SECONDS))
+        f.readCSeq("POST /feedback")
+        f.respond(f.readCSeq("POST /feedback"), "200 OK", "feedback-recovered")
+        f.readCSeq("POST /feedback")
+        assertTrue(f.client.controlConnectionAlive)
+        assertTrue(reasons.isEmpty())
     }
 
     @Test fun cancellationAndPeerEofDoNotProduceSpuriousFeedbackFailures() {
         for (eof in listOf(false, true)) Fixture().use { f ->
             val existing = Thread.getAllStackTraces().keys
+            val reasons = ConcurrentLinkedQueue<String>()
+            f.client.onControlTerminated = { reasons.add(it) }
             f.client.startFeedbackLoop()
             f.readCSeq("POST /feedback")
             val worker = Thread.getAllStackTraces().keys.single { it.name == "airplay-feedback" && it !in existing }
+            val reader = f.field("readerThread") as Thread
             val owner = System.identityHashCode(f.controlSocket())
             if (eof) f.peer.shutdownOutput() else f.client.dispose()
             worker.join(3_000)
+            reader.join(3_000)
             assertFalse(worker.isAlive)
             assertEquals(eof, f.logs.any { it.contains("control-reader ended reason=EOF") && it.contains("owner=$owner") })
             assertFalse(f.logs.any { it.contains("feedback ended") })
+            assertEquals(if (eof) listOf("control-reader-eof") else emptyList<String>(), reasons.toList())
         }
+    }
+
+    @Test fun readerIOExceptionNotifiesOnceWithoutWaitingForFeedbackTimeout() = Fixture().use { f ->
+        val reasons = ConcurrentLinkedQueue<String>()
+        val ended = CountDownLatch(1)
+        f.client.onControlTerminated = {
+            reasons.add(it)
+            ended.countDown()
+        }
+        f.controlSocket().soTimeout = 350
+        f.client.startFeedbackLoop()
+        f.readCSeq("POST /feedback")
+        assertTrue(ended.await(3, TimeUnit.SECONDS))
+        assertEquals(listOf("control-reader-io"), reasons.toList())
+        assertFalse(f.client.controlConnectionAlive)
+        assertFalse(f.logs.any { it.contains("feedback ended") })
+        f.assertNoPending()
+    }
+
+    @Test fun readerEofBeforeFeedbackRetiresControlWithoutNotifyingSessionOwner() = Fixture().use { f ->
+        val reasons = ConcurrentLinkedQueue<String>()
+        f.client.onControlTerminated = { reasons.add(it) }
+        val record = f.calls.submit<Boolean> { f.client.record() }
+        f.readCSeq("RECORD")
+        val reader = f.field("readerThread") as Thread
+        f.peer.shutdownOutput()
+        assertFalse(record.get(3, TimeUnit.SECONDS))
+        reader.join(3_000)
+        assertFalse(reader.isAlive)
+        assertFalse(f.client.controlConnectionAlive)
+        assertTrue(reasons.isEmpty())
+    }
+
+    @Test fun staleReaderTerminationCannotRetireReplacement() = Fixture().use { f ->
+        val reasons = ConcurrentLinkedQueue<String>()
+        val observedEof = CountDownLatch(1)
+        val gate = Any()
+        f.client.onControlTerminated = { reasons.add(it) }
+        f.onLog = { log ->
+            if (log.startsWith("CONNECT-DIAG: control-reader ended reason=EOF")) {
+                observedEof.countDown()
+                synchronized(gate) { Unit }
+            }
+        }
+        f.client.startFeedbackLoop()
+        f.readCSeq("POST /feedback")
+        val oldReader = f.field("readerThread") as Thread
+        val replacement = synchronized(gate) {
+            f.peer.shutdownOutput()
+            assertTrue(observedEof.await(3, TimeUnit.SECONDS))
+            f.client.close()
+            f.reconnect()
+        }
+        replacement.use {
+            f.client.startFeedbackLoop()
+            f.readCSeq("POST /feedback", it.getInputStream().buffered())
+            oldReader.join(3_000)
+            assertFalse(oldReader.isAlive)
+            assertTrue(f.client.controlConnectionAlive)
+            assertTrue(reasons.isEmpty())
+        }
+    }
+
+    @Test fun feedbackWaitingForWriteCannotSendAfterItsConnectionIsRetired() = Fixture().use { f ->
+        val reasons = ConcurrentLinkedQueue<String>()
+        f.client.onControlTerminated = { reasons.add(it) }
+        val existing = Thread.getAllStackTraces().keys
+        val closing = f.calls.submit<Unit> {
+            // Starting the reader is blocked behind the same lock as writing requests.
+            waitUntil { Thread.getAllStackTraces().keys.any { it.name == "airplay-feedback" && it !in existing && it.state == Thread.State.BLOCKED } }
+            f.client.close()
+        }
+        synchronized(requireNotNull(f.field("rtspWriteLock"))) {
+            f.client.startFeedbackLoop()
+            waitUntil { !f.client.controlConnectionAlive }
+        }
+        closing.get(3, TimeUnit.SECONDS)
+        try {
+            assertEquals(-1, f.peer.getInputStream().read())
+        } catch (_: SocketException) {
+            // A retired socket can also end with RST.
+        }
+        f.reconnect().use {
+            f.client.startFeedbackLoop()
+            assertEquals(1, f.readCSeq("POST /feedback", it.getInputStream().buffered()))
+            assertTrue(reasons.isEmpty())
+        }
+    }
+
+    private fun waitUntil(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (!condition() && System.nanoTime() < deadline) Thread.sleep(5)
+        assertTrue(condition())
     }
 }

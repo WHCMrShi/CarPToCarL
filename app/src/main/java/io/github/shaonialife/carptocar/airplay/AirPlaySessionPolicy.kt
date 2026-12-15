@@ -1,37 +1,5 @@
 package io.github.shaonialife.carptocar.airplay
 
-/**
- * 两条「2026-11-06 实车踩出来的」纯策略。
- *
- * 为什么单独拎出来：它们都是「一次晚到报文 / 一个错误码 → 整轮连接报废」的判定点，
- * 出错时日志看起来完全正常（配对失败、明文兜底、锁 15 分钟全是既有文案），
- * 只有把规则写成纯函数才测得出来。现场复现见
- * `CarPToCarL-log-20261106-164713.txt` 16:46:38 ~ 16:46:38.734。
- */
-internal object AirPlaySessionPolicy {
-
-    /**
-     * 端点热更新（0x4301 晚到 / 配对期间 mDNS 刷新）时，能不能顺手关掉当前控制通道。
-     *
-     * **有交换在飞就不能关**：`close()` 会把等待中的 CSeq 直接判死。配对期间尤其致命——
-     * 2026-11-06 16:46 的现场：
-     * ```
-     * 16:46:38.164  iAP2 0x4301 晚到
-     * 16:46:38.170  端点更新（0x4301 晚到）…        ← 这里 close()
-     * 16:46:38.170  控制通道关闭——唤醒 1 个待响应请求
-     * 16:46:38.171  pair-setup 失败（控制通道已关闭（CSeq=2 POST /pair-setup））
-     * ```
-     * M1→M3 中间被掐断 ⇒ 车机对重试回 Error=3（退避）⇒ 我们抢先 pair-verify 拿到
-     * Error=2 ⇒ 被记成「车机确定性拒绝」⇒ 锁 15 分钟 + 降级明文会话（4 秒后被车机拆链）。
-     *
-     * 配对循环每轮起步前自己会 `close()`，所以配对期间只改端点字段、下一轮自然生效。
-     */
-    fun deferEndpointClose(
-        pairingInProgress: Boolean,
-        pendingRequests: Int,
-    ): Boolean = pairingInProgress || pendingRequests > 0
-}
-
 /** pair-setup 拿到错误码之后的下一步。 */
 internal enum class PairSetupNext {
     /** 车机已存我们的公钥（Error=2）或 403：换新连接直接 pair-verify。 */

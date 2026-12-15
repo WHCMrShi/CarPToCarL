@@ -215,17 +215,23 @@ class Iap2BluetoothServer(
                 }
             }
             if (owner == null) { runCatching { socket.close() }; continue }
-            // Inbound is never queued behind local release/dial. Cancel only the obsolete dial's socket.
-            BtProfiles.cancelObsoleteAction()
+            // An inbound owner cancels only the obsolete outbound dial.
+            BtOutbound.cancelObsoleteAction()
             log("BT-LIFECYCLE: accepted direction=inbound owner=${owner.id}")
-            Thread({ runSession(socket, owner, epoch, callbacks) }, "iap2-bt-session").apply {
+            Thread({ runSession(socket, peerAddress, owner, epoch, callbacks) }, "iap2-bt-session").apply {
                 isDaemon = true
                 start()
             }
         }
     }
 
-    private fun runSession(socket: BluetoothSocket, owner: BtLinkOwnership.Token, epoch: Long, callbacks: BtSessionCallbacks) {
+    private fun runSession(
+        socket: BluetoothSocket,
+        peerAddress: String?,
+        owner: BtLinkOwnership.Token,
+        epoch: Long,
+        callbacks: BtSessionCallbacks,
+    ) {
         var channel: Iap2LinkChannel? = null
         try {
             synchronized(lifecycle) {
@@ -260,27 +266,25 @@ class Iap2BluetoothServer(
             if (owner.finish() && owner.isCurrent) {
                 log("BT-LIFECYCLE: closed direction=inbound owner=${owner.id} ageMs=${android.os.SystemClock.elapsedRealtime() - owner.startedAt} ready=${owner.ready}")
                 callbacks.closed(owner)
+                if (running && listenerEpoch == epoch && callbacks.current() && BtSessionGate.sessionActive &&
+                    BtDialPolicy.matchesTarget(targetProvider()?.address, peerAddress)) {
+                    BtSessionGate.noteLinkLost(peerAddress, owner)
+                }
             }
         }
-    }
-
-    /** 主动结束当前 BT 控制会话（不影响监听）。用于 AirPlay 配对前复现控制通道退役状态。 */
-    fun detachCurrentSession() {
-        val socket = synchronized(lifecycle) {
-            activeOwner?.retire()
-            activeOwner = null
-            senderSession = null; availabilityCommand = null
-            activeChannel = null
-            activeSocket.also { activeSocket = null }
-        }
-        runCatching { socket?.close() }
-
     }
 
     fun stop() = synchronized(lifecycle) {
         running = false
         listenerEpoch++
-        detachCurrentSession()
+        activeOwner?.retire()
+        activeOwner = null
+        senderSession = null
+        availabilityCommand = null
+        activeChannel = null
+        val socket = activeSocket
+        activeSocket = null
+        runCatching { socket?.close() }
         identityProbe.stop()
         serverSocket.getAndSet(null)?.let { runCatching { it.close() } }
         log("BT: 监听已停止")

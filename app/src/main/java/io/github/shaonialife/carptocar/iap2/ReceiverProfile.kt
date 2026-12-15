@@ -40,10 +40,10 @@ object ReceiverProfile {
         /** 280 时代：声明支持配对，但也可以走明文。 */
         OPTIONAL("配对可选"),
 
-        /** 现代：先配对，失败才降级（保持既有行为）。 */
+        /** 现代车机使用配对后的控制连接。 */
         REQUIRED("必须配对"),
 
-        /** 信号缺失：先试配对（保守），失败再降级。 */
+        /** 信号缺失时先试配对。 */
         UNKNOWN("先配对（信号缺失）"),
     }
 
@@ -171,7 +171,7 @@ object ReceiverProfile {
         when (era) {
             Era.PRE_HOMEKIT -> PairingPolicy.PLAINTEXT_ONLY
             // 280 时代：声明支持配对但也能走明文。本项目无实车证据把「280 档」与现役车机
-            // 分开（两者都是「先配对，失败降级」），因此 [classify] 目前不产出这个值；
+            // 分开，因此 [classify] 目前不产出这个值；
             // 保留映射是为了将来拿到实车证据时只改 classify，调用侧一行都不用动。
             Era.OPTIONAL_PAIRING -> PairingPolicy.OPTIONAL
             Era.MODERN -> PairingPolicy.REQUIRED
@@ -201,7 +201,7 @@ object ReceiverProfile {
         val airplay =
             when (profile.pairingPolicy) {
                 PairingPolicy.PLAINTEXT_ONLY -> "AirPlay 直接 et=NONE 明文（跳过 pair-setup）"
-                PairingPolicy.REQUIRED -> "AirPlay 先配对，失败才降级明文"
+                PairingPolicy.REQUIRED -> "AirPlay 先配对，验证成功后建立加密会话"
                 PairingPolicy.OPTIONAL -> "AirPlay 配对可选（仍先配对）"
                 PairingPolicy.UNKNOWN -> "AirPlay 先配对（信号缺失，保守）"
             }

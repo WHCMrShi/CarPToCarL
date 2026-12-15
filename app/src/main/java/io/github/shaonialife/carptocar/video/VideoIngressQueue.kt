@@ -113,7 +113,7 @@ internal class VideoIngressQueue(
             resetLocked(Drop.CLOSE)
             lock.notifyAll()
         }
-        worker.interrupt()
+        if (worker !== Thread.currentThread()) worker.interrupt()
         // 短会话可能在首个 VIDEO-PATH 窗口之前结束。关停清队不算作传输过载。
         log("VIDEO-QUEUE: final=true ${describe(clock())}")
     }

@@ -5,7 +5,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -254,13 +253,13 @@ class VideoConfigStateTest {
         val out = Output(); val s = sender(out)
         try {
             out.fail = true
-            try { config(s,sps+pps,out); fail("write should fail") }
-            catch (error: InvocationTargetException) { assertTrue(error.cause is IOException) }
+            assertFalse(s.submitSourceH264(sps + pps + idr, true))
             assertNull(field(s,"sentSps")); assertNull(field(s,"sentPps"))
             assertNull(field(s,"cachedCsd")); assertEquals(false,field(s,"configSent"))
-            out.fail=false
-            assertTrue(s.submitSourceH264(sps+pps+idr,true))
-            assertEquals(1,out.configs)
+            assertFalse(s.isRunning)
+            out.fail = false
+            assertFalse(s.submitSourceH264(sps + pps + idr, true))
+            assertEquals(0, out.configs)
         } finally { s.stop() }
     }
     @Test fun newConfigInvalidatesOldIdleIdrAndOwnsInputBytes() {

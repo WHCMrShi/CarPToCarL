@@ -30,7 +30,7 @@ object TargetDevicePrefs {
         context: Context,
         target: Target,
     ) {
-        BtProfiles.invalidatePendingOperations()
+        BtOutbound.invalidatePendingOperations()
         CarApproachPrefs.clearAclObservation()
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit()

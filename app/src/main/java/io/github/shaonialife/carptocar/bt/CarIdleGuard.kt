@@ -64,8 +64,10 @@ object CarIdleGuard {
     /** 起 30 秒计时（重复广播保留较早期限，不延长恢复窗口）。 */
     @Synchronized
     fun schedule(context: Context) {
-        state(context).disconnected(SystemClock.elapsedRealtime())
-        persist(context)
+        val budget = state(context)
+        val previous = budget.deadline
+        budget.disconnected(SystemClock.elapsedRealtime())
+        if (budget.deadline != previous) persist(context)
     }
 
     private fun persist(context: Context) {
@@ -126,7 +128,7 @@ object CarIdleGuard {
         val target = TargetDevicePrefs.get(context)?.address
         val protocolPresent = BtSessionGate.iap2Ready && BtSessionGate.activePeerAddress?.let { target == null || it.equals(target, true) } == true
         val aclPresent = CarApproachPrefs.aclConnected(context)
-        val streaming = SessionController.isStreaming()
+        val streaming = SessionController.hasActiveTransport()
         if (source == "alarm" && previousDeadline == 0L) return false
         val expired = state.expired(now, aclPresent || protocolPresent || streaming)
         if (state.deadline != previousDeadline) persist(context)
@@ -145,10 +147,10 @@ object CarIdleGuard {
         if (!CarIdlePolicy.shouldStopConnections(verdict)) return false
         if (generation != stopGeneration || CarApproachPrefs.aclConnected(context) ||
             (BtSessionGate.iap2Ready && BtSessionGate.activePeerAddress?.let { target == null || it.equals(target, true) } == true) ||
-            SessionController.isStreaming()) return false
+            SessionController.hasActiveTransport()) return false
         shutdown(
             context,
-            reason = "无目标蓝牙、无画面且等待预算已到期（保留界面，停止重试并释放保活资源）",
+            reason = "无目标蓝牙、无控制或视频连接且等待预算已到期（保留界面，停止重试并释放保活资源）",
             killProcess = false,
             // 车机确实走了：ACL 断开时已解除抑制，这里不必再动，保持「下次靠近可再拉起」。
             suppressAutoStart = false,

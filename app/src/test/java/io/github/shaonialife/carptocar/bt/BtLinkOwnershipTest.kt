@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BtLinkOwnershipTest {
+    @Test fun expiredGraceCannotCancelDuringAReplacementLink() {
+        val links = BtLinkOwnership { 1L }
+        val old = links.claim("outbound")!!
+        assertTrue(old.finish())
+        assertTrue(old.canCancelSetup(false))
+        val replacement = links.claim("inbound")!!
+        assertFalse(old.canCancelSetup(true))
+        replacement.markReady()
+        assertFalse(old.canCancelSetup(true))
+        assertTrue(replacement.finish())
+        assertFalse(old.canCancelSetup(false))
+        assertTrue(old.canCancelSetup(true))
+    }
+
     @Test fun stoppedInboundCannotPublishOrCloseItsSuccessor() {
         val links = BtLinkOwnership { 1L }
         val old = links.claim("inbound")!!

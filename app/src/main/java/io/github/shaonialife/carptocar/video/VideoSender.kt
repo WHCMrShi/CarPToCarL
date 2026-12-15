@@ -9,6 +9,8 @@ import io.github.shaonialife.carptocar.airplay.BinaryPlist
 import io.github.shaonialife.carptocar.airplay.StreamFrameCipher
 import io.github.shaonialife.carptocar.net.TcpLiveness
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -41,7 +43,7 @@ class VideoSender(
     /** 目标帧率（30/60）：编码器元数据 + 60fps 提码率；实际节奏由合成器驱动。 */
     private val targetFps: Int = 30,
     private val log: (String) -> Unit,
-    /** 推流自然结束（对端断开等）时回调——CarPlay 会话真实结束的信号。 */
+    /** 当前屏幕流意外结束。由会话所有者决定如何重建。 */
     private val onEnded: ((VideoSender) -> Unit)? = null,
     /**
      * 屏幕流内 keepAlive 帧是否携带统计体（车机 /info 的 `keepAliveSendStatsAsBody`）。
@@ -78,10 +80,10 @@ class VideoSender(
     private val height: Int = (height / 2) * 2
     @Volatile
     private var socket: Socket? = null
-
-    /** 正在重连数据口：保活线程据此跳过写入，避免抢在 socket 置空窗口期抛错自杀。 */
-    @Volatile
-    private var reconnecting = false
+    private val lifecycleLock = Any()
+    private var dialStarted = false
+    private var dialInProgress = false
+    private var retired = false
 
     /** 「画布 ≠ 码流」的提示每轮会话只打一次（config 会随每个 IDR 重发，否则刷屏）。 */
     @Volatile
@@ -92,13 +94,9 @@ class VideoSender(
      * 视频数据口的**唯一写锁**。
      *
      * 直通模式下有两条线程会往同一个 socket 写字节：CarLife 帧线程（[submitH264]）
-     * 和屏保活线程（[passthroughKeepAliveLoop]：keepAlive + 空闲重发 IDR）。
+     * 和屏保活线程（[keepAliveLoop]：keepAlive + 空闲重发 IDR）。
      * 不加锁时两边的 `write(header)` / `write(body)` 会交错，接收端拿到的就是一帧
      * 半 A 半 B 的乱码 —— ChaCha20-Poly1305 的 tag 校验必然失败。
-     *
-     * WinPlay 1.2.4 实测（2026-10-25）：`视频帧认证失败 → 视频通道正在重新连接 →
-     * 8s 后 视频通道恢复超时 → 整轮会话关闭`，几乎每次都紧跟在空闲重发之后
-     * （如 18:24:58.887 重发 IDR → 18:24:58.912 Connection reset）。
      *
      * 锁的范围必须包含「构造头 + 加密 + 写字节 + frameCounter 自增」：
      * 只锁写字节仍会让加密时的计数器与落地顺序错位，接收端按到达顺序解密同样失败。
@@ -126,7 +124,7 @@ class VideoSender(
     }
 
     private fun sourceWritten(sourceGeneration: Long, idr: Boolean) {
-        if (!q4Handover.isSourceCurrent(sourceGeneration)) return
+        if (!running.get() || !q4Handover.isSourceCurrent(sourceGeneration)) return
         if (idr && configSent) onSourceIdrWritten?.invoke()
         if (idr && configSent) sourceKeyFrames.written(sourceGeneration)?.let {
             log("KEYFRAME-DIAG: IDR_WRITTEN generation=$sourceGeneration elapsedMs=${uptimeMillis() - it.at}; decode unconfirmed")
@@ -137,89 +135,71 @@ class VideoSender(
             .onFailure { log("Q4-HANDOVER: dispatch failed - ${it.javaClass.simpleName}") }
     }
 
-    private val writeDeadline = WriteDeadline<Socket>()
     @Volatile private var sourceQueue: VideoIngressQueue? = null
 
-    private class OwnedOutput(val owner: Socket, private val stream: java.io.OutputStream) : java.io.OutputStream() {
+    private class OwnedOutput(val owner: Socket) : OutputStream() {
+        private val stream by lazy(LazyThreadSafetyMode.NONE) { owner.getOutputStream() }
         override fun write(value: Int) = stream.write(value)
         override fun write(bytes: ByteArray, offset: Int, length: Int) = stream.write(bytes, offset, length)
         override fun flush() = stream.flush()
     }
 
-    private fun captureOutput(): OwnedOutput? {
-        val owner = socket ?: return null
-        return OwnedOutput(owner, owner.getOutputStream())
+    private class RetiredOutput : IOException("video output retired")
+
+    private class TransportFailure(val owner: Socket, val kind: String, cause: IOException) : IOException(cause)
+
+    // 每个发送器只拥有一个数据口。首次写入时才在 writePacket 的异常处理范围内取流。
+    private val sessionOutput by lazy { socket?.let(::OwnedOutput) }
+
+    // Catch outside submissionLock and writeLock so the session owner can retire resources.
+    private inline fun <T> withVideoOutput(fallback: T, body: () -> T): T = try {
+        body()
+    } catch (_: RetiredOutput) {
+        fallback
+    } catch (error: TransportFailure) {
+        retire(error.owner, error.kind, error.cause?.message)
+        fallback
     }
 
-    private val stageWindow = io.github.shaonialife.carptocar.util.MediaStageWindow("video scope=frame-config-keepalive", 100_000_000L)
-    private var stageSealNs = 0L
-    private var stageSendNs = 0L
-
-    private fun writeStream(kind: String, output: java.io.OutputStream, body: () -> Unit) {
-        val waiting = System.nanoTime()
-        var acquired = waiting
-        var finished = waiting
-        var seal = 0L
-        var send = 0L
-        try {
-            synchronized(writeLock) {
-                acquired = System.nanoTime()
-                val owner = socket ?: throw java.io.IOException("video socket retired")
-                if ((output as? OwnedOutput)?.owner?.let { it !== owner } == true) {
-                    throw java.io.IOException("stale video output")
-                }
-                stageSealNs = 0; stageSendNs = 0
-                val lease = writeDeadline.begin(owner, kind, acquired / 1_000_000)
-                try { body() } finally {
-                    writeDeadline.finish(lease)
-                    seal = stageSealNs; send = stageSendNs
-                    finished = System.nanoTime()
-                }
-            }
-        } finally {
-            if (finished < acquired) finished = System.nanoTime()
-            stageWindow.record(finished, acquired - waiting, finished - acquired, seal, send)?.let(log)
+    /** 先校验归属，再推进加密计数。阻塞时间无法区分本机停顿、临时背压和断链。 */
+    private inline fun withWriter(output: OutputStream, body: (Socket) -> Unit) {
+        synchronized(writeLock) {
+            val owner = socket ?: throw RetiredOutput()
+            if (owner.isClosed || (output is OwnedOutput && output.owner !== owner)) throw RetiredOutput()
+            body(owner)
         }
     }
-    private fun startWriteWatchdog() {
-        Thread({
-            try {
-                var reportAt = System.nanoTime() / 1_000_000
-                while (running.get()) {
-                    Thread.sleep(250)
-                    val now = System.nanoTime() / 1_000_000
-                    if (now - reportAt >= 5_000) {
-                        log("VIDEO-PATH: wireFrames=$framesSent sourceSeen=${realSourceSeen.get()} queue=[${sourceQueue?.describe(System.nanoTime())}] write=[${writeDeadline.describe(now)}]")
-                        reportAt = now
-                    }
-                    val lease = writeDeadline.overdue(now) ?: continue
-                    log("VIDEO-WRITE: timeout kind=${lease.kind} elapsedMs=${now - lease.startedAt}; closing owned socket to unblock writer")
-                    // Close the captured socket only; a replacement belongs to another write.
-                    runCatching { lease.owner.close() }
-                }
-            } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-        }, "video-write-watch").apply { isDaemon = true; start() }
+
+    /** 仅把实际取流、写入和刷新失败判为传输失败，组包和加密不在此范围内。 */
+    private fun writePacket(
+        owner: Socket,
+        kind: String,
+        output: OutputStream,
+        bytes: ByteArray,
+        size: Int = bytes.size,
+        body: ByteArray? = null,
+    ) {
+        try {
+            output.write(bytes, 0, size)
+            if (body != null) output.write(body)
+            output.flush()
+        } catch (error: IOException) {
+            // 消息可能只写了一部分，不能让下一帧接着写到这个数据口。
+            runCatching { owner.close() }
+            throw TransportFailure(owner, kind, error)
+        }
     }
+
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
     private val running = AtomicBoolean(false)
 
-    /**
-     * [onEnded] 是否已触发过（只触发一次）。
-     *
-     * 保活线程和帧线程都能到达收尾路径，只允许一次主辅音频和显示资源清理。
-     */
-    private val ended = AtomicBoolean(false)
     private var frameCounter = 0L
 
     /**
      * VideoConfig 是否已发出。
      *
-     * 写它的是**帧线程 / 重连线程**（`sendConfigFromNals`、`reconnectDataPort`），
-     * 读它的却是**保活线程**（[maybeResendIdleFrame] → [sendFrameFromNals]）——
-     * 普通字段的写对别的线程不保证可见：保活线程可能一直看到旧的 false 而把
-     * 空闲重发全丢掉（表现是「画面静止 30 秒后车机拆链」），也可能在重连后仍看到
-     * true 而漏发新 config（表现是「重连后一帧都过不去」）。
+     * 写入配置和源切换会更新它，保活线程读取它以决定是否可以补帧。
      */
     @Volatile
     private var configSent = false
@@ -265,7 +245,7 @@ class VideoSender(
     /**
      * 开始「等 IDR」的时刻（uptimeMillis），配合 [WAIT_KEY_FRAME_TIMEOUT_MS] 做超时兜底。
      *
-     * 三处置位（新会话 / 视频通道重连 / 源重启）都要一起更新，否则超时判断会用到上一轮的
+     * 置位时都要一起更新，否则超时判断会用到上一轮的
      * 旧时刻，表现为「刚置位就判定超时、P 帧直接放行」——比不等更糟（等了个寂寞）。
      */
     @Volatile
@@ -334,92 +314,39 @@ class VideoSender(
     val framesSentTotal: Long get() = framesSent
 
     /**
-     * 提前建立屏幕数据端口 TCP 连接（幂等）。
+     * 屏幕 SETUP 返回端口后立即连接，后续启动复用同一条 TCP 连接。
      *
-     * 车机看门狗（2026-10-17 奥迪实测）：屏幕流 SETUP 之后 ~2s 内数据端口必须连上，
-     * 否则直接 reset 控制通道拆掉整轮会话。音频 SETUP 本身要 ~2.1s，若排在它后面，
-     * 端口连接必然迟到——所以协商音频前先调本方法。catplay 亦然（视频 SETUP 后立即
-     * finish_tx 连流，再协商音频）。
+     * P3873 的屏幕线程只接受一次连接，成功后即关闭监听。每个发送器只为本次 SETUP 拨号一次。
      */
     fun openDataPort(): Boolean {
-        val existing = socket
-        if (existing != null && !existing.isClosed) return true
+        val client = synchronized(lifecycleLock) {
+            if (retired || dialInProgress) return false
+            socket?.let { return !it.isClosed }
+            if (dialStarted) return false
+            dialStarted = true
+            dialInProgress = true
+            Socket().also { socket = it }
+        }
         return try {
-            val client = Socket()
             client.connect(InetSocketAddress(host, dataPort), 5_000)
             client.tcpNoDelay = true
-            // 视频口是单向长写：对端静默消失时写窗口会一直「写成功」直到内核缓冲填满，
-            // keepalive 让断链在 ~19s 内可见（进而触发 [reconnectDataPort] 的 8s 窗口补救）
+            // TCP 保活辅助发现单向视频连接的静默断链。
             TcpLiveness.configure(client, "视频数据口", log)
-            socket = client
-            log("VIDEO: 数据端口已连通 $host:$dataPort（等 RECORD 后启动编码器）")
+            synchronized(lifecycleLock) {
+                if (socket !== client) return false
+                dialInProgress = false
+            }
+            log("VIDEO: 数据端口已连通 $host:$dataPort（等 RECORD 后启动送帧）")
             true
         } catch (error: Exception) {
+            runCatching { client.close() }
+            synchronized(lifecycleLock) {
+                if (socket === client) socket = null
+                dialInProgress = false
+            }
             log("VIDEO: 数据端口连接失败 - ${error.message}")
             false
         }
-    }
-
-    /**
-     * 视频通道被接收端重置后重新拉起数据端口。
-     *
-     * 接收端的处理流程是「检测到解密失败 → 丢掉旧通道 → 重新监听同一端口 →
-     * 等手机连回来新通道（8s 内）→ 超时就关掉整轮会话」
-     * （WinPlay 1.2.4 日志：`视频帧认证失败 → 视频通道正在重新连接 → 视频通道恢复超时`）。
-     * 旧实现收到 reset 直接 [stop]，等于放弃这 8 秒窗口，于是每次解密失败都升级成
-     * 「整轮会话断开、要重新点启动连接」。
-     *
-     * 新通道视作新流：接收端会重建解密状态，计数器从 0 起算（AirPlay 视频帧的 AEAD
-     * nonce 不随包传输，双方只能各自按「本流第几帧」推算），所以这里必须把
-     * [frameCounter] 归零并重发 VideoConfig，否则重连后每一帧都会校验失败。
-     */
-    private fun reconnectDataPort(): Boolean {
-        if (!recoveryOwner.compareAndSet(false, true)) return true
-        reconnecting = true
-        try {
-            sourceQueue?.reset()
-            runCatching { socket?.close() }
-            socket = null
-            synchronized(writeLock) {
-                configSent = false
-                frameCounter = 0L
-                lastIdrNals = null
-                // 新通道 = 接收端重建解密与解码状态：同样要等一个 IDR 再喂帧。
-                beginAwaitingKeyFrame()
-            }
-            var attempt = 0
-            while (running.get() && attempt < DATA_RECONNECT_ATTEMPTS) {
-                attempt++
-                try {
-                    val client = Socket()
-                    client.connect(InetSocketAddress(host, dataPort), 2_000)
-                    client.tcpNoDelay = true
-                    TcpLiveness.configure(client, "视频数据口(重连)", log)
-                    socket = client
-                    log("VIDEO: 视频通道已重连（第 $attempt 次）——重发 VideoConfig，等下一个 IDR")
-                    return true
-                } catch (error: Exception) {
-                    log("VIDEO: 视频通道重连失败（第 $attempt 次）- ${error.message}")
-                    try {
-                        Thread.sleep(DATA_RECONNECT_GAP_MS)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        return false
-                    }
-                }
-            }
-            return false
-        } finally {
-            reconnecting = false
-            recoveryOwner.set(false)
-        }
-    }
-
-    private val recoveryOwner = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val failurePolicy = StreamFailurePolicy(::reconnectDataPort) { reason ->
-        log("CONNECT-DIAG: video terminal reason=$reason after bounded data-port recovery")
-        stop()
-        endOnce()
     }
 
     /**
@@ -444,22 +371,42 @@ class VideoSender(
                 openEncoder(bitrate, requestBaseline = true)
                     ?: openEncoder(bitrate, requestBaseline = false)
                     ?: throw IllegalStateException("没有可用的 H.264 编码器")
-            val surface = codec.createInputSurface()
-            codec.start()
-            encoder = codec
-            inputSurface = surface
-            ended.set(false)
-            runningSinceMs = uptimeMillis()
-            if (!running.getAndSet(true)) onRunningChanged()
-            lastKeepAliveAt = runningSinceMs
+            val surface = try {
+                codec.createInputSurface().also { input ->
+                    try {
+                        codec.start()
+                    } catch (error: Exception) {
+                        runCatching { input.release() }
+                        throw error
+                    }
+                }
+            } catch (error: Exception) {
+                runCatching { codec.release() }
+                throw error
+            }
+            val installed = synchronized(lifecycleLock) {
+                if (retired || running.get()) false else {
+                    encoder = codec
+                    inputSurface = surface
+                    markRunning()
+                    true
+                }
+            }
+            if (!installed) {
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+                runCatching { surface.release() }
+                return running.get()
+            }
+            onRunningChanged()
 
             onSurfaceReady(surface)
 
-            Thread({ drainEncoder() }, "video-drain").apply {
+            Thread({ drainEncoder(codec) }, "video-drain").apply {
                 isDaemon = true
                 start()
             }
-            true
+            running.get()
         } catch (error: Exception) {
             log("VIDEO: 启动失败 - ${error.message}")
             stop()
@@ -540,20 +487,47 @@ class VideoSender(
             else -> "0x%X".format(level)
         }
 
-    fun stop() {
-        if (running.getAndSet(false)) onRunningChanged()
+    fun stop() = retire()
+
+    private fun retire(failedOwner: Socket? = null, kind: String? = null, detail: String? = null) {
+        val owner: Socket?
+        val queue: VideoIngressQueue?
+        val codec: MediaCodec?
+        val surface: Surface?
+        val wasRunning: Boolean
+        synchronized(lifecycleLock) {
+            if (retired || (failedOwner != null && (!running.get() || socket !== failedOwner))) return
+            retired = true
+            wasRunning = running.getAndSet(false)
+            owner = socket
+            socket = null
+            queue = sourceQueue
+            sourceQueue = null
+            codec = encoder
+            encoder = null
+            surface = inputSurface
+            inputSurface = null
+            passthrough = false
+        }
+        // Close first to release any blocked writer without taking submissionLock or writeLock.
+        runCatching { owner?.close() }
         sourceKeyFrames.reset()
         q4Handover.retire()
-        sourceQueue?.close()
-        sourceQueue = null
-        passthrough = false
-        runCatching { encoder?.stop() }
-        runCatching { encoder?.release() }
-        encoder = null
-        runCatching { inputSurface?.release() }
-        inputSurface = null
-        runCatching { socket?.close() }
-        socket = null
+        queue?.close()
+        runCatching { codec?.stop() }
+        runCatching { codec?.release() }
+        runCatching { surface?.release() }
+        if (wasRunning) runCatching { onRunningChanged() }
+        if (kind != null) {
+            log("CONNECT-DIAG: video terminal reason=$kind detail=${detail.orEmpty()}")
+            runCatching { onEnded?.invoke(this) }
+        }
+    }
+
+    private fun markRunning() {
+        runningSinceMs = uptimeMillis()
+        lastKeepAliveAt = runningSinceMs
+        running.set(true)
     }
 
     /**
@@ -572,72 +546,59 @@ class VideoSender(
     fun startPassthrough(): Boolean {
         if (running.get()) return true
         if (!openDataPort()) return false
-        passthrough = true
-        realSourceSeen.set(false)
-        sourceKeyFrames.reset()
-        q4Handover.retire()
-        ended.set(false)
-        runningSinceMs = uptimeMillis()
-        if (!running.getAndSet(true)) onRunningChanged()
-        lastKeepAliveAt = runningSinceMs
-        // 新一轮会话：上一轮的「最后一帧」不能拿来重发（车机解码器已重建，
-        // 旧 IDR 的 SPS/PPS 与本轮 avcC 可能不一致）。
-        lastIdrNals = null
-        lastFrameAtMs = 0L
-        lastIdleResendAt = 0L
-        idleResendCount = 0L
-        // 新会话：上一轮的 csd/config 指纹一律作废。
-        cachedCsd = null
-        sentSps = null
-        sentPps = null
-        configSent = false
-        // **必须等 IDR**（2026-11-03 ID7 实测）：此前这里是 false，配合下面 attach() 后
-        // `seedCsd()` 预置的 cachedCsd，submitH264 会走「用缓存 csd 重发 VideoConfig」
-        // 分支把**当前这一帧 P 帧当成新流的首帧**发出去。车机解码器刚重建、一帧参考都没有，
-        // 收到 P 帧直接拆整轮会话：15 次断流里有 8 次是「首帧 NAL=1 → 0.1~0.2 秒被 reset」，
-        // 而 7 次「首帧 NAL=7,8,5」全部活过 7 秒，无一例外。
-        // 预置 csd 仍然有用：它让首个 IDR 一到就能立刻发 config，只是不许放行 P 帧。
-        beginAwaitingKeyFrame()
-        val queue = VideoIngressQueue(consume = { frame ->
-            synchronized(submissionLock) {
-                val current = sourceQueue
-                if (running.get() && current?.isCurrent(frame) == true &&
-                    q4Handover.isSourceCurrent(frame.sourceGeneration) &&
-                    submitH264Locked(frame.data, frame.idr, frame.timestamp, true, frame.sourceGeneration) &&
-                    current.isCurrent(frame) && q4Handover.isSourceCurrent(frame.sourceGeneration)) {
-                    sourceWritten(frame.sourceGeneration, frame.idr)
-                    sourceDelivered?.invoke(frame.data.size)
-                }
-            }
-        }, log = log)
-        sourceQueue = queue
+        synchronized(lifecycleLock) {
+            if (retired) return false
+            if (running.get()) return true
+            passthrough = true
+            sourceKeyFrames.reset()
+            q4Handover.retire()
+            cachedCsd = null
+            // 新解码器要从 IDR 开始，预置 SPS/PPS 仅供首个 IDR 发配置时使用。
+            beginAwaitingKeyFrame()
+            sourceQueue = VideoIngressQueue(consume = ::consumeSourceFrame, log = log)
+            markRunning()
+        }
+        onRunningChanged()
         log("VIDEO: 直通模式启动（外部 H.264，跳过重编码）${width}x$height")
-        startWriteWatchdog()
-        Thread({ passthroughKeepAliveLoop() }, "video-passthrough-ka").apply {
+        Thread({ keepAliveLoop() }, "video-passthrough-ka").apply {
             isDaemon = true
             start()
         }
-        return true
+        return running.get()
     }
 
-    private fun passthroughKeepAliveLoop() {
-        while (running.get()) {
-            try {
-                if (reconnecting) { Thread.sleep(100); continue }
-                val output = captureOutput()
-                if (output == null) { Thread.sleep(200); continue }
-                synchronized(submissionLock) {
-                    maybeSendKeepAlive(output)
-                    maybeResendIdleFrame(output)
-                }
-                Thread.sleep(200)
-            } catch (_: InterruptedException) {
-                return
-            } catch (error: Exception) {
-                if (!running.get()) return
-                log("VIDEO: transient keepAlive write failure - ${error.message}; recovering data port")
-                if (!failurePolicy.failed("keepalive-recovery-exhausted")) return
+    private fun consumeSourceFrame(frame: VideoIngressQueue.Frame): Unit = withVideoOutput(Unit) {
+        synchronized(submissionLock) {
+            val current = sourceQueue
+            if (running.get() && current?.isCurrent(frame) == true &&
+                q4Handover.isSourceCurrent(frame.sourceGeneration) &&
+                submitH264Locked(frame.data, frame.idr, frame.timestamp, true, frame.sourceGeneration) &&
+                current.isCurrent(frame) && q4Handover.isSourceCurrent(frame.sourceGeneration)) {
+                sourceWritten(frame.sourceGeneration, frame.idr)
+                sourceDelivered?.invoke(frame.data.size)
             }
+        }
+    }
+
+    private fun keepAliveLoop() {
+        try {
+            while (running.get()) {
+                try {
+                    withVideoOutput(Unit) {
+                        synchronized(submissionLock) {
+                            if (!running.get()) return@synchronized
+                            val output = sessionOutput ?: return@synchronized
+                            maybeSendKeepAlive(output)
+                            if (passthrough) maybeResendIdleFrame(output)
+                        }
+                    }
+                } catch (error: Exception) {
+                    log("VIDEO: 保活任务异常 - ${error.message}")
+                }
+                if (running.get()) Thread.sleep(200)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
     /**
@@ -668,8 +629,6 @@ class VideoSender(
                         "维持车机连接（第 $idleResendCount 次）",
                 )
             }
-        } catch (error: Exception) {
-            log("VIDEO: 空闲保活重发失败 - ${error.message}")
         } finally {
             suppressFrameLog = false
         }
@@ -717,8 +676,7 @@ class VideoSender(
     /**
      * 进入「等下一个 IDR」状态：置位 + 记起始时刻 + 清零丢弃计数。
      *
-     * 三处调用点（新会话 [startPassthrough] / 视频通道重连 [reconnectDataPort] /
-     * 源重启 [onSourceRestart]）共用，**不要各自赋值**——漏记时间戳会让超时兜底
+     * 新会话、源重启和跳到下一个 IDR 时共用。漏记时间戳会让超时兜底
      * 拿上一轮的旧时刻比较，`submitH264` 会在刚置位的瞬间就判定「已超时」把 P 帧放行。
      */
     private fun beginAwaitingKeyFrame() {
@@ -765,24 +723,26 @@ class VideoSender(
         data: ByteArray,
         keyFrame: Boolean,
         sourceTimestampMs: Long? = null,
-    ): Boolean = synchronized(submissionLock) {
-        submitH264Locked(data, keyFrame, sourceTimestampMs)
+    ): Boolean = withVideoOutput(false) {
+        synchronized(submissionLock) { submitH264Locked(data, keyFrame, sourceTimestampMs) }
     }
 
     fun submitSourceH264(data: ByteArray, keyFrame: Boolean, sourceTimestampMs: Long? = null): Boolean {
         val sourceGeneration = q4Handover.sourceGeneration()
-        return synchronized(submissionLock) {
-            if (!q4Handover.isSourceCurrent(sourceGeneration)) return@synchronized false
-            realSourceSeen.set(true)
-            val idr = splitAnnexB(data).any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }
-            if (idr) {
-                sourceKeyFrames.arrived(sourceGeneration)?.let {
-                    log("KEYFRAME-DIAG: IDR_ARRIVED generation=$sourceGeneration elapsedMs=${uptimeMillis() - it.at}")
+        return withVideoOutput(false) {
+            synchronized(submissionLock) {
+                if (!running.get() || !q4Handover.isSourceCurrent(sourceGeneration)) return@synchronized false
+                realSourceSeen.set(true)
+                val idr = splitAnnexB(data).any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }
+                if (idr) {
+                    sourceKeyFrames.arrived(sourceGeneration)?.let {
+                        log("KEYFRAME-DIAG: IDR_ARRIVED generation=$sourceGeneration elapsedMs=${uptimeMillis() - it.at}")
+                    }
                 }
+                val sent = submitH264Locked(data, keyFrame, sourceTimestampMs, true, sourceGeneration)
+                if (sent) sourceWritten(sourceGeneration, idr)
+                sent
             }
-            val sent = submitH264Locked(data, keyFrame, sourceTimestampMs, true, sourceGeneration)
-            if (sent) sourceWritten(sourceGeneration, idr)
-            sent
         }
     }
 
@@ -809,11 +769,6 @@ class VideoSender(
         sourceGeneration: Long = q4Handover.sourceGeneration(),
     ): Boolean {
         if (!running.get()) return false
-        val output = try {
-            captureOutput()
-        } catch (error: Exception) {
-            null
-        } ?: return false
         return try {
             val nalUnits = splitAnnexB(data)
             if (nalUnits.isEmpty()) {
@@ -872,6 +827,8 @@ class VideoSender(
                 log("VIDEO: 等 SPS 中——本帧 NAL 类型=" +
                     nalUnits.joinToString(",") { "${it[0].toInt() and 0x1F}" } + " hasSps=$hasSps")
             }
+            if (!q4Handover.isSourceCurrent(sourceGeneration)) return false
+            val output = sessionOutput ?: return false
             if (!configSent) {
                 if (hasSps) {
                     if (!sendConfigFromNals(nalUnits, output, "当期帧自带SPS", cacheForSource = sourceFrame)) return false
@@ -921,11 +878,12 @@ class VideoSender(
                 newerSourcePicture = true
             }
             true
+        } catch (error: TransportFailure) {
+            throw error
+        } catch (error: RetiredOutput) {
+            throw error
         } catch (error: Exception) {
-            log("VIDEO: 直通送帧失败 - ${error.message}")
-            // 先试着在接收端的 8s 恢复窗口内重连视频通道；连不回来才认输复位，
-            // 让下一轮 0x4301 重新起会话。
-            failurePolicy.failed("frame-write-recovery-exhausted")
+            log("VIDEO: 直通帧处理失败 - ${error.message}")
             false
         }
     }
@@ -984,76 +942,69 @@ class VideoSender(
             }
         // SPS/PPS + IDR 拼成一段 AnnexB 一次提交：submitH264 会先发 VideoConfig 再发帧，
         // 并把这一帧记成 lastIdrNals，空闲保活会持续重发维持显示，直到 CarLife 接管。
-        val sent = synchronized(submissionLock) {
-            if (realSourceSeen.get()) false else {
-                submitH264Locked(frame.csd + frame.idr, true, null).also {
-                    if (it) q4Handover.arm("notice-to-real-source")
+        val sent = withVideoOutput(false) {
+            synchronized(submissionLock) {
+                if (realSourceSeen.get()) false else {
+                    submitH264Locked(frame.csd + frame.idr, true, null).also {
+                        if (it) q4Handover.arm("notice-to-real-source")
+                    }
                 }
             }
         }
         if (sent) {
             log("VIDEO: 已向车机推送提示帧（${lines.firstOrNull() ?: ""}）")
         } else {
-            log("VIDEO: 通知帧送出失败（通道可能正在重连）")
+            log("VIDEO: 通知帧未送出")
         }
         return sent
     }
 
     // ---- 编码输出 → 协议封装发送 ----
 
-    private fun drainEncoder() {
-        val codec = encoder ?: return
-        val output = captureOutput() ?: return
-        val bufferInfo = MediaCodec.BufferInfo()
-        try {
-            while (running.get()) {
-                val index =
-                    try {
-                        codec.dequeueOutputBuffer(bufferInfo, 10_000)
-                    } catch (error: Exception) {
-                        // 编码器进错误态（如非法尺寸首帧）：必须留痕——静默 break 曾让
-                        // 「零帧推流 4 秒后断开」无从排查（接收端只见 peer EOF）
-                        log("VIDEO: 编码器取帧异常，停止推流 - ${error.message}")
-                        break
-                    }
-                when {
-                    index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        maybeSendKeepAlive(output)
-                        continue
-                    }
+    private fun drainEncoder(codec: MediaCodec) {
+        withVideoOutput(Unit) {
+            try {
+                val output = sessionOutput ?: return
+                val bufferInfo = MediaCodec.BufferInfo()
+                while (running.get()) {
+                    val index = codec.dequeueOutputBuffer(bufferInfo, 10_000)
+                    when {
+                        index == MediaCodec.INFO_TRY_AGAIN_LATER -> maybeSendKeepAlive(output)
 
-                    index >= 0 -> {
-                        val buffer = codec.getOutputBuffer(index) ?: continue
-                        val flags = bufferInfo.flags
-                        if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                            sendVideoConfig(buffer, bufferInfo.size, output)
-                        } else if (bufferInfo.size > 0) {
-                            sendVideoFrame(buffer, bufferInfo.size, flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0, output)
+                        index >= 0 -> {
+                            try {
+                                val buffer = codec.getOutputBuffer(index) ?: continue
+                                val flags = bufferInfo.flags
+                                if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                                    sendVideoConfig(buffer, bufferInfo.size, output)
+                                } else if (bufferInfo.size > 0) {
+                                    sendVideoFrame(buffer, bufferInfo.size, flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0, output)
+                                }
+                            } finally {
+                                runCatching { codec.releaseOutputBuffer(index, false) }
+                            }
+                            maybeSendKeepAlive(output)
                         }
-                        codec.releaseOutputBuffer(index, false)
-                        maybeSendKeepAlive(output)
                     }
                 }
+            } catch (error: TransportFailure) {
+                throw error
+            } catch (error: RetiredOutput) {
+                throw error
+            } catch (error: Exception) {
+                // 生产端失败不代表屏幕 TCP 断开。只释放当前编码器，原线程接手保活。
+                val surface = synchronized(lifecycleLock) {
+                    if (!running.get() || encoder !== codec) return
+                    encoder = null
+                    inputSurface.also { inputSurface = null }
+                }
+                log("VIDEO: 本机编码输出中止，保留屏幕连接 - ${error.message}")
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+                runCatching { surface?.release() }
+                keepAliveLoop()
             }
-        } catch (error: Exception) {
-            // 视频数据口断开（如接收端屏幕关闭收摊会话）：只终止推流，绝不冒泡——
-            // 后台线程未捕获异常会杀死整个进程（曾导致锁屏后 app 消失）
-            log("VIDEO: 推流中止 - ${error.message}（等待接收端恢复后重连）")
-        } finally {
-            stop()
-            // 会话真实结束信号（静默降噪解除 / 状态收尾）
-            endOnce()
         }
-    }
-
-    /**
-     * 会话结束回调（只触发一次）。
-     *
-     * 两条收尾路径都可能到达：直通保活线程写失败、编码帧线程退出。
-     */
-    private fun endOnce() {
-        if (!ended.compareAndSet(false, true)) return
-        runCatching { onEnded?.invoke(this) }
     }
 
     /**
@@ -1079,11 +1030,10 @@ class VideoSender(
         lastKeepAliveAt = now
         keepAliveCount++
         val frame = buildKeepAliveFrame(keepAliveWithStats, frames, bytesPerSecond, framesPerSecond)
-        writeStream("keepalive", output) {
-            output.write(frame)
-            output.flush()
+        withWriter(output) { owner ->
+            writePacket(owner, "keepalive", output, frame)
         }
-        // 仅在非空 opcode 5 成功写出后撤销旧图。保活写失败仍由原有数据口重连路径处理。
+        // 仅在非空 opcode 5 成功写出后撤销旧图。
         if (newerSourcePicture && frame.size > HEADER_LEN) {
             lastIdrNals = null
             idleSourceGeneration = null
@@ -1126,8 +1076,8 @@ class VideoSender(
         val generation = q4Handover.sourceGeneration()
         val sps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }?.copyBytes()
         val pps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }?.copyBytes()
-        if (sps == null || pps == null) {
-            log("VIDEO: csd 缺少 SPS/PPS（${nalUnits.size} 个 NAL），跳过 config")
+        if (sps == null || sps.size < 4 || pps == null) {
+            log("VIDEO: csd 缺少有效的 SPS/PPS（${nalUnits.size} 个 NAL），跳过 config")
             return false
         }
         // Decode size and display viewport are independent.
@@ -1191,11 +1141,9 @@ class VideoSender(
         val viewArea = (viewAreaSize?.invoke() ?: canvas)?.takeIf { it.first > 0 && it.second > 0 }
         val header = buildVideoConfigHeader(body.size, cfgWidth, cfgHeight, viewArea)
         var committed = false
-        writeStream("config", output) {
+        withWriter(output) { owner ->
             // config 帧是明文，但同样不能插在别的帧中间（否则接收端按半帧解析）。
-            output.write(header)
-            output.write(body)
-            output.flush()
+            writePacket(owner, "config", output, header, body = body)
             // No old reference frame may follow a newly written decoder configuration.
             lastIdrNals = null
             if (running.get() && q4Handover.isSourceCurrent(generation) &&
@@ -1382,21 +1330,15 @@ class VideoSender(
         // keepAlive/config 帧在两种模式下都不加密。头只能构造一次——ChaCha 的 AAD
         // 必须是最终发出的那 128 字节（重复构造会带不同时间戳，对端解密必然失败）。
         // 构造头 + 加密 + 写字节 + 计数器自增必须整体串行（见 [writeLock]）。
-        writeStream("frame", output) {
+        withWriter(output) { owner ->
             val header =
                 buildHeader(
                     OP_FRAME,
                     if (frameCipher is StreamFrameCipher.ChaCha) size + TAG_SIZE else size,
                 )
-            val sealStarted = System.nanoTime()
             val wire = frameWorkspace.seal(nalUnits, header, frameCounter)
-            stageSealNs = System.nanoTime() - sealStarted
             frameCounter++
-            val sendStarted = System.nanoTime()
-            try {
-                output.write(wire, 0, frameWorkspace.size)
-                output.flush()
-            } finally { stageSendNs = System.nanoTime() - sendStarted }
+            writePacket(owner, "frame", output, wire, frameWorkspace.size)
         }
         framesSent++
         framesSinceKeepAlive++
@@ -1452,9 +1394,6 @@ class VideoSender(
         private const val OP_KEEP_ALIVE_WITH_BODY = 5
         private const val TAG_SIZE = 16
 
-        /** 视频通道被重置后的重连尝试次数（接收端只等 8s，2s 超时 × 3 次刚好留余量）。 */
-        private const val DATA_RECONNECT_ATTEMPTS = 3
-
         /**
          * 「等首个 IDR」的最长等待（ms）。
          *
@@ -1465,9 +1404,6 @@ class VideoSender(
          * 画面可能花一下，但至少链路还在，下一个 IDR 会自动修正。
          */
         private const val WAIT_KEY_FRAME_TIMEOUT_MS = 3_000L
-
-        /** 两次重连之间的间隔。 */
-        private const val DATA_RECONNECT_GAP_MS = 500L
 
         /**
          * 头部位标志（catplay `ScreenFlag`）：写进 `small_param[1]`（头部偏移 6）。

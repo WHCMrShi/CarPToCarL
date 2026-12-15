@@ -178,7 +178,7 @@ class VideoFrameWorkspaceTest {
         val ownerField = VideoSender::class.java.getDeclaredField("socket").apply { isAccessible = true }
         val config = VideoSender::class.java.getDeclaredField("configSent").apply { isAccessible = true }
         val counter = VideoSender::class.java.getDeclaredField("frameCounter").apply { isAccessible = true }
-        val capture = VideoSender::class.java.getDeclaredMethod("captureOutput").apply { isAccessible = true }
+        val capture = VideoSender::class.java.getDeclaredMethod("getSessionOutput").apply { isAccessible = true }
         val send = VideoSender::class.java.getDeclaredMethod("sendFrameFromNals", List::class.java,
             Boolean::class.javaPrimitiveType, java.io.OutputStream::class.java).apply { isAccessible = true }
         val bytes = java.io.ByteArrayOutputStream()
@@ -257,10 +257,11 @@ class VideoFrameWorkspaceTest {
                     }
                     VideoSender::class.java.getDeclaredField("socket").apply { isAccessible = true }
                         .set(sender, ownedSocket)
-                    val capture = VideoSender::class.java.getDeclaredMethod("captureOutput").apply { isAccessible = true }
+                    val capture = VideoSender::class.java.getDeclaredMethod("getSessionOutput").apply { isAccessible = true }
                     val captured = capture.invoke(sender) as java.io.OutputStream
                     assertNotSame(ownedSocket.getOutputStream(), ownedSocket.getOutputStream())
                     for ((counter, size) in listOf(0L to 200, 1L to 6000, 2L to 2)) {
+                        assertSame(captured, capture.invoke(sender))
                         val source = annex(size)
                         val before = writes
                         send.invoke(sender, AnnexBNals.split(source), counter == 0L, captured)
