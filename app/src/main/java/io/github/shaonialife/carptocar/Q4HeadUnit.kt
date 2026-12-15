@@ -5,6 +5,8 @@ internal object Q4HeadUnit {
     const val MANUFACTURER = "DELPHI"
     const val MODEL = "AUDI 3162"
     const val MAX_FPS = 60
+    // P3873 无线主音频和独立导航的时间预缓冲请求，与输出设备延迟分开。
+    const val PCM_PREBUFFER_MS = 80L
     val canvas = 1412 to 654
     val display = "${canvas.first}x${canvas.second}"
 }

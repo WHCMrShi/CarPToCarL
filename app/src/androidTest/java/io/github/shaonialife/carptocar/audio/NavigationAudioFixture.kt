@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.audio
 
+import io.github.shaonialife.carptocar.Q4HeadUnit
 import io.github.shaonialife.carptocar.airplay.AirPlayClient
 import io.github.shaonialife.carptocar.airplay.AirPlayCrypto
 import java.net.DatagramPacket
@@ -31,8 +32,8 @@ internal class NavigationAudioFixture {
         val commands = LinkedBlockingQueue<Boolean>()
         DatagramSocket(0, InetAddress.getByName(host)).use { receiver ->
             receiver.soTimeout = 3_000
-            val stream = AirPlayClient.AudioStreamInfo(1L, receiver.localPort, 0, key)
-            val ducking = NavigationPromptDucking(80) { commands.offer(it) }
+            val stream = AirPlayClient.AudioStreamInfo(1L, receiver.localPort, 0, key, latencyMs = Q4HeadUnit.PCM_PREBUFFER_MS)
+            val ducking = NavigationPromptDucking(stream.latencyMs) { commands.offer(it) }
             NavigationAudioSender(host, stream, {}, ducking).use { sender ->
                 sender.start()
                 sender.offer(pcm, pcm.size, 16_000, 1, 16, this, 1)

@@ -76,20 +76,7 @@ class AudioSender(
         /** 同步包发送间隔（规范：每秒一个）。 */
         const val SYNC_INTERVAL_MILLIS = 1_000L
 
-        /** 静音保活的检查节拍。 */
-        private const val KEEPALIVE_TICK_MILLIS = 100L
-
-        /**
-         * 多久没有真实 PCM 就开始补静音帧。
-         *
-         * 取 300ms 而不是 0：正常音乐播放时 7~23ms 一帧，压根不会触发；而「暂停/切歌/
-         * 导航播报间隙」这种短暂停顿也不至于插静音。真正要救的是「连接后长时间没人
-         * 放音乐」这种一分钟级的空转。
-         */
-        private const val IDLE_FILL_AFTER_MILLIS = 300L
-
-        /** 单拍最多补几帧（≈[KEEPALIVE_TICK_MILLIS]/帧长，留一点追赶余量，避免卡顿后猛灌）。 */
-        private const val MAX_KEEPALIVE_FRAMES_PER_TICK = 16
+        private const val MAX_AAC_KEEPALIVE_FRAMES_PER_TICK = 16
 
         /** 一次 `sendSyncOnce` 内最多尝试次数（ICMP 端口不可达时就地补发一次）。 */
         private const val SYNC_SEND_ATTEMPTS = 2
@@ -320,7 +307,7 @@ class AudioSender(
      * 真 iPhone 的音频流是**连续**的：没声音也一直送静音帧。接收端据此维持解码/播放管线
      * 与 RTP↔NTP 时钟；停一分钟再突然来音频，管线早已被判空闲，包照收不放。
      *
-     * 所以这里在「超过 [IDLE_FILL_AFTER_MILLIS] 没有任何真实 PCM」时按实时速率补静音帧：
+     * 超过 [SilenceFillPolicy.thresholdMs] 且没有真实输入排队时，按实时速率补静音帧。
      * 作用只是维持管线与时钟，用户听不到任何声音（AAC 静音帧十几字节，开销可忽略）。
      * 真实 PCM 一到就立刻停补，避免在音乐中间插入静音帧。
      */
@@ -329,6 +316,8 @@ class AudioSender(
         lastRealFeedAt = android.os.SystemClock.uptimeMillis()
         val frameBytes = framePcmBytes
         val frameMillis = 1000.0 * samplesPerPacket / sampleRate
+        val pcm = codec == AudioCodec.PCM
+        val maxFrames = if (pcm) silencePolicy.maxPcmFrames(sampleRate) else MAX_AAC_KEEPALIVE_FRAMES_PER_TICK
         val silence = ByteArray(frameBytes)
         val thread =
             Thread(
@@ -337,7 +326,7 @@ class AudioSender(
                     var announced = false
                     while (running.get()) {
                         try {
-                            Thread.sleep(KEEPALIVE_TICK_MILLIS)
+                            Thread.sleep(silencePolicy.tickMs(fillingPcm = pcm && nextFillAt != 0.0))
                         } catch (_: InterruptedException) {
                             break
                         }
@@ -360,7 +349,7 @@ class AudioSender(
                         var guard = 0
                         while (running.get() &&
                             nextFillAt <= now &&
-                            guard < MAX_KEEPALIVE_FRAMES_PER_TICK
+                            guard < maxFrames
                         ) {
                             if (android.os.SystemClock.uptimeMillis() - lastRealFeedAt <
                                 silencePolicy.thresholdMs() || ingress?.pending() == true

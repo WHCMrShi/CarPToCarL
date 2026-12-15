@@ -1593,7 +1593,7 @@ class AirPlayClient(
     }
 
     private fun setupPcm(sharedSecret: ByteArray, type: Long): AudioStreamInfo? {
-        val latencyMs = 200L
+        val latencyMs = Q4HeadUnit.PCM_PREBUFFER_MS
         val media = type == AUDIO_STREAM_TYPE
         val tag = if (media) "AUDIO" else "ALT-AUDIO-PROBE"
         fun failed(reason: String): AudioStreamInfo? {

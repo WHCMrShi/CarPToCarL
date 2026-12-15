@@ -306,10 +306,10 @@ class RtspControlLoopbackTest {
             val main = checkNotNull(f.client.setupQ4MediaAudio(secret))
             assertEquals(7070, main.dataPort)
             assertEquals(0, main.controlPort)
-            assertEquals(200L, main.latencyMs)
+            assertEquals(80L, main.latencyMs)
             val nav = checkNotNull(f.client.setupQ4AlternateAudio(secret))
             assertEquals(7071, nav.dataPort)
-            assertEquals(200L, nav.latencyMs)
+            assertEquals(80L, nav.latencyMs)
             assertTrue(f.client.record() == RecordResult.ACCEPTED)
         }
         for (type in listOf(100L, 101L)) {
@@ -320,7 +320,7 @@ class RtspControlLoopbackTest {
                 connectionId = stream["streamConnectionID"] as Long
                 assertTrue(connectionId > 0)
                 assertEquals(type, stream["type"])
-                assertEquals(200L, stream["audioLatencyMs"])
+                assertEquals(80L, stream["audioLatencyMs"])
                 assertEquals(if (type == 100L) 0x8000L else 0x4000L, stream["audioFormat"])
                 if (type == 100L) {
                     assertEquals("media", stream["audioType"])

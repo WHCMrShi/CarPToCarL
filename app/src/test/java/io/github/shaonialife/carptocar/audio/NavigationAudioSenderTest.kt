@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.audio
 
+import io.github.shaonialife.carptocar.Q4HeadUnit
 import io.github.shaonialife.carptocar.airplay.AirPlayClient
 import io.github.shaonialife.carptocar.airplay.AirPlayCrypto
 import org.junit.Assert.assertArrayEquals
@@ -123,7 +124,7 @@ class NavigationAudioSenderTest {
     fun naturalRestoreIncludesFinalWriteAndBufferWithoutWaitingForClose() {
         val host = "127.0.0.1"
         DatagramSocket(0, InetAddress.getByName(host)).use { receiver ->
-            val stream = AirPlayClient.AudioStreamInfo(1L, receiver.localPort, 0, ByteArray(32), latencyMs = 200)
+            val stream = AirPlayClient.AudioStreamInfo(1L, receiver.localPort, 0, ByteArray(32), latencyMs = Q4HeadUnit.PCM_PREBUFFER_MS)
             val commands = LinkedBlockingQueue<Pair<Boolean, Long>>()
             val ducking = NavigationPromptDucking(stream.latencyMs) { commands.add(it to System.nanoTime()) }
             NavigationAudioSender(host, stream, {}, ducking).use { sender ->

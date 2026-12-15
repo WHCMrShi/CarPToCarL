@@ -6,9 +6,10 @@ import java.util.concurrent.TimeUnit
 
 /** Serializes navigation volume commands off the RTP worker. */
 internal class NavigationPromptDucking(
-    private val latencyMs: Long,
+    latencyMs: Long,
     private val send: (duck: Boolean) -> Boolean?,
 ) : AutoCloseable {
+    private val prebufferNs = TimeUnit.MILLISECONDS.toNanos(latencyMs)
     private val worker = ScheduledThreadPoolExecutor(1) { task ->
         Thread(task, "q4-nav-ducking").apply { isDaemon = true }
     }.apply { removeOnCancelPolicy = true }
@@ -37,15 +38,16 @@ internal class NavigationPromptDucking(
         }
     }
 
+    // 以末包预计结束时间为准，扣除等候分段结束期间已经过的时间。
+    internal fun restoreDelayNs(lastPacketEndNs: Long, nowNs: Long): Long =
+        (prebufferNs - (nowNs - lastPacketEndNs)).coerceAtLeast(0L)
+
     @Synchronized
     fun end(lastPacketEndNs: Long?) {
         if (closed || !promptActive) return
         val ticket = ++generation
         release?.cancel(false)
-        // Account for the SETUP jitter-buffer request after the last packet's audio ends.
-        val remaining = lastPacketEndNs?.let {
-            (TimeUnit.MILLISECONDS.toNanos(latencyMs) - (System.nanoTime() - it)).coerceAtLeast(0)
-        } ?: 0L
+        val remaining = lastPacketEndNs?.let { restoreDelayNs(it, System.nanoTime()) } ?: 0L
         release = worker.schedule({
             val current = synchronized(this) {
                 (ticket == generation && !closed).also { if (it) promptActive = false }
