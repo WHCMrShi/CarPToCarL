@@ -2961,43 +2961,16 @@ object SessionController {
                                 when (command["type"]) {
                                     "hidSendReport" -> {
                                         val uuid = command["uuid"]?.toString()
-                                        val report = command["hidReport"] as? ByteArray
-                                        // 车机媒体键（Consumer Control）走 hidSendReport 通路，
-                                        // 判定**以设备描述符为准**（不按 uuid、不按车机型号写死）：
-                                        // 描述符声明了 Consumer 页(0x0C)的设备才当媒体键，报告字节是
-                                        // Usage 数组下标（HID Array 语义）。触摸/旋钮/电话设备的描述符
-                                        // 分别是 Digitizer/GenericDesktop/Telephony 页，一律不走这里——
-                                        // DiPlay 的 knob(4B) 与 telephony(1B) 报告长度与媒体键重叠，
-                                        // 只靠长度会误判（如 telephony usage 0xB3 会误发「快进」）。
-                                        val descriptor = uuid?.let { setup.hidDescriptors[it] }
-                                        val profile = hidProfiles.get(uuid, descriptor)
-                                        val keyMap = profile.keys
-                                        val rawValue =
-                                            report
-                                                ?.takeIf { it.isNotEmpty() }
-                                                ?.let { it[0].toInt() and 0xFF }
-                                        val consumerUsage =
-                                            when {
-                                                // 有描述符：只有 Consumer 设备才解析（非 Consumer → null）
-                                                descriptor != null -> keyMap?.let { rawValue?.let(it::usageFor) }
-                                                // 描述符缺失（未知车机）：保守回退——仅 1 字节报告，
-                                                // 值当 Usage ID 直读
-                                                report != null && report.size == 1 -> rawValue?.takeIf { it != 0 }
-                                                else -> null
-                                            }
-                                        // 触摸格式按设备描述符判定（Digitizer 页 + 单指/多槽），
-                                        // 描述符不可用时按报文长度回退——不依赖车机型号或 uuid
-                                        val touchFormat = profile.touch
-                                        val isTouch = consumerUsage == null && report != null &&
-                                            TouchReports.canParse(report, touchFormat)
+                                        val report = command["hidReport"] as? ByteArray ?: return@connectEventChannel
+                                        val profile = hidProfiles.get(uuid, uuid?.let { setup.hidDescriptors[it] })
+                                        if (profile.dispatchTouch(report, touchSink)) return@connectEventChannel
+
+                                        if (attemptCancelled() || currentClient !== client) return@connectEventChannel
+                                        val consumerUsage = profile.consumerUsage(report)
                                         if (consumerUsage != null) {
                                             val keyCode = ConsumerKeys.keyCodeFor(consumerUsage)
-                                            lastConsumerUsage = consumerUsage
                                             if (keyCode == KeyEvent.KEYCODE_VOICE_ASSIST) {
-                                                // 1.2.21 漏了这条通路：事件通道 hidSendReport
-                                                // 直接调 dispatchMediaKey，语音键会被当成系统键
-                                                // 注入而不是转给 CarLife。和 requestSiri 统一收口。
-                                                voiceKey.onHidDown("hidSendReport 0xCF")
+                                                if (hidProfiles.pressVoice(uuid)) voiceKey.onHidDown("hidSendReport 0xCF")
                                             } else if (keyCode != 0) {
                                                 dispatchMediaKey(keyCode)
                                                 appendLog(
@@ -3012,49 +2985,10 @@ object SessionController {
                                                             .format(consumerUsage),
                                                 )
                                             }
-                                        } else if (keyMap != null && report != null) {
-                                            // Consumer 设备的「无按键」/释放报文（值为 0 或下标越界）：
-                                            // 静默计数，避免释放事件刷屏
-                                            consumerReleaseCount++
-                                            if (lastConsumerUsage?.let(ConsumerKeys::keyCodeFor) ==
-                                                KeyEvent.KEYCODE_VOICE_ASSIST
-                                            ) {
-                                                voiceKey.onHidUp("hidSendReport 0xCF")
-                                            }
-                                            lastConsumerUsage = null
-                                        } else if (isTouch) {
-                                            // 限频只压 MOVE（拖拽时每秒上百条）；
-                                            // **抬起永远记录**——排查手势卡死时最需要看的就是
-                                            // 「UP 到底有没有从车机发过来」。
-                                            // 只看 slot 0：多槽格式里 slot 1 常驻 (0,0)↑ 占位。
-                                            if (touchLogCount == 0) {
-                                                // 双指能不能用，第一眼看这里：单指绝对坐标的
-                                                // 报文里根本没有第二个触点的位置，双指无从谈起。
-                                                appendLog(
-                                                    "EVENT: 触摸格式 " +
-                                                        when (touchFormat) {
-                                                            TouchReports.Format.MULTI_SLOT -> "多槽（最多 2 指）"
-                                                            TouchReports.Format.SINGLE_ABSOLUTE -> "单指绝对坐标（车机只报一个触点）"
-                                                            null -> "未知（按报文长度 ${report?.size} B 回退）"
-                                                        },
-                                                )
-                                            }
-                                            val hasRelease = TouchReports.hasPrimaryRelease(report, touchFormat)
-                                            if (hasRelease || touchLogCount <= 30 || touchLogCount % 50 == 0) {
-                                                appendLog(
-                                                    "EVENT: 触摸 " +
-                                                        TouchReports.parse(report, touchFormat).orEmpty().joinToString {
-                                                            "#${it.slot}(${it.xPixels},${it.yPixels})${if (it.down) "↓" else "↑"}"
-                                                        },
-                                                )
-                                            }
-                                            touchLogCount++
-                                            TouchReports.visit(report, touchFormat, touchSink)
-                                        } else if (report != null) {
-                                            appendLog(
-                                                "EVENT: 其他 HID 报告 uuid=$uuid bytes=${report.size}" +
-                                                    " hex=${report.joinToString(" ") { "%02x".format(it) }}",
-                                            )
+                                        } else if (hidProfiles.releaseVoice(uuid, profile, report)) {
+                                            voiceKey.onHidUp("hidSendReport 0xCF")
+                                        } else if (profile.keys == null) {
+                                            appendLog("EVENT: 其他 HID 报告 uuid=$uuid bytes=${report.size}")
                                         }
                                     }
 
@@ -3546,22 +3480,4 @@ object SessionController {
         appendLog("WIFI: 等待系统关联目标热点超时")
         onBound(false)
     }
-
-    /** 触摸/隧道事件低频计数（迁移自 MainActivity 字段，保持日志节流行为一致）。 */
-    @Volatile
-    private var touchLogCount = 0
-
-    /** 车机媒体键「释放」报文计数（值为 0 的 1 字节报告，静默丢弃，仅计数备查）。 */
-    @Volatile
-    private var consumerReleaseCount = 0
-
-    /**
-     * `hidSendReport` 通路最近一次按下的 Consumer usage（1.2.22）。
-     *
-     * 释放报文只有一个 0x00，不带 usage；语音键的 VR_STOP 收尾要靠它判断
-     * 「刚才松开的是不是语音键」，否则松开「下一首」也会把语音识别掐掉。
-     */
-    @Volatile
-    private var lastConsumerUsage: Int? = null
-
 }
