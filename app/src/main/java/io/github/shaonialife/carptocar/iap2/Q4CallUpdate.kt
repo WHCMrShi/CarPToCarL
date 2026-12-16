@@ -51,7 +51,9 @@ internal data class Q4CallUpdate(
             }
 
             text(0, currentCall.number)
-            text(1, currentCall.name)
+            // P3873 未知通话的显示占位只在编码时补，不能盖住号码或污染后续身份更新。
+            val anonymous = currentCall.name.isNullOrBlank() && currentCall.number.isNullOrBlank()
+            text(1, if (anonymous && currentCall.state != State.DISCONNECTED) "CarPlay" else currentCall.name)
             body.write(Iap2Csm.u8(2, currentCall.state.wire))
             if (3 in fields && currentCall.direction != null) body.write(Iap2Csm.u8(3, currentCall.direction.wire))
             body.write(Iap2Csm.string(4, currentCall.uuid.toString()))

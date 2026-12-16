@@ -44,16 +44,30 @@ class Q4CallUpdateTest {
     }
 
     @Test
-    fun anonymousCallAndDisconnectKeepTheSameKeyWithoutInventingMetadata() {
+    fun anonymousCallUsesCarPlayUntilDisconnectAndKeepsTheSameKey() {
         val anonymous = Q4CallUpdate(id, State.ACTIVE)
         val active = fields(anonymous)
         val ended = fields(anonymous.copy(state = State.DISCONNECTED))
-        assertEquals(listOf(2, 4), active.keys.toList())
-        assertEquals(active.keys, ended.keys)
+        assertEquals(listOf(1, 2, 4), active.keys.toList())
+        assertArrayEquals("CarPlay\u0000".encodeToByteArray(), active.getValue(1).value)
+        assertEquals(listOf(2, 4), ended.keys.toList())
         assertArrayEquals(byteArrayOf(4), active.getValue(2).value)
         assertArrayEquals(byteArrayOf(0), ended.getValue(2).value)
         assertEquals(id.toString(), active.getValue(4).asString())
         assertEquals(active.getValue(4), ended.getValue(4))
+    }
+
+    @Test
+    fun placeholderRespectsSubscriptionAndYieldsToRealIdentity() {
+        val unknown = Q4CallUpdate(id, State.ACTIVE, telephony = true)
+        assertEquals(listOf(1, 2, 4, 8), fields(unknown).keys.toList())
+        assertEquals("CarPlay", fields(unknown.copy(name = " ", number = "")).getValue(1).asString())
+        assertEquals(listOf(2, 4), fields(unknown, request(2, 4)).keys.toList())
+        val numbered = fields(unknown.copy(number = "12345"))
+        assertFalse(1 in numbered)
+        assertEquals("12345", numbered.getValue(0).asString())
+        assertEquals("测试", fields(unknown.copy(name = "测试")).getValue(1).asString())
+        assertNull(unknown.name)
     }
 
     @Test
