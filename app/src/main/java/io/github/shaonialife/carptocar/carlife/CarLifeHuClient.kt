@@ -297,20 +297,15 @@ class CarLifeHuClient(
 
     internal data class OutputStatus(
         val videoSize: Pair<Int, Int>?,
-        val fps: Double?,
         val media: OutputAudioFormat?,
         val navigation: OutputAudioFormat?,
     )
 
     @Volatile private var receivedVideoSize: Pair<Int, Int>? = null
-    @Volatile private var measuredVideoFps: Double? = null
 
     internal fun outputStatus(): OutputStatus {
-        val hasRecentFrames = !videoDead && lastFrameAt > 0 &&
-            android.os.SystemClock.uptimeMillis() - lastFrameAt < VIDEO_FPS_WINDOW_MS
         return OutputStatus(
             receivedVideoSize,
-            measuredVideoFps.takeIf { hasRecentFrames },
             mediaChan.declaredFormat,
             ttsChan.declaredFormat,
         )
@@ -1005,11 +1000,10 @@ class CarLifeHuClient(
         val sourceFrames = CarLifeVideoFrames()
         var headerAllocation = header.size
         // 实测帧率窗口：每 5 秒统计一次，回答「98311 声明 60 到底有没有让引擎真的吐 60 帧」。
-        var windowStart = android.os.SystemClock.uptimeMillis()
+        var windowStart = -1L
         var windowFrames = 0L
         if (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner) {
             receivedVideoSize = null
-            measuredVideoFps = null
         }
         val metrics = PipelineWindow("CarLife-video-callback")
         fun phase(name: String) {
@@ -1034,30 +1028,29 @@ class CarLifeHuClient(
                 if (length > 0) data.readFully(payload)
                 if (length <= 0) continue
                 videoFrameCount++
-                lastFrameAt = android.os.SystemClock.uptimeMillis()
-                reinitCount = 0
-                windowFrames++
                 val now = android.os.SystemClock.uptimeMillis()
-                if (now - windowStart >= VIDEO_FPS_WINDOW_MS) {
-                    val fps = windowFrames * 1000.0 / (now - windowStart)
-                    if (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner) measuredVideoFps = fps
-                    log(
-                        "CARLIFE: 实测帧率 %.1ffps（5s 内 %d 帧，声明 $requestedFps）"
-                            .format(fps, windowFrames),
-                    )
-                    windowStart = now
-                    windowFrames = 0
-                }
+                lastFrameAt = now
+                reinitCount = 0
                 val workStarted = System.nanoTime()
                 phase("source-callback")
                 if (owner != null && sockets[CarLifeProtocol.PORT_VIDEO] !== owner) break
                 sourceFrames.inspect(payload) { frame, kind, hasSps ->
+                    if (kind.isPicture) {
+                        if (windowStart < 0) windowStart = now else windowFrames++
+                    }
                     if (hasSps || (length > 32 && streamWidth == 0 && videoFrameCount < 300)) {
                         updateSourceSize(payload, owner)
                     }
                     onVideoFrame(frame, kind, sourceTimestampMs)
                 }
                 val done = System.nanoTime()
+                if (windowStart >= 0 && now - windowStart >= VIDEO_FPS_WINDOW_MS) {
+                    val elapsed = now - windowStart
+                    log("CARLIFE: 实测帧率 %.1ffps（%dms 内 %d 帧，声明 $requestedFps）"
+                        .format(windowFrames * 1000.0 / elapsed, elapsed, windowFrames))
+                    windowStart = now
+                    windowFrames = 0
+                }
                 metrics.record(length, length + headerAllocation, done - workStarted, now = done)?.let(log)
                 headerAllocation = 0
             }
@@ -1394,7 +1387,11 @@ class CarLifeHuClient(
             drawUIOutsideSafeArea = drawUIOutsideSafeArea,
         )
 
-    enum class FrameKind { IDR, DELTA, METADATA, NO_PICTURE, MISSING_REFERENCE }
+    enum class FrameKind {
+        IDR, DELTA, METADATA, NO_PICTURE, MISSING_REFERENCE;
+
+        internal val isPicture: Boolean get() = this == IDR || this == DELTA
+    }
 
     internal fun updateSourceSize(payload: ByteArray, owner: Socket? = null) {
         val sps = H264Sps.parseAnnexB(payload)?.takeIf { isPlausibleSize(it.first, it.second) } ?: return

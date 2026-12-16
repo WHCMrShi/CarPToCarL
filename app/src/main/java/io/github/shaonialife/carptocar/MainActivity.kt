@@ -835,11 +835,9 @@ class MainActivity : AppCompatActivity() {
     private fun updateCarLifeCard() {
         val output = CarLifeHijack.outputStatus()
         carLifeStatus.setText(if (output == null) R.string.carlife_not_attached else R.string.carlife_attached)
-        val resolution = output?.videoSize?.let { (width, height) ->
+        val video = output?.videoSize?.let { (width, height) ->
             getString(R.string.carlife_resolution, width, height)
         }
-        val fps = output?.fps?.let { getString(R.string.carlife_fps, it) }
-        val video = listOfNotNull(resolution, fps).joinToString(" · ").takeIf { it.isNotEmpty() }
         val media = output?.media?.let(::formatCarLifeAudio)
         val navigation = output?.navigation?.let(::formatCarLifeAudio)
         updateCarLifeRow(carLifeVideo, R.string.carlife_video_output, video)

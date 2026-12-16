@@ -7,6 +7,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeVideoFramesTest {
+    @Test fun onlyPicturesCountAfterFirstWriteInEitherStartupOrder() {
+        for (prewarm in listOf(false, true)) {
+            val stats = ReceivedPictures()
+            if (prewarm) stats.record(FrameKind.IDR, 800)
+            stats.record(FrameKind.IDR, 500)
+            stats.snapshot { _, _, _ -> }
+            stats.record(FrameKind.METADATA, 20)
+            stats.record(FrameKind.MISSING_REFERENCE, 70)
+            stats.record(FrameKind.NO_PICTURE, 10)
+            stats.record(FrameKind.IDR, 300)
+            stats.record(FrameKind.DELTA, 100)
+            stats.snapshot { frames, keys, bytes ->
+                assertEquals(2, frames)
+                assertEquals(1, keys)
+                assertEquals(400, bytes)
+            }
+            stats.record(FrameKind.DELTA, 60)
+            stats.snapshot { frames, keys, bytes ->
+                assertEquals(1, frames)
+                assertEquals(0, keys)
+                assertEquals(60, bytes)
+            }
+        }
+    }
+
+    @Test fun reconnectDiscardsUnreportedFramesAndCountsAcrossByteCounterWrap() {
+        val stats = ReceivedPictures()
+        stats.snapshot { _, _, _ -> }
+        stats.record(FrameKind.IDR, Int.MAX_VALUE)
+        stats.snapshot { _, _, _ -> }
+        stats.record(FrameKind.DELTA, 90)
+        stats.snapshot { frames, keys, bytes ->
+            assertEquals(1, frames)
+            assertEquals(0, keys)
+            assertEquals(90, bytes)
+        }
+    }
+
     private val aud = byteArrayOf(0, 0, 1, 9, 16)
     private val sei = byteArrayOf(0, 0, 0, 1, 6, 1)
     private val sps = byteArrayOf(0, 0, 1, 0x67, 66, 0, 31, 1)

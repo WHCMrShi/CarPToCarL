@@ -4,6 +4,33 @@ import io.github.shaonialife.carptocar.video.AnnexBNals
 import io.github.shaonialife.carptocar.carlife.CarLifeHuClient.FrameKind
 import io.github.shaonialife.carptocar.video.VideoIngressQueue
 
+/** 收帧线程只累加。发送线程在首帧和每个窗口末取差值，不跨线程清零。 */
+internal class ReceivedPictures {
+    private var bytes = 0
+    private var keys = 0
+    @Volatile private var frames = 0
+    private var startFrames = 0
+    private var startKeys = 0
+    private var startBytes = 0
+
+    fun record(kind: FrameKind, size: Int) {
+        if (!kind.isPicture) return
+        bytes += size
+        if (kind == FrameKind.IDR) keys++
+        frames++
+    }
+
+    inline fun snapshot(consume: (Int, Int, Int) -> Unit) {
+        val count = frames
+        val idrs = keys
+        val size = bytes
+        consume(count - startFrames, idrs - startKeys, size - startBytes)
+        startFrames = count
+        startKeys = idrs
+        startBytes = size
+    }
+}
+
 /** 尚未接屏时只留最新可完整入队的参考链。元数据不能刷新末张画面的年龄。 */
 internal class CarLifeVideoGop {
     val frames = ArrayDeque<ByteArray>()

@@ -355,9 +355,7 @@ object CarLifeHijack {
     private var deliverWindowStart = 0L
     private var deliverWindowFrames = 0
     private var deliverWindowBytes = 0
-    private var recvWindowFrames = 0
-    private var recvWindowKeys = 0
-    private var recvWindowBytes = 0
+    private val receivedPictures = ReceivedPictures()
 
     /** 最近一次收到 CarLife 视频帧的时刻（uptimeMillis）；0 = 本轮还没收到过。 */
     @Volatile
@@ -578,7 +576,6 @@ object CarLifeHijack {
         }
         synchronized(gopLock) { sender = null }
         hasDeliveredVideo = false
-        deliverWindowFrames = 0
     }
 
     @Synchronized
@@ -845,9 +842,6 @@ object CarLifeHijack {
         sourceIdentity: CarLifeSourceEvidence,
     ) {
         val keyFrame = kind == CarLifeHuClient.FrameKind.IDR
-        recvWindowFrames++
-        recvWindowBytes += data.size
-        if (keyFrame) recvWindowKeys++
         // 停摆检测的打卡点（来电时引擎会整段不出帧，只能靠这里判断「是源没画面」还是链路断）
         val now = android.os.SystemClock.uptimeMillis()
         lastSourceFrameAt = now
@@ -860,13 +854,12 @@ object CarLifeHijack {
         }
         if (!hasVideo && data.isNotEmpty()) {
             hasVideo = true
-            // 独立于一会话：还没连车机时也要能看出「CarLife 到底在不在推流」。
-            // 排查编码器被配置搞挂时，这是唯一的直接证据。
-            logSink?.invoke("CARLIFE: ✓ 收到 CarLife 首帧（${data.size}B，keyFrame=$keyFrame）")
+            logSink?.invoke("CARLIFE: ✓ 收到 CarLife 视频数据（${data.size}B，kind=$kind）")
         }
         if (kind == CarLifeHuClient.FrameKind.METADATA) return
         synchronized(gopLock) {
             if (activeSourceIdentity !== sourceIdentity || !running.get()) return
+            receivedPictures.record(kind, data.size)
             val target = sender ?: run {
                 gop.add(data, kind, sourceIdentity, android.os.SystemClock.elapsedRealtime())
                 return
@@ -886,19 +879,14 @@ object CarLifeHijack {
         }
     }
 
-    /**
-     * 送帧统计：首帧一行 + 之后每 10s 一行。
-     *
-     * 除了 fps 还必须报**实测码率**——帧率被引擎钉死在 20 之后，画质是唯一还能
-     * 调节的维度，而画质好不好只能靠码率判断（1080p@20 低于 4Mbps 就能看到压缩块）。
-     * 有这个数字才能验证 `/sdcard/BaiduCarlife/video_config.json` 到底生效没有。
-     */
+    /** 首次成功写出只建立基线。此后每 10s 对照同一时段的输入和写出，包含缓存中实际写出的画面。 */
     private fun noteDelivered(bytes: Int) {
         framesDelivered++
         deliverWindowFrames++
         deliverWindowBytes += bytes
         val now = android.os.SystemClock.uptimeMillis()
         if (!hasDeliveredVideo) {
+            receivedPictures.snapshot { _, _, _ -> }
             hasDeliveredVideo = true
             deliverWindowStart = now
             deliverWindowFrames = 0
@@ -910,25 +898,17 @@ object CarLifeHijack {
         val elapsed = now - deliverWindowStart
         val fps = deliverWindowFrames * 1000f / elapsed
         val bps = deliverWindowBytes * 8_000L / elapsed
-        // 同时报收帧侧的 I 帧频率：这是验证 98386 的 I_FRAME_INTERVAL 有没有被
-        // 引擎采纳的硬指标——间隔 300 时 15 秒才一个 I 帧，间隔 20 时每秒一个。
-        logSink?.invoke(
-            "CARLIFE: 车机送帧中 %.1f fps · %.2f Mbps · 均帧 %d KB".format(
-                fps,
-                bps / 1_000_000f,
-                deliverWindowBytes / deliverWindowFrames.coerceAtLeast(1) / 1024,
-            ) + " ｜ 收到 %d 帧 / I 帧 %d 个 · %.2f Mbps".format(
-                recvWindowFrames,
-                recvWindowKeys,
-                recvWindowBytes * 8_000L / elapsed / 1_000_000f,
-            ),
-        )
+        receivedPictures.snapshot { frames, keys, bytes ->
+            logSink?.invoke(
+                "CARLIFE: 车机送帧中 %.1f fps · %.2f Mbps · 均帧 %d KB ｜ 收到 %.1f fps · %d 帧 / IDR %d 个 · %.2f Mbps（%dms）".format(
+                    fps, bps / 1_000_000f, deliverWindowBytes / deliverWindowFrames.coerceAtLeast(1) / 1024,
+                    frames * 1000.0 / elapsed, frames, keys, bytes * 8_000L / elapsed / 1_000_000f, elapsed,
+                ),
+            )
+        }
         deliverWindowStart = now
         deliverWindowFrames = 0
         deliverWindowBytes = 0
-        recvWindowFrames = 0
-        recvWindowKeys = 0
-        recvWindowBytes = 0
     }
 
     /** 会话建立时由 SessionController 写入车机视图尺寸（触摸报文坐标系）。 */

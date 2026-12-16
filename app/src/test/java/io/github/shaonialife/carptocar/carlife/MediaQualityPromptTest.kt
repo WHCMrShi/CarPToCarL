@@ -12,7 +12,6 @@ class MediaQualityPromptTest {
 
     private fun output(rate: Int?) = CarLifeHuClient.OutputStatus(
         videoSize = null,
-        fps = null,
         media = rate?.let { CarLifeHuClient.OutputAudioFormat(it, 2, 16) },
         navigation = CarLifeHuClient.OutputAudioFormat(16_000, 1, 16),
     )
