@@ -752,11 +752,11 @@ object SessionController {
     /** 系统恢复调度只触发状态复核，心跳间隔本身不能证明连接已失效。 */
     fun onProcessResumed(frozenMillis: Long) {
         if (!sessionWanted) {
-            appendLog("PROC: 解冻后用户已断开——不自动恢复")
+            appendLog("PROC: 用户已断开，跳过恢复")
             return
         }
         if (!freezeRecovery.compareAndSet(false, true)) {
-            appendLog("PROC: 上一次解冻恢复还在进行——本次跳过")
+            appendLog("PROC: 正在检查连接，跳过重复检查")
             return
         }
         val work = connectionWork.capture()
@@ -765,7 +765,7 @@ object SessionController {
             try {
                 recoverAfterFreeze(frozenMillis, work, interruptedSetup)
             } catch (error: Exception) {
-                appendLog("PROC: 解冻恢复异常 - ${error.message ?: error.javaClass.simpleName}")
+                appendLog("PROC: 恢复检查异常 - ${error.message ?: error.javaClass.simpleName}")
             } finally {
                 freezeRecovery.set(false)
             }
@@ -902,6 +902,16 @@ object SessionController {
         }
     }
 
+    private fun showRetryStopped(work: WorkEpoch.Ticket, current: () -> Boolean) {
+        work.runIfCurrent {
+            if (!sessionWanted || connectCancelled || sessionStarting.get() || hasActiveTransport() || !current()) return@runIfCurrent
+            val hint = if (connectRetry.exhausted) ConnectionText.RETRY_STOPPED else ConnectionText.WAIT_CAR
+            if (phaseHint == hint) return@runIfCurrent
+            phaseHint = hint
+            appendLog(if (connectRetry.exhausted) "RETRY: 已重试 ${CONNECT_RETRY_BACKOFF_MS.size} 次，停止自动重试" else "RETRY: 等待车机，暂停重连")
+        }
+    }
+
     /**
      * 一轮建链失败后的自动重试（3s / 10s / 30s 三档）。
      *
@@ -916,7 +926,10 @@ object SessionController {
     private fun scheduleConnectRetry(reason: String) {
         val work = connectionWork.capture()
         val endpoint = lastGoodEndpoint ?: return
-        if (!mayRetry(endpoint.ssid)) return
+        if (!mayRetry(endpoint.ssid)) {
+            showRetryStopped(work) { lastGoodEndpoint === endpoint }
+            return
+        }
         val rememberedWork = if (endpoint === rememberedEndpoint) rememberedWifiWork.capture() else null
         val eligible = {
             !connectCancelled && sessionWanted && lastGoodEndpoint === endpoint &&
@@ -924,9 +937,7 @@ object SessionController {
         }
         val ticket = connectRetry.queue { work.isCurrent && eligible() && !hasActiveTransport() && !sessionStarting.get() }
         if (ticket == null) {
-            if (connectRetry.exhausted && work.isCurrent && eligible()) {
-                appendLog("RETRY: 已连续失败 ${CONNECT_RETRY_BACKOFF_MS.size} 轮，停止自动重试——请在车机上重新打开 CarPlay 后手动启动连接")
-            }
+            if (connectRetry.exhausted) showRetryStopped(work) { eligible() && connectRetry.exhausted }
             return
         }
         val attempt = checkNotNull(ticket.attempt)
@@ -1009,11 +1020,8 @@ object SessionController {
         val ticket = pending
         if (ticket == null) {
             if (!connectRetry.exhausted) return
-            appendLog(
-                "CTRL: 车机仍在邀请（本轮共 ${ctrlAdvertiser?.inviteCount ?: 0} 次），" +
-                    "但已连续失败 ${CONNECT_RETRY_BACKOFF_MS.size} 轮——不再自动重连；" +
-                    "请重启车机侧 CarPlay 后手动点「启动连接」",
-            )
+            showRetryStopped(work) { eligible() && connectRetry.exhausted }
+            appendLog("CTRL: 收到车机邀请，已达重试上限")
             return
         }
         appendLog("CTRL: 车机邀请到达（receiver=${receiverId ?: "?"}）且当前空闲——立即发起一轮连接")
@@ -1417,22 +1425,15 @@ object SessionController {
     /** 只表示本地视频发送器正在运行。 */
     fun isStreaming(): Boolean = videoSender?.isRunning == true
 
-    /** 连接状态卡片和通知共用的阶段文案。 */
-    internal fun connectingSubtitle(): String = (phaseHint ?: "正在准备连接").trimEnd('…', '.', ' ')
+    internal fun connectionText(streaming: Boolean, connecting: Boolean) =
+        ConnectionText.resolve(streaming, CarLifeHijack.hasDeliveredVideo, connecting, phaseHint)
 
     /** 仅供应用顶部连接状态卡片显示推流时长。 */
     internal fun connectionCardSubtitle(): String {
-        val elapsedMs = videoSender?.runningDurationMs ?: return connectingSubtitle()
+        val elapsedMs = videoSender?.runningDurationMs ?: return "00:00"
         val seconds = elapsedMs.coerceAtLeast(0L) / 1_000
         return String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
     }
-
-    internal fun notificationSummary(connecting: Boolean): String =
-        if (connecting || isSessionRunning()) {
-            connectingSubtitle()
-        } else {
-            phaseHint ?: "等待车机靠近"
-        }
 
     private val connectionTimeline = io.github.shaonialife.carptocar.util.ConnectionTimeline(
         { android.os.SystemClock.uptimeMillis() }, ::appendLog,
@@ -1494,7 +1495,7 @@ object SessionController {
         // 新一次用户点击 = 新的 5 分钟等待预算（断链重连不再重置，见 pendingWaitBudgetStartedAt）
         pendingWaitBudgetStartedAt = 0L
         pendingWaitGaveUp = false
-        phaseHint = "正在连接车机蓝牙"
+        phaseHint = "正在连接车机"
         if (!foregroundServiceRunning) CarPlayService.start(context)
         // 能力发布先于连接（catplay 的做法：CarPlayCtrlServer 在会话一开始就常驻广播
         // `_carplay-ctrl._tcp`，之后每 1s force_announce，收到车机邀请才建 AirPlay）。
@@ -1685,7 +1686,7 @@ object SessionController {
             }
         }
         val ticket = recovery ?: return
-        appendLog("WIFI: 车机网络丢失，撤回旧连接任务，等待重绑")
+        appendLog("WIFI: 车机热点已断开，撤回旧连接任务")
         Bg.run("wifi-rebind") {
             var delay: Long? = null
             val target = lastCarWifi
@@ -1712,8 +1713,10 @@ object SessionController {
                     scheduleConnectRetry("车机网络已恢复，接续原会话重试")
                 } else if (wifiLinkLost && mayRetry(target.ssid)) {
                     lastWifiRebindAt = android.os.SystemClock.elapsedRealtime()
-                    uiHintSink?.invoke("车机热点已断开，正在重新连接")
+                    uiHintSink?.invoke("正在重新加入车机热点")
                     autoJoinCarWifi(target, work, recoverSession = true)
+                } else if (wifiLinkLost) {
+                    showRetryStopped(work) { ticket.isCurrent && wifiLinkLost }
                 }
             }
         }
@@ -1724,7 +1727,11 @@ object SessionController {
         val cancelled = { connectCancelled || !work.isCurrent }
         if (cancelled()) return
         Bg.run("wifi-auto-join") {
-            if (cancelled() || (recoverSession && !mayRetry(wifi.ssid))) return@run
+            if (cancelled()) return@run
+            if (recoverSession && !mayRetry(wifi.ssid)) {
+                showRetryStopped(work) { wifiLinkLost && lastCarWifi === wifi }
+                return@run
+            }
             when (joinCarWifiSpecifier(wifi, work = work)) {
                 is WifiCarPlayConnector.JoinResult.Joined -> Unit
                 WifiCarPlayConnector.JoinResult.Unsupported -> {
@@ -1766,10 +1773,10 @@ object SessionController {
                     wifiLinkLost = false
                     appendLog("WIFI: 车机热点已重新绑定——网络恢复，本轮会话需重建后才生效")
                 }
-                phaseHint = "等待车机连接邀请"
+                phaseHint = "等待车机响应"
                 // 关键时机：bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播
                 ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = connector.currentNetwork)
-                appendLog(">>> WiFi 已就位（车机热点），ctrl 广播已重新注册，等待车机 ctrl 邀请")
+                appendLog(">>> WiFi 已就位（车机热点），ctrl 广播已重新注册，等待车机响应")
             }
         } else {
             // 取消态也必须留痕：旧实现用 `if (!cancelled())` 把失败日志挡掉，
@@ -1896,19 +1903,30 @@ object SessionController {
         work: WorkEpoch.Ticket,
         fromSetup: Boolean,
     ): WifiCarPlayConnector.JoinResult {
-        if (connectCancelled || !work.isCurrent || !mayRetry(wifi.ssid)) return WifiCarPlayConnector.JoinResult.Unavailable
+        fun retryAllowed(): Boolean {
+            if (connectCancelled || !work.isCurrent) return false
+            if (mayRetry(wifi.ssid)) return true
+            work.runIfCurrent {
+                if (sessionWanted && !connectCancelled && sessionStarting.get() == fromSetup &&
+                    lastCarWifi === wifi && !hasActiveTransport()) phaseHint = ConnectionText.WAIT_CAR
+            }
+            return false
+        }
+        if (!retryAllowed()) return WifiCarPlayConnector.JoinResult.Unavailable
         if (hasActiveTransport()) return wifiConnector?.usableNetwork()?.takeIf { boundCarSsid == wifi.ssid }?.let { WifiCarPlayConnector.JoinResult.Joined(it) }
             ?: WifiCarPlayConnector.JoinResult.Unavailable
         sleepQuietly(1_000)
-        if (connectCancelled || !work.isCurrent || !mayRetry(wifi.ssid)) return WifiCarPlayConnector.JoinResult.Unavailable
-        appendLog("WIFI: 入网未完成，有限自动重试一次；不绕过系统授权")
+        if (!retryAllowed()) return WifiCarPlayConnector.JoinResult.Unavailable
+        appendLog("WIFI: 未加入车机热点，重试一次")
         val retry = joinCarWifiSpecifier(wifi, force = true, retryNumber = 1, work = work)
         if (retry == WifiCarPlayConnector.JoinResult.Unavailable && offerManualWifi(wifi, work, fromSetup)) {
             waitForManualWifiThenContinue(wifi, work, fromSetup) {}
         }
         work.runIfCurrent {
-            if (!connectCancelled && !hasActiveTransport() && !carWifiReady(wifi.ssid) && retry == WifiCarPlayConnector.JoinResult.Unavailable)
-                phaseHint = "热点连接失败，请在 WLAN 中连接"
+            if (!connectCancelled && !hasActiveTransport() && !carWifiReady(wifi.ssid) &&
+                retry == WifiCarPlayConnector.JoinResult.Unavailable && sessionStarting.get() == fromSetup && lastCarWifi === wifi) {
+                phaseHint = if (projectionEstablished) "车机热点连接失败" else "请在 WLAN 中加入车机热点"
+            }
         }
         return retry
     }
@@ -1952,15 +1970,15 @@ object SessionController {
             if (bound && !cancelled()) {
                 boundCarSsid = ssid
                 wifiLinkLost = false
-                phaseHint = "等待车机连接邀请"
+                phaseHint = "等待车机响应"
                 // 关键时机：bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播
                 ctrlAdvertiser?.ensureForNetwork(ssid, force = true, network = wifiConnector?.currentNetwork)
-                appendLog(">>> WiFi 已绑定车机热点，ctrl 广播已重新注册，等待车机 ctrl 邀请（随后才回 0x4301）")
+                appendLog(">>> WiFi 已绑定车机热点，ctrl 广播已重新注册，等待车机响应")
             } else if (!cancelled()) {
-                phaseHint = "请在 WLAN 中连接车机热点"
+                phaseHint = "请在 WLAN 中加入车机热点"
                 appendLog(
                     ">>> 等待 ${WIFI_BIND_WAIT_S}s 仍未绑定到 \"$ssid\"——" +
-                        "请在 系统设置>WLAN 手动加入该热点后重新连接",
+                        "请在 WLAN 中加入车机热点",
                 )
             }
         }
@@ -2114,7 +2132,7 @@ object SessionController {
                         ">>> [$source] 仍在等 0x4301（已等 ${waited}s · 上限 " +
                             "${PENDING_START_SESSION_WAIT_MS / 60_000} 分钟）· Wi-Fi=" +
                             when {
-                                !wifiEnabled -> "已关闭（请打开——车机看不到手机就不会下发凭据）"
+                                !wifiEnabled -> "已关闭，请打开 Wi-Fi"
                                 currentSsid.isNullOrEmpty() ->
                                     "已开，SSID 读不到（未连网络，或缺定位/附近设备权限）"
                                 else -> "\"$currentSsid\""
@@ -2165,7 +2183,7 @@ object SessionController {
             }
             if (!cancelled() && !sessionStarting.get() && pendingWatchGeneration.get() == generation) {
                 pendingWaitGaveUp = true
-                phaseHint = "等待车机下发热点信息"
+                phaseHint = "等待车机热点信息"
             }
         }
     }
@@ -2233,17 +2251,7 @@ object SessionController {
                     AirPlayFeatures.supportsCarPlayControl(
                         AirPlayFeatures.parse(txtValue(browserInfo, "features")),
                     )
-                appendLog(
-                    when (control) {
-                        false ->
-                            "CTRL: 车机未声明 CARPLAY_CONTROL(bit37)——按 catplay legacy 行为" +
-                                "（车机不主动发起），不等邀请直接连 AirPlay"
-                        true ->
-                            "CTRL: 已发现 _airplay._tcp（bit37 已声明，车机会主动发起）——直接连接 AirPlay"
-                        null ->
-                            "CTRL: 已发现 _airplay._tcp（features 未知，按旧机型行为）——直接连接 AirPlay"
-                    },
-                )
+                appendLog("CTRL: 已发现 _airplay._tcp（bit37=$control），直接连接 AirPlay")
                 return outcome("mdns-discovered-not-invite", true)
             }
             val now = android.os.SystemClock.uptimeMillis()
@@ -2264,7 +2272,7 @@ object SessionController {
                 return outcome("interrupted", false)
             }
         }
-        appendLog("CTRL: ${timeoutMillis}ms 未收到邀请——按超时继续连接（可能车机走旧发现路径）")
+        appendLog("CTRL: ${timeoutMillis}ms 未收到邀请，继续连接")
         return outcome("timeout-continue-without-invite", false)
     }
 
@@ -2412,7 +2420,7 @@ object SessionController {
                     )
                     return selected
                 }
-                appendLog(">>> [$source] mDNS 未发现车机 AirPlay 服务（车机可能尚未启动无线会话）")
+                appendLog(">>> [$source] mDNS 未发现车机 AirPlay 服务")
                 return effective
             }
         return mergeBrowserEndpoint(effective, info, source)
@@ -2587,7 +2595,7 @@ object SessionController {
         Bg.run("carlife-wait-notice") {
             sleepQuietly(NOTICE_FIRST_DELAY_MS)
             if (!connectCancelled && videoSender === sender && sender.isRunning) {
-                sender.pushNotice(listOf("CarPlay 已连接，正在等待 CarLife 画面"))
+                sender.pushNotice(listOf(ConnectionText.WAIT_VIDEO))
             }
         }
     }
@@ -2602,7 +2610,10 @@ object SessionController {
     ) {
         val context = appContext ?: return
         val inviteGeneration = pendingCtrlInvite.currentGeneration()
-        if (retryTicket != null && !mayRetry(incoming.ssid)) return
+        if (retryTicket != null && !mayRetry(incoming.ssid)) {
+            showRetryStopped(work) { sourceCurrent() && connectRetry.isPending(retryTicket) }
+            return
+        }
         val memoryTarget = TargetDevicePrefs.get(context)?.address
         if (!work.isCurrent || !sourceCurrent() || compatSuppressed) {
             appendLog("CONNECT-DIAG: ignored late endpoint after terminal disconnect source=$source")
@@ -2742,8 +2753,8 @@ object SessionController {
             }
             appendLog("CONNECT-DIAG: $flowScope network-bound result=$bound source=$source network=${wifiConnector?.currentNetwork}")
             if (!bound) {
-                phaseHint = "请在 WLAN 中连接车机热点"
-                appendLog(">>> [$source] 手机当前不在该热点——请到 设置>WLAN 加入 \"${endpoint.ssid}\" 后断开重连")
+                phaseHint = "请在 WLAN 中加入车机热点"
+                appendLog(">>> [$source] 手机当前不在该热点，请在 WLAN 中加入「${endpoint.ssid}」")
                 // 这一轮到此为止（没有配对线程会接手），必须自己收尾，否则只有「本轮开始」。
                 connectBudget.end(
                     cause = "手机没加入车机热点 \"${endpoint.ssid}\"",
@@ -2818,7 +2829,7 @@ object SessionController {
                     var lastWakeAt = 0L
                     val wakeCarPlayWindow: (Int) -> Unit = { refused ->
                         mutate {
-                            phaseHint = "等待车机响应，正在重试"
+                            phaseHint = "正在重试 CarPlay"
                             val now = android.os.SystemClock.uptimeMillis()
                             if (wakeCount < CARPLAY_WAKE_MAX_TIMES && now - lastWakeAt >= CARPLAY_WAKE_GAP_MS) {
                                 lastWakeAt = now
@@ -2836,7 +2847,7 @@ object SessionController {
                                     "AIRPLAY: 候选入口连接连续失败（$reason）——" +
                                         "第 $wakeCount/$CARPLAY_WAKE_MAX_TIMES 次叫醒：" +
                                         (if (nudged) "已提交 0x4e0e+0x4300（可能排队，不代表车机已接受） + " else "无可用就绪 iAP2 会话，仅") +
-                                        "重新公告 ctrl；若仍不开，请在车机上点本机图标或重启 CarPlay",
+                                        "请求重新公告 ctrl",
                                 )
                             }
                         }
@@ -2870,7 +2881,7 @@ object SessionController {
                                     val invites = ctrlAdvertiser?.inviteCount ?: 0
                                     val found = endpointBrowser?.awaitEndpoint(0)
                                     appendLog(
-                                        "AIRPLAY: 重试 #$attempt $flowScope —— 已请求重新公告 ctrl（可能受冷却限制）；" +
+                                        "AIRPLAY: 第 $attempt 次尝试 $flowScope —— 已请求重新公告 ctrl（可能受冷却限制）；" +
                                             "车机邀请=$invites 次，mDNS _airplay._tcp=" +
                                             (found?.let { "${it.host?.hostAddress}:${it.port}" } ?: "未发现"),
                                     )
@@ -3187,6 +3198,7 @@ object SessionController {
                                                     val current = { projectionCurrent() && videoSender === ended && !transport.authenticationFailed }
                                                     CarLifeHijack.detach(ended, retainingControl = true)
                                                     val replacement = if (renew && current()) {
+                                                        mutate { if (current()) phaseHint = "正在恢复画面" }
                                                         transport.recoverScreenStream(stream, sessionKey, displayUuid, current = current)
                                                     } else null
                                                     if (replacement == null || !current() || !startScreen(replacement, ended)) {
@@ -3260,7 +3272,7 @@ object SessionController {
                                     }
                                     if (previous == null) {
                                         screenOwner = transport
-                                        phaseHint = "等待 CarLife 连接"
+                                        phaseHint = null
                                     }
                                     // 引擎**实编**尺寸只有 SPS 说得准：98311 申请值/65544
                                     // 回包值都只是「谈定的档位」，引擎会按白名单降档
@@ -3347,10 +3359,10 @@ object SessionController {
                                 appendLog(
                                     "AIRPLAY: 主屏流 SETUP 失败——本轮不会有画面（事件口" +
                                         (if (eventChannelOk) "已连上" else "不通") +
-                                        "）；若反复如此请在车机上重启 CarPlay",
+                                        "）",
                                 )
-                                phaseHint = "车机拒绝画面连接，请重试"
-                                uiHintSink?.invoke("画面连接被拒绝，请重启车机 CarPlay")
+                                phaseHint = "画面连接失败"
+                                uiHintSink?.invoke("画面连接失败")
                                 runCatching { client.close() }
                             }
                         } else {
@@ -3358,9 +3370,9 @@ object SessionController {
                             // AirPlayClient.runSetup 的 deviceID 说明）。主动关闭控制通道：
                             // 否则接收端要等约 45s 视频超时才拆 BT 链路，用户只看到
                             // 「连上之后自动断开」，无从判断是会话建立失败。
-                            phaseHint = "车机拒绝会话，请重试"
+                            phaseHint = "CarPlay 会话建立失败"
                             appendLog("AIRPLAY: 会话建立失败——主动关闭控制通道，本轮结束")
-                            uiHintSink?.invoke("车机拒绝连接，请查看日志")
+                            uiHintSink?.invoke("CarPlay 会话建立失败")
                             runCatching { client.close() }
                         }
                     }

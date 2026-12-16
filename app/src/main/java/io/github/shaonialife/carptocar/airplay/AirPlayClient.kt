@@ -316,7 +316,7 @@ class AirPlayClient(
                         .onFailure { log("CONNECT-DIAG: recovery callback failed type=${it.javaClass.simpleName}") }
                 }
                 if (attempt == 1 || attempt % 5 == 0) {
-                    log("AIRPLAY: 候选入口尚未连通（不能据此断定车机未启动服务）…第 $attempt 次重试")
+                    log("AIRPLAY: 第 $attempt 次尝试未连通")
                 }
                 Thread.sleep(2_000)
                 continue

@@ -15,7 +15,6 @@ import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
-import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.service.CarPlayService
 
 class WideConnectionWidget : AppWidgetProvider() {
@@ -26,7 +25,7 @@ class WideConnectionWidget : AppWidgetProvider() {
         SETUP(R.string.connection_status_idle, R.string.widget_setup),
     }
 
-    internal data class State(val action: Action, val detail: String? = null)
+    internal data class State(val action: Action, val detail: String? = null, val title: Int = action.title)
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION_STOP) {
@@ -91,12 +90,11 @@ class WideConnectionWidget : AppWidgetProvider() {
         }
 
         private fun state(context: Context): State {
-            if (SessionController.isStreaming()) {
-                val detail = if (CarLifeHijack.hasDeliveredVideo) R.string.widget_sending else R.string.widget_waiting
-                return State(Action.DISCONNECT, context.getString(detail))
-            }
-            if (CarPlayService.connectionActive()) {
-                return State(Action.CANCEL, SessionController.connectingSubtitle())
+            val streaming = SessionController.isStreaming()
+            if (streaming || CarPlayService.connectionActive()) {
+                val status = SessionController.connectionText(streaming, connecting = true)
+                val action = if (streaming) Action.DISCONNECT else Action.CANCEL
+                return State(action, status.detail ?: context.getString(R.string.widget_sending), status.title)
             }
             if (CarPlayService.checkingWidgetStart) {
                 return State(Action.CANCEL, context.getString(R.string.widget_checking))
@@ -118,7 +116,7 @@ class WideConnectionWidget : AppWidgetProvider() {
                     context, 0, Intent(context, MainActivity::class.java).setAction(ACTION_SETUP), flags,
                 )
             }
-            val title = context.getString(state.action.title)
+            val title = context.getString(state.title)
             val action = context.getString(state.action.label)
             val description = listOfNotNull(title, state.detail, action).joinToString("，")
             val disconnect = state.action == Action.DISCONNECT

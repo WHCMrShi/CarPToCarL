@@ -153,9 +153,9 @@ class MainActivity : AppCompatActivity() {
         }
         val candidate = prompt.candidate
         val message = when {
-            candidate != null -> "当前连接的是「$candidate」。确认这是车机热点后再继续。"
-            prompt.expected != null -> "未能自动加入「${prompt.expected}」。可以在 WLAN 设置中连接车机热点，连接后应用会继续。"
-            else -> "车机尚未提供热点信息。可先在 WLAN 设置中连接车机热点，再回来确认。"
+            candidate != null -> "请确认「$candidate」是车机热点"
+            prompt.expected != null -> "请在 WLAN 中加入「${prompt.expected}」"
+            else -> "请在 WLAN 中加入车机热点，再返回确认"
         }
         val actions = buildList {
             add(DarkMessageDialog.Action("继续等待") { decision.complete(null) })
@@ -738,7 +738,7 @@ class MainActivity : AppCompatActivity() {
         // 版本号走运行时读取：BuildConfig.VERSION_NAME 会被 Kotlin 折叠成字面量，
         // 改版本号后增量编译不重编本类时，日志会印上一版的号（1.2.13 踩过一次）。
         log("CarPToCarL ${AppVersion.nameWithTag(this)}（画面=本地劫持 CarLife · 音频=PCM 直通）就绪")
-        log("真车：与车机蓝牙配对 + 手机加入车机热点 -> 点「启动连接」（自动主动连入车机）")
+        log("真车：蓝牙配对后选择车机，点「启动连接」")
         log("测试台：两台手机蓝牙配对 -> 备用机跑 xcertplay 无线模式 -> 点「启动连接」等待回连")
         // 接收端（WinPlay 等）按真实蓝牙地址过滤设备：解析不到就等于注定 SETUP 403，
         // 必须在启动时就明确告知，而不是让用户对着「接收端拒绝了会话」无从上手。
@@ -786,7 +786,10 @@ class MainActivity : AppCompatActivity() {
             applyHeroState(s)
         }
         if (s != HeroState.IDLE) {
-            heroSubline.text = SessionController.connectionCardSubtitle()
+            val status = SessionController.connectionText(s == HeroState.CONNECTED, connecting = true)
+            val title = getString(status.title)
+            if (heroStateText.text != title) heroStateText.text = title
+            heroSubline.text = status.detail ?: SessionController.connectionCardSubtitle()
         }
         // 启动残留屏检查进行中：状态与副标题临时切换为检查提示
         if (s == HeroState.IDLE && startupCheckRunning) {
@@ -854,15 +857,9 @@ class MainActivity : AppCompatActivity() {
         getString(R.string.carlife_audio_format, format.rate, format.channels, format.bits)
 
     private fun applyHeroState(s: HeroState) {
-        heroStateText.text =
-            when (s) {
-                HeroState.IDLE -> getString(R.string.connection_status_idle)
-                HeroState.CONNECTING -> getString(R.string.connection_status_connecting)
-                HeroState.CONNECTED -> getString(R.string.connection_status_connected)
-            }
-
         when (s) {
             HeroState.IDLE -> {
+                heroStateText.setText(R.string.connection_status_idle)
                 val pending = pendingResidualDisplays
                 val hint = missingConnectionHint()
                 heroSubline.text = if (pending != null) "待清理 ${pending.size} 个残留屏" else hint ?: HINT_IDLE_READY

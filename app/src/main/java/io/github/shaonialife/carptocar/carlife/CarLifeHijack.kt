@@ -752,7 +752,7 @@ object CarLifeHijack {
                     startFirstFrameWatchdog(target, hu, 4_000L, received, delivered)
                 }
                 hu.startVideoReaders()
-                logSink?.invoke("CARLIFE: 劫持成功，已接管本机 CarLife 码流（等待连接车机）")
+                logSink?.invoke("CARLIFE: 已接管本机 CarLife 码流")
             } else if (!scope.isClosed && hu.controlConnected) {
                 logSink?.invoke("CARLIFE: 握手失败，1500ms 后重试（确认 CarLife 停在「正在连接」）")
             }

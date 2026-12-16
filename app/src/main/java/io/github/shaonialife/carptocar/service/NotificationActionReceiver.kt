@@ -25,7 +25,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         if (intent.action != CarPlayService.ACTION_DISCONNECT) return
         CarIdleGuard.shutdown(
             context,
-            reason = "用户在通知栏点了「断开」",
+            reason = "用户从通知栏停止连接",
             killProcess = true,
             // 车机可能还连着蓝牙：置抑制，避免链路抖动立刻又把 App 拉起来
             // （那会变成「断开 → 自动重连」的死循环）；车机真断开时自动解除。

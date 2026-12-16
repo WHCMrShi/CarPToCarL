@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 用户面前没有任何窗口，最近任务里也找不到——连接在跑，人却看不见，更没法停。
  * 所以常驻通知不能只是一行「运行中」：它必须能回答两个问题——
  *
- * 1. **在做什么**（连接状态变化时更新 [SessionController.notificationSummary]）；
+ * 1. **在做什么**（连接状态变化时更新 [SessionController.connectionText]）；
  * 2. **怎么关**（通知上的「断开」按钮，走 [NotificationActionReceiver]，不依赖界面存活）。
  *
  * 通道用 IMPORTANCE_DEFAULT + 静音：LOW 在 MagicOS 上会被折叠进「静默通知」，
@@ -48,7 +48,9 @@ class CarPlayService : Service() {
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var publishedNotificationState: NotificationState? = null
 
-    private data class NotificationState(val title: String, val text: String?, val promote: Boolean)
+    private data class NotificationState(
+        val title: String, val text: String?, val promote: Boolean, val compact: String?, val action: String,
+    )
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val notificationUpdateQueued = AtomicBoolean(false)
@@ -189,6 +191,7 @@ class CarPlayService : Service() {
         if (pendingWidgetStart != null) return
         val request = Any()
         pendingWidgetStart = request
+        refreshNotification()
         WideConnectionWidget.refresh(this)
         // Automatic identity discovery can block on some phones. Never do it in a launcher update or on the main thread.
         Bg.run("widget-connect") {
@@ -320,14 +323,15 @@ class CarPlayService : Service() {
 
     private fun notificationState(): NotificationState {
         val streaming = SessionController.isStreaming()
-        val connecting = !streaming && (SessionController.connectionRequested || SessionController.sessionStarting.get())
-        val titleRes = when {
-            streaming -> R.string.connection_status_connected
-            connecting -> R.string.connection_status_connecting
-            else -> R.string.connection_status_idle
+        if (!streaming && checkingWidgetStart && !connectionActive()) {
+            return NotificationState(getString(R.string.connection_status_connecting), getString(R.string.widget_checking), false, null, "取消")
         }
-        val text = if (streaming) null else SessionController.notificationSummary(connecting)
-        return NotificationState(getString(titleRes), text, promote = streaming || connecting)
+        val connecting = !streaming && connectionActive()
+        val status = SessionController.connectionText(streaming, connecting)
+        return NotificationState(
+            getString(status.title), status.detail, streaming || connecting, status.compact,
+            if (connecting) "取消" else "断开",
+        )
     }
 
     private fun buildNotification(state: NotificationState): Notification {
@@ -376,7 +380,7 @@ class CarPlayService : Service() {
             .setContentText(state.text)
             .setStyle(state.text?.let { NotificationCompat.BigTextStyle().bigText(it) })
             .setContentIntent(contentIntent)
-            .addAction(0, "断开", disconnectIntent)
+            .addAction(0, state.action, disconnectIntent)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(false)
@@ -387,7 +391,7 @@ class CarPlayService : Service() {
 
         // 空闲监听仍用普通通知；只为正在进行的连接会话申请 Live Updates。
         return if (state.promote) {
-            LiveUpdateNotification.requestPromotion(this, notification, state.title)
+            LiveUpdateNotification.requestPromotion(this, notification, state.compact ?: state.title)
         } else {
             notification
         }
