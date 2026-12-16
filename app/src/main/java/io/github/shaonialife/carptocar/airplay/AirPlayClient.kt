@@ -2619,7 +2619,8 @@ class AirPlayClient(
     private var unmatchedMessages = 0
 
     private fun failAllPending(reason: String) {
-        val waiting = pendingResponses.values.toList()
+        // 响应线程可同时移除最后一项。避免 toList 按 size == 1 直接对已空的迭代器取 next。
+        val waiting = ArrayList(pendingResponses.values)
         pendingResponses.clear()
         if (waiting.isEmpty()) return
         log("AIRPLAY: $reason——唤醒 ${waiting.size} 个待响应请求")

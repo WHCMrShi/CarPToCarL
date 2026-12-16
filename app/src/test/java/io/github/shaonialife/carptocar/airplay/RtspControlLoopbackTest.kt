@@ -355,6 +355,17 @@ class RtspControlLoopbackTest {
         f.assertNoPending()
     }
 
+    @Test fun closingDuringTheLastFeedbackReplyAlwaysDrainsPendingRequests() {
+        repeat(16) {
+            Fixture().use { f ->
+                f.client.startFeedbackLoop()
+                f.respond(f.readCSeq("POST /feedback"), "200 OK", "last")
+                f.client.dispose()
+                f.assertNoPending()
+            }
+        }
+    }
+
     @Test fun closeWakesAllPendingRequestsBeforeTheirDeadlines() = Fixture().use { f ->
         val first = f.calls.submit<Boolean> { f.client.record() == RecordResult.ACCEPTED }
         f.readCSeq("RECORD")
