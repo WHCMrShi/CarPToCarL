@@ -45,10 +45,16 @@ internal class LiveWifiIdentity<N> {
     private var epoch = 0L
 
     @Synchronized fun restart(): Long { ssids.clear(); return ++epoch }
-    @Synchronized fun update(owner: Long, network: N, ssid: String?) {
-        if (owner != epoch) return
-        if (ssid.isNullOrEmpty() || ssid == "<unknown ssid>") ssids.remove(network) else ssids[network] = ssid
+    /** Only a newly visible association can wake a suspended retry. */
+    @Synchronized fun update(owner: Long, network: N, ssid: String?): Boolean {
+        if (owner != epoch) return false
+        if (ssid.isNullOrEmpty() || ssid == "<unknown ssid>") {
+            ssids.remove(network)
+            return false
+        }
+        return ssids.put(network, ssid) != ssid
     }
     @Synchronized fun lost(owner: Long, network: N) { if (owner == epoch) ssids.remove(network) }
+    @Synchronized fun observed(ssid: String): Boolean = ssid in ssids.values
     @Synchronized fun matches(ssid: String, live: Collection<N>): Boolean = live.any { ssids[it] == ssid }
 }

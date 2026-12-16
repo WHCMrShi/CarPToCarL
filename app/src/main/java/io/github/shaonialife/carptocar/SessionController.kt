@@ -8,6 +8,7 @@ import android.content.Context
 import android.view.KeyEvent
 import io.github.shaonialife.carptocar.airplay.AirPlayClient
 import io.github.shaonialife.carptocar.airplay.AirPlayClient.RecordResult
+import io.github.shaonialife.carptocar.airplay.PairingRecovery
 import io.github.shaonialife.carptocar.audio.AudioSender
 import io.github.shaonialife.carptocar.audio.NavigationAudioSender
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
@@ -775,7 +776,7 @@ object SessionController {
     private fun recoverAfterFreeze(frozenMillis: Long, work: WorkEpoch.Ticket, interruptedSetup: WorkEpoch.Ticket) {
         sleepQuietly(1_500)
         work.runIfCurrent {
-            if (connectCancelled || !sessionWanted) return@runIfCurrent
+            if (connectCancelled || !sessionWanted || CarIdleGuard.isDue()) return@runIfCurrent
             val client = currentClient
             val sender = videoSender
             val decision = recoveryAfterStall(
@@ -915,6 +916,7 @@ object SessionController {
     private fun scheduleConnectRetry(reason: String) {
         val work = connectionWork.capture()
         val endpoint = lastGoodEndpoint ?: return
+        if (!mayRetry(endpoint.ssid)) return
         val rememberedWork = if (endpoint === rememberedEndpoint) rememberedWifiWork.capture() else null
         val eligible = {
             !connectCancelled && sessionWanted && lastGoodEndpoint === endpoint &&
@@ -994,6 +996,7 @@ object SessionController {
             appendLog("CTRL: 车机邀请到达——本轮已有会话在处理中，交给它（不并行再起一轮）")
             return
         }
+        if (!mayRetry(endpoint.ssid)) return
         val eligible = {
             work.isCurrent && endpointWork.isCurrent && !connectCancelled && sessionWanted &&
                 !hasActiveTransport() && (lastGoodEndpoint ?: rememberedEndpoint) === endpoint &&
@@ -1054,6 +1057,26 @@ object SessionController {
     @Volatile private var unreadableWifiTarget: String? = null
     @Volatile private var freshWifiThisStart: Iap2SenderSession.WifiConfiguration? = null
     @Volatile private var projectionEstablished = false
+
+    /** 复用本轮在场信号。没有车辆时不主动扫描，也不把上次保存的端点当作仍在场。 */
+    private fun recoveryState(ssid: String?): PairingRecovery? {
+        val established = projectionEstablished
+        val due = CarIdleGuard.isDue()
+        if (!established && !due) return null
+        val context = appContext ?: return PairingRecovery.ABSENT
+        val target = TargetDevicePrefs.get(context)?.address ?: return PairingRecovery.ABSENT
+        val bluetooth = CarIdleGuard.targetBluetooth(context, target)
+        val invite = pendingCtrlInvite.currentGeneration()?.let(pendingCtrlInvite::recentAge) != null
+        val wifi = !bluetooth && !invite && !due && !ssid.isNullOrBlank() &&
+            (carWifiReady(ssid) || wifiConnector?.observed(ssid) == true)
+        return PairingRecovery.assess(established, due, bluetooth, invite, wifi)
+    }
+
+    private fun mayRetry(ssid: String?): Boolean = recoveryState(ssid) != PairingRecovery.ABSENT
+
+    /** 仅限制已断开的本机源重新拉起；启动预热和仍在投屏的源照常运行。 */
+    internal fun mayStartCarLife(): Boolean = !sessionWanted || hasActiveTransport() || mayRetry(lastCarWifi?.ssid)
+
     @Volatile private var initialWifiPrompts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile private var rememberedWifi: io.github.shaonialife.carptocar.net.VerifiedWifi? = null
     @Volatile private var rememberedEndpoint: Iap2SenderSession.CarPlayEndpoint? = null
@@ -1293,11 +1316,17 @@ object SessionController {
             if (bluetoothServer != null) return
             wifiConnector =
                 WifiCarPlayConnector(context) { line -> appendLog(line) }.also { connector ->
-                    // 应用专属网络被系统断开（车机熄火/离开范围/ROM 踢关联）：
-                    // 除了告知用户，还要**原地重绑一次**——网络没了，走它的 socket 已随
-                    // 网络销毁，不重绑的话连 CarLife 引擎都会一直断着（实测重绑后 8 秒
-                    // 内引擎会掉线一次，重绑回来它才自己恢复）。
                     connector.onNetworkLost = { _, valid -> onCarWifiLost(valid) }
+                    connector.onAssociation = { ssid, restored ->
+                        if (projectionEstablished && ssid == lastGoodEndpoint?.ssid) connectionWork.capture().runIfCurrent {
+                            if (!sessionWanted || connectCancelled || ssid != lastGoodEndpoint?.ssid) return@runIfCurrent
+                            if (restored != null && connector.currentNetwork == restored) {
+                                boundCarSsid = ssid
+                                wifiLinkLost = false
+                            }
+                            if (!hasActiveTransport() && !sessionStarting.get()) scheduleConnectRetry("车机热点已恢复")
+                        }
+                    }
                 }
             wifiWatchdog =
                 WifiLinkWatchdog(
@@ -1329,6 +1358,7 @@ object SessionController {
                     context,
                     log = { line -> appendLog(line) },
                     callbackFactory = { captureBtCallbacks("主动连车机") },
+                    mayDial = { sessionWanted && !connectCancelled && mayRetry(lastCarWifi?.ssid) },
                     targetProvider = targetProvider,
                     nowPlayingProvider = nowPlayingProvider,
                     onRunningChanged = ::notifyConnectionStatusChanged,
@@ -1644,6 +1674,7 @@ object SessionController {
         work.runIfCurrent {
             if (sessionWanted && !connectCancelled && valid()) {
                 boundCarSsid = null
+                if (projectionEstablished) pendingCtrlInvite.currentGeneration()?.let(pendingCtrlInvite::invalidate)
                 // NetworkCallback 只报告网络归属变化，仍在传输时让 socket 自身报告失败。
                 if (hasActiveTransport()) return@runIfCurrent
                 wifiLinkLost = true
@@ -1679,7 +1710,7 @@ object SessionController {
                 if (carWifiReady(target.ssid)) {
                     // A parallel credentials callback may already have restored the network.
                     scheduleConnectRetry("车机网络已恢复，接续原会话重试")
-                } else if (wifiLinkLost) {
+                } else if (wifiLinkLost && mayRetry(target.ssid)) {
                     lastWifiRebindAt = android.os.SystemClock.elapsedRealtime()
                     uiHintSink?.invoke("车机热点已断开，正在重新连接")
                     autoJoinCarWifi(target, work, recoverSession = true)
@@ -1693,7 +1724,7 @@ object SessionController {
         val cancelled = { connectCancelled || !work.isCurrent }
         if (cancelled()) return
         Bg.run("wifi-auto-join") {
-            if (cancelled()) return@run
+            if (cancelled() || (recoverSession && !mayRetry(wifi.ssid))) return@run
             when (joinCarWifiSpecifier(wifi, work = work)) {
                 is WifiCarPlayConnector.JoinResult.Joined -> Unit
                 WifiCarPlayConnector.JoinResult.Unsupported -> {
@@ -1822,6 +1853,8 @@ object SessionController {
                 val result =
                     if (adopted != null) {
                         WifiCarPlayConnector.JoinResult.Joined(adopted)
+                    } else if (cancelled() || !mayRetry(wifi.ssid)) {
+                        WifiCarPlayConnector.JoinResult.Unavailable
                     } else {
                         appendLog(
                             ">>> 以应用专属网络加入 \"${wifi.ssid}\"（不保存为系统 WiFi，其它应用继续走 4G/5G）",
@@ -1843,7 +1876,7 @@ object SessionController {
                             WifiCarPlayConnector.JoinResult.Unavailable
                         }
                     }
-                val joined = if (result == WifiCarPlayConnector.JoinResult.Unavailable && !cancelled()) {
+                val joined = if (result == WifiCarPlayConnector.JoinResult.Unavailable && !cancelled() && mayRetry(wifi.ssid)) {
                     val network = connectionTimeline.measure(io.github.shaonialife.carptocar.util.ConnectionTimeline.Stage.WIFI_SUGGESTION) { connector.bindCurrentWifiBlocking(SUGGESTION_JOIN_WAIT_MS, wifi.ssid) { cancelled() } }
                     if (network != null) WifiCarPlayConnector.JoinResult.Joined(network) else result
                 } else result
@@ -1863,11 +1896,11 @@ object SessionController {
         work: WorkEpoch.Ticket,
         fromSetup: Boolean,
     ): WifiCarPlayConnector.JoinResult {
-        if (connectCancelled || !work.isCurrent) return WifiCarPlayConnector.JoinResult.Unavailable
+        if (connectCancelled || !work.isCurrent || !mayRetry(wifi.ssid)) return WifiCarPlayConnector.JoinResult.Unavailable
         if (hasActiveTransport()) return wifiConnector?.usableNetwork()?.takeIf { boundCarSsid == wifi.ssid }?.let { WifiCarPlayConnector.JoinResult.Joined(it) }
             ?: WifiCarPlayConnector.JoinResult.Unavailable
         sleepQuietly(1_000)
-        if (connectCancelled || !work.isCurrent) return WifiCarPlayConnector.JoinResult.Unavailable
+        if (connectCancelled || !work.isCurrent || !mayRetry(wifi.ssid)) return WifiCarPlayConnector.JoinResult.Unavailable
         appendLog("WIFI: 入网未完成，有限自动重试一次；不绕过系统授权")
         val retry = joinCarWifiSpecifier(wifi, force = true, retryNumber = 1, work = work)
         if (retry == WifiCarPlayConnector.JoinResult.Unavailable && offerManualWifi(wifi, work, fromSetup)) {
@@ -2569,6 +2602,7 @@ object SessionController {
     ) {
         val context = appContext ?: return
         val inviteGeneration = pendingCtrlInvite.currentGeneration()
+        if (retryTicket != null && !mayRetry(incoming.ssid)) return
         val memoryTarget = TargetDevicePrefs.get(context)?.address
         if (!work.isCurrent || !sourceCurrent() || compatSuppressed) {
             appendLog("CONNECT-DIAG: ignored late endpoint after terminal disconnect source=$source")
@@ -2845,6 +2879,7 @@ object SessionController {
                             },
                         ).also { created ->
                             created.pairingCancellation = attemptCancelled
+                            created.pairingRecovery = { recoveryState(endpoint.ssid) }
                             created.onAuthenticationComplete = {
                                 mutate {
                                     if (currentClient === created && !created.authenticationFailed &&

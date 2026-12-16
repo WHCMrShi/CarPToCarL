@@ -43,6 +43,7 @@ class Iap2BluetoothClient(
     private val onLinkClosed: (BtLinkOwnership.Token) -> Unit = {},
     private val callbackFactory: (() -> BtSessionCallbacks)? = null,
     private val onRunningChanged: () -> Unit = {},
+    private val mayDial: () -> Boolean = { true },
 ) {
     companion object {
         /**
@@ -235,6 +236,13 @@ class Iap2BluetoothClient(
                 }
                 failStreak = 0; passiveFailRounds = 0
                 sleepQuietly(2_000)
+                continue
+            }
+            if (!mayDial()) {
+                // 等待在场证据期间不查询配对设备，也不撤销仍在有效期内的补连。
+                failStreak = 0
+                passiveFailRounds = 0
+                sleepQuietly(PASSIVE_POLL_MILLIS)
                 continue
             }
             val device = selectedDevice(adapter)
@@ -441,7 +449,7 @@ class Iap2BluetoothClient(
         if (!admitted) { runCatching { socket.close() }; return null }
         val cancellation = action.cancelWith { runCatching { socket.close() }; Unit }
         return try {
-            if (!operation.isCurrent()) {
+            if (!operation.isCurrent() || !mayDial()) {
                 currentSocket.compareAndSet(socket, null); runCatching { socket.close() }; return null
             }
             socket.connect()

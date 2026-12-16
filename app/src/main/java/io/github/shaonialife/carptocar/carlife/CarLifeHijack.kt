@@ -687,6 +687,10 @@ object CarLifeHijack {
         var announcedWait = false
         var failedHandshakes = 0
         while (running.get() && !scope.isClosed) {
+            if (!SessionController.mayStartCarLife()) {
+                sleep(1_500)
+                continue
+            }
             // A successful control connection is the real session, never a throwaway probe.
             if (!announcedWait) {
                 announcedWait = true
@@ -783,7 +787,7 @@ object CarLifeHijack {
                 // 用本次真实的 7240 连接结果决定，其他通道或协议握手失败不重新打开车联。
                 if (launchGate.takeIfNeeded(hu.controlConnected)) {
                     app.mainExecutor.execute {
-                        if (scope.isClosed || SessionController.connectCancelled || isActive) return@execute
+                        if (scope.isClosed || SessionController.connectCancelled || isActive || !SessionController.mayStartCarLife()) return@execute
                         CarLifeLauncher.open(app, SessionController::appendLog)
                     }
                 }

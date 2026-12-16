@@ -201,6 +201,8 @@ class AirPlayClient(
     var cancelled: Boolean = false
 
     @Volatile var pairingCancellation: () -> Boolean = { false }
+    /** 首次连接返回 null，沿用原有配对节奏。 */
+    internal var pairingRecovery: () -> PairingRecovery? = { null }
     private fun pairingStopped(): Boolean = cancelled || disposed || Thread.currentThread().isInterrupted || pairingCancellation()
 
     /** 配对重试循环是否仍在跑（主控据此判断「晚到端点」应热更新还是忽略）。 */
@@ -271,31 +273,43 @@ class AirPlayClient(
         log("AIRPLAY: 控制器身份 pairingId=${identity.pairingId}")
         // 车机 AirPlay 窗口是「用户点车机上的手机图标 / 收到 ctrl 邀请后才开」的
         // （Audi 实测：端口从 Connection refused 变为开放）。因此重试采用时限制：
-        // 默认 120s 内每 2s 试一次——用户在车机上点一下的等待不会被提前放弃。
-        val deadline = System.currentTimeMillis() + windowMillis
+        // 每 2s 看一次端点和邀请。恢复时网关连续拒绝只降低拨号频率，不延长配对窗口。
+        val deadline = SystemClock.elapsedRealtime() + windowMillis
+        val gatewayRetry = GatewayRetry()
         var attempt = 0
-        // 端口连续拒绝计数：每 [PORT_REFUSED_WAKE_EVERY] 次触发一次「叫醒车机」。
+        // 原有的唤醒钩子统计连接失败，网关退避另外核对实际拒绝。
         var refusedStreak = 0
         // 「退避」只多给一次重试机会：够了（一次退避基本就是车机刚被上一次中断搅了状态机），
         // 又不会在一台「其实已配对、只是回退避码」的车机上把 120s 窗口空转掉。
         var backoffRetried = false
-        while (System.currentTimeMillis() < deadline && !pairingStopped()) {
-            attempt++
-            runCatching { onPairingProgress?.invoke(attempt, "连接 CarPlay 服务") }
+        while (SystemClock.elapsedRealtime() < deadline && !pairingStopped()) {
             // 每轮重试前吸收一次 mDNS 新结果：网关兜底地址连不通时，车机的
             // _airplay._tcp 可能已经在后台发现到，及时换过去比空转 120s 强。
             val refreshBase = endpoint
             endpointRefresher?.invoke(refreshBase)?.let { refreshed ->
                 updateRefreshedEndpoint(refreshBase, refreshed)
             }
+            val recovery = pairingRecovery()
+            when (gatewayRetry.next(SystemClock.elapsedRealtime(), endpoint, recovery)) {
+                GatewayRetry.Action.STOP -> return null
+                GatewayRetry.Action.WAIT -> {
+                    Thread.sleep(2_000)
+                    continue
+                }
+                GatewayRetry.Action.DIAL -> Unit
+            }
+            attempt++
+            runCatching { onPairingProgress?.invoke(attempt, "连接 CarPlay 服务") }
             // 低频钩子：主控据此重新公告 ctrl mDNS（车机 Bonjour 可能漏掉首次公告）
             if (attempt == 1 || attempt % RETRY_TICK_ATTEMPTS == 0) {
                 runCatching { retryTick?.invoke(attempt) }
             }
             close()
-            if (!ensureConnected(2_000)) {
-                // 端口连续拒绝：接收端根本还没起 AirPlay 服务。每 3 次给主控一次机会去「叫醒」
-                // 车机（重发 0x4e0e + 0x4300 + 重新公告 ctrl），否则整轮就只是空转日志。
+            var refused: Iap2SenderSession.CarPlayEndpoint? = null
+            val connected = ensureConnected(2_000) { refused = it }
+            gatewayRetry.afterAttempt(SystemClock.elapsedRealtime(), refused, recovery)
+            if (!connected) {
+                if (pairingStopped() || pairingRecovery() == PairingRecovery.ABSENT) return null
                 refusedStreak++
                 if (refusedStreak % PORT_REFUSED_WAKE_EVERY == 0) {
                     runCatching { onPortRefused?.invoke(refusedStreak) }
@@ -2209,7 +2223,9 @@ class AirPlayClient(
 
     // ---- RTSP 请求 ----
 
-    private fun ensureConnected(timeoutMillis: Int = 5_000): Boolean {
+    private fun ensureConnected(timeoutMillis: Int = 5_000): Boolean = ensureConnected(timeoutMillis) {}
+
+    private fun ensureConnected(timeoutMillis: Int, allRefused: (Iap2SenderSession.CarPlayEndpoint) -> Unit): Boolean {
         val attempt = synchronized(connectionLock) {
             if (cancelled || disposed || closingConnection || Thread.currentThread().isInterrupted) return false
             if (socket?.isConnected == true && socket?.isClosed == false) return true
@@ -2238,7 +2254,9 @@ class AirPlayClient(
             return false
         }
         val failures = ArrayList<String>(candidates.size)
+        var refusals = 0
         for (host in candidates) {
+            if (pairingStopped() || pairingRecovery() == PairingRecovery.ABSENT) return false
             val address =
                 try {
                     resolveAddress(host)
@@ -2286,10 +2304,12 @@ class AirPlayClient(
             } catch (error: IOException) {
                 attempt.second.release(newSocket)
                 runCatching { newSocket.close() }
+                if (GatewayRetry.isRefusal(error)) refusals++
                 log("CONNECT-DIAG: tcp-failed host=$host port=${target.airPlayPort} portSource=${target.airPlayPortSource} type=${error.javaClass.simpleName} error=${error.message}")
                 failures += "$host（${error.message}）"
             }
         }
+        if (refusals == candidates.size) allRefused(target)
         log(
             "AIRPLAY: 连接失败 - ${failures.joinToString("；")}\n" +
                 "  ↳ 若反复失败：确认手机当前连的是接收端热点 \"${target.ssid}\"，" +

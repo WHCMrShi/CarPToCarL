@@ -62,14 +62,19 @@ class WifiCarPlayConnector(
 
     private val identities = LiveWifiIdentity<Network>()
     private var identityCallback: ConnectivityManager.NetworkCallback? = null
+    internal var onAssociation: ((String, Network?) -> Unit)? = null
+    /** onLost 可能先于身份回调。只在有匹配观测时复核网络仍然存活。 */
+    internal fun observed(ssid: String): Boolean = identities.observed(ssid) &&
+        runCatching { identities.matches(ssid, connectivityManager.allNetworks.toList()) }.getOrDefault(false)
 
     @Synchronized fun startIdentityObservation() {
         if (identityCallback != null) return
         val epoch = identities.restart()
         val observer = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                identities.update(epoch, network, if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
-                    plainSsid((caps.transportInfo as? WifiInfo)?.ssid) else null)
+                val ssid = if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+                    plainSsid((caps.transportInfo as? WifiInfo)?.ssid) else null
+                if (identities.update(epoch, network, ssid) && ssid != null) onAssociation?.invoke(ssid, null)
             }
             override fun onLost(network: Network) { identities.lost(epoch, network) }
         }
@@ -236,12 +241,18 @@ class WifiCarPlayConnector(
         val newCallback =
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    var restored = false
                     networks.withRequest(this) {
                         if (isCancelled()) return@withRequest
                         val bound = result.available(network) { networks.bindRequest(this, network) { !isCancelled() } }
+                        restored = bound && latch.count == 0L
                         log("CONNECT-DIAG: specifier available request=${System.identityHashCode(this)} bound=$bound")
                         log("WiFi: 系统请求网络已可用（$network bindProcessToNetwork=$bound）；其他应用路由由系统决定")
                         latch.countDown()
+                    }
+                    // 同一专属请求在丢网后可再次就绪，此时首次加入的等待者已经离开。
+                    if (restored && networks.requestResult(this, { !isCancelled() }, ::isUsable) == network) {
+                        onAssociation?.invoke(ssid, network)
                     }
                 }
 
@@ -497,7 +508,7 @@ class WifiCarPlayConnector(
      * 家里的 WiFi 上（AirPlay 必然连不上，而且其它应用瞬间断网）。
      */
     fun isAssociatedTo(ssid: String): Boolean {
-        if (runCatching { identities.matches(ssid, connectivityManager.allNetworks.toList()) }.getOrDefault(false)) return true
+        if (observed(ssid)) return true
         // 主路径：ConnectivityManager 逐条网络的 transportInfo。
         //
         // `wifiManager.connectionInfo` 单独用会漏：Android 12+ 上它对**应用专属网络**
