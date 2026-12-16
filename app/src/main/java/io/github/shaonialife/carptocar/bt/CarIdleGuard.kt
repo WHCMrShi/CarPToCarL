@@ -30,17 +30,47 @@ object CarIdleGuard {
     // 与 SessionController 的连接请求同寿命。进程重建后，旧闹钟不能恢复上一轮的截止时间。
     private val budget = IdleBudget()
     private val resumeWindow = IdleResumeWindow()
+    private val handler by lazy { Handler(Looper.getMainLooper()) }
+    private var pendingRecheck: Runnable? = null
     private var stopGeneration = 0L
 
+    /** 宽限只用于复核已经到达的连接事件，不启动新重试。 */
+    internal fun isDue(): Boolean = budget.isDue(SystemClock.elapsedRealtime())
+
+    /** 目标 RFCOMM 已接通时可能还在接收热点凭据，ACL 广播也可能尚未送达。 */
+    internal fun targetBluetooth(context: Context, target: String): Boolean =
+        CarApproachPrefs.aclConnected(context) ||
+            (BtSessionGate.links.activeToken() != null && target.equals(BtSessionGate.activePeerAddress, ignoreCase = true))
+
     private fun present(context: Context, target: String): Boolean =
-        SessionController.hasActiveTransport() || CarApproachPrefs.aclConnected(context) ||
-            (BtSessionGate.iap2Ready && target.equals(BtSessionGate.activePeerAddress, ignoreCase = true))
+        SessionController.hasActiveTransport() || targetBluetooth(context, target)
 
     @Synchronized
     fun begin(context: Context) {
         stopGeneration++
-        resumeWindow.reset()
+        cancelRecheck()
         check(context)
+    }
+
+    private fun cancelRecheck() {
+        pendingRecheck?.let { handler.removeCallbacks(it) }
+        pendingRecheck = null
+        resumeWindow.reset()
+    }
+
+    private fun scheduleRecheck(context: Context, delayMs: Long) {
+        val app = context.applicationContext
+        val recheck = object : Runnable {
+            override fun run() {
+                synchronized(this@CarIdleGuard) {
+                    if (pendingRecheck !== this) return
+                    pendingRecheck = null
+                    check(app)
+                }
+            }
+        }
+        pendingRecheck = recheck
+        handler.postDelayed(recheck, delayMs)
     }
 
     private fun armAlarm(context: Context) {
@@ -56,6 +86,7 @@ object CarIdleGuard {
     fun cancel(context: Context) {
         if (budget.deadline == 0L) return
         budget.clear()
+        cancelRecheck()
         cancelAlarm(context)
     }
 
@@ -75,9 +106,11 @@ object CarIdleGuard {
         val now = SystemClock.elapsedRealtime()
         val expired = budget.expired(now, target, target != null && present(context, target))
         if (budget.deadline != previous) {
+            cancelRecheck()
             if (budget.deadline == 0L) cancelAlarm(context) else armAlarm(context)
         }
-        if (resumeWindow.defer(now, wanted) || !expired || target == null) return false
+        if (resumeWindow.defer(now, expired) { scheduleRecheck(context, it) }) return false
+        if (!expired || target == null) return false
         // 到点时再核对一次，避免收掉恰好刚建立的链路。
         if (!SessionController.connectionRequested || present(context, target)) {
             cancel(context)
@@ -133,7 +166,7 @@ object CarIdleGuard {
             manager.cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
         }
         if (!killProcess) return
-        Handler(Looper.getMainLooper()).postDelayed(
+        handler.postDelayed(
             {
                 // killProcess 而不是 exit：走的是同一套「进程被回收」路径，
                 // 系统下一次投递 ACL_CONNECTED 时照样能把静态接收器拉起来。

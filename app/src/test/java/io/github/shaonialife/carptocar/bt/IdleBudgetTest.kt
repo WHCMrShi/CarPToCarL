@@ -6,6 +6,20 @@ import org.junit.Test
 class IdleBudgetTest {
     private val budget = IdleBudget()
 
+    @Test fun retryCheckReadsTheCurrentDeadlineWithoutChangingIt() {
+        assertFalse(budget.isDue(500_000))
+        budget.expired(500_000, "car", false)
+        assertFalse(budget.isDue(679_999))
+        assertTrue(budget.isDue(680_000))
+        assertTrue(budget.isDue(681_999))
+        assertEquals(680_000L, budget.deadline)
+        budget.expired(682_000, "car", true)
+        assertFalse(budget.isDue(682_000))
+        budget.expired(683_000, "car", false)
+        budget.clear()
+        assertFalse(budget.isDue(900_000))
+    }
+
     @Test fun startupHasThreeMinutesEvenWithRepeatedDisconnects() {
         assertFalse(budget.expired(1_000, "car", false))
         assertFalse(budget.expired(31_000, "car", false))
