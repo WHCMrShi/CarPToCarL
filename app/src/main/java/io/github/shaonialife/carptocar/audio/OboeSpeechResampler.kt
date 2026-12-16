@@ -6,12 +6,15 @@ import java.nio.ByteOrder
 /** Owned by the 9241 packetization worker. One native call per input block. */
 internal class OboeSpeechResampler : AutoCloseable {
     private var handle = 0L
+    private var handleRate = 0
+    private var handleChannels = 0
     private val output by lazy(LazyThreadSafetyMode.NONE) {
         // Input blocks are capped at 200 ms, including for non-integer ratios.
         ByteBuffer.allocateDirect(OUTPUT_RATE * 2 / 5).order(ByteOrder.LITTLE_ENDIAN)
     }
 
     fun process(pcm: ByteArray, inputRate: Int, channels: Int): ByteBuffer {
+        if (handle != 0L && (handleRate != inputRate || handleChannels != channels)) reset()
         if (handle == 0L) {
             handle = try {
                 OboeResamplerNative.create(inputRate, channels)
@@ -19,6 +22,8 @@ internal class OboeSpeechResampler : AutoCloseable {
                 throw IllegalStateException("Oboe resampler unavailable", error)
             }
             check(handle != 0L) { "Oboe resampler allocation failed" }
+            handleRate = inputRate
+            handleChannels = channels
         }
         val samples = OboeResamplerNative.process(handle, pcm, output)
         check(samples >= 0) {

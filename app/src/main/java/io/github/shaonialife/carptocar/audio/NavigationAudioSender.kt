@@ -231,6 +231,16 @@ internal class NavigationAudioSender(
     }
 
     private fun packetizeSpeech(resampler: OboeSpeechResampler) {
+        // Warm the 16 kHz mono path on this worker. Silence stays local and leaves zero filter history.
+        val startNs = System.nanoTime()
+        try {
+            resampler.process(ByteArray(1024), 16_000, 1)
+            log("ALT-AUDIO-PROBE: 9241 warmupUs=${(System.nanoTime() - startNs) / 1_000}")
+        } catch (error: IllegalStateException) {
+            // 48 kHz passthrough still works without Oboe.
+            resampler.reset()
+            log("ALT-AUDIO-PROBE: 9241 warmup skipped: ${error.message}")
+        }
         val frame = ByteBuffer.allocate(PACKET_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         var previous: Block? = null
         var frameAtNs = 0L

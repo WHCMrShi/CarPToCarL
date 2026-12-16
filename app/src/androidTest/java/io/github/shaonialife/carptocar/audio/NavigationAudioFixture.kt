@@ -8,6 +8,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
@@ -20,13 +21,6 @@ internal class NavigationAudioFixture {
         val input = ByteBuffer.allocate(352 * 2).order(ByteOrder.LITTLE_ENDIAN)
         repeat(352) { input.putShort((12_000 * sin(2 * PI * it / 16)).toInt().toShort()) }
         val pcm = input.array()
-        val expected = OboeSpeechResampler().use { resampler ->
-            val samples = resampler.process(pcm, 16_000, 1).asShortBuffer()
-            check(samples.remaining() == 3 * 352) { "Unexpected 48 kHz sample count" }
-            ShortArray(samples.remaining()).also { samples.get(it) }
-        }
-        check(expected.any { it > 1_000 }) { "Silent Oboe output" }
-
         val host = "127.0.0.1"
         val key = ByteArray(32) { it.toByte() }
         val commands = LinkedBlockingQueue<Boolean>()
@@ -34,9 +28,21 @@ internal class NavigationAudioFixture {
             receiver.soTimeout = 3_000
             val stream = AirPlayClient.AudioStreamInfo(1L, receiver.localPort, 0, key, latencyMs = Q4HeadUnit.PCM_PREBUFFER_MS)
             val ducking = NavigationPromptDucking(stream.latencyMs) { commands.offer(it) }
-            NavigationAudioSender(host, stream, {}, ducking).use { sender ->
+            val warmed = CountDownLatch(1)
+            val log: (String) -> Unit = { if ("9241 warmupUs=" in it) warmed.countDown() }
+            NavigationAudioSender(host, stream, log, ducking).use { sender ->
                 sender.start()
+                check(warmed.await(3, TimeUnit.SECONDS)) { "Missing warmup before first PCM" }
+                check(commands.isEmpty()) { "Warmup changed music volume" }
                 sender.offer(pcm, pcm.size, 16_000, 1, 16, this, 1)
+                val expected = OboeSpeechResampler().use { resampler ->
+                    val samples = resampler.process(pcm, 16_000, 1).asShortBuffer()
+                    check(samples.remaining() == 3 * 352) { "Unexpected 48 kHz sample count" }
+                    val reference = ShortArray(samples.remaining()).also { samples.get(it) }
+                    check(resampler.process(pcm, 24_000, 2).remaining() == 352 * 2) { "Stale warmup format" }
+                    reference
+                }
+                check(expected.any { it > 1_000 }) { "Silent Oboe output" }
                 repeat(3) { index ->
                     val packet = DatagramPacket(ByteArray(2_048), 2_048)
                     receiver.receive(packet)
