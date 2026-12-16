@@ -537,7 +537,7 @@ class VideoSender(
      * 直通模式启动：不建 MediaCodec，直接把外部 H.264 帧经 [submitH264] 送进同一条
      * 屏幕流通道（同样加密、同样 128B 头）。用于「本地劫持原生 CarLife 再转发给车机」。
      */
-    fun startPassthrough(): Boolean {
+    fun startPassthrough(queueClockNs: () -> Long = System::nanoTime): Boolean {
         if (running.get()) return true
         if (!openDataPort()) return false
         synchronized(lifecycleLock) {
@@ -549,7 +549,7 @@ class VideoSender(
             cachedCsd = null
             // 新解码器要从 IDR 开始，预置 SPS/PPS 仅供首个 IDR 发配置时使用。
             beginAwaitingKeyFrame()
-            sourceQueue = VideoIngressQueue(consume = ::consumeSourceFrame, log = log)
+            sourceQueue = VideoIngressQueue(consume = ::consumeSourceFrame, log = log, clock = queueClockNs)
             markRunning()
         }
         onRunningChanged()
@@ -562,16 +562,20 @@ class VideoSender(
     }
 
     private fun consumeSourceFrame(frame: VideoIngressQueue.Frame): Unit = withVideoOutput(Unit) {
-        synchronized(submissionLock) {
-            val current = sourceQueue
-            if (running.get() && current?.isCurrent(frame) == true &&
-                q4Handover.isSourceCurrent(frame.sourceGeneration) &&
-                submitH264Locked(frame.data, frame.idr, frame.timestamp, true, frame.sourceGeneration) &&
-                current.isCurrent(frame) && q4Handover.isSourceCurrent(frame.sourceGeneration)) {
+        val request = synchronized(submissionLock) {
+            val current = sourceQueue ?: return@synchronized false
+            if (!running.get() || !q4Handover.isSourceCurrent(frame.sourceGeneration)) return@synchronized false
+            if (!current.readyToWrite(frame)) return@synchronized false
+            if (!submitH264Locked(frame.data, frame.idr, frame.timestamp, true, frame.sourceGeneration, frame)) {
+                return@synchronized current.discardDependents(frame) && frame.idr
+            }
+            if (current.isCurrent(frame) && q4Handover.isSourceCurrent(frame.sourceGeneration)) {
                 sourceWritten(frame.sourceGeneration, frame.idr)
                 sourceDelivered?.invoke(frame.data.size)
             }
+            false
         }
+        if (request && q4Handover.isSourceCurrent(frame.sourceGeneration)) requestMissingSourceIdr()
     }
 
     private fun keepAliveLoop() {
@@ -743,17 +747,37 @@ class VideoSender(
 
     @Volatile private var sourceDelivered: ((Int) -> Unit)? = null
 
+    /** 仅移交当前 CarLife 读口已校验、由带参数 IDR 开头的独占数组。入队不算交付。 */
+    internal fun enqueueSourceGop(gop: Collection<ByteArray>, pictureAgeMs: Long = 0, delivered: (Int) -> Unit): Boolean {
+        if (!running.get()) return false
+        sourceDelivered = delivered
+        if (sourceQueue?.offerGop(gop, q4Handover.sourceGeneration(), pictureAgeMs) != true) return false
+        realSourceSeen.set(true)
+        return true
+    }
+
+    internal fun resetSourceQueue() { sourceQueue?.reset() }
+
+    internal fun requestMissingSourceIdr() {
+        if (sourceQueue?.needsIdr() == true) requestKeyFrame()
+    }
+
     /** True means admitted, never proof of delivery. Completion is reported by the sender worker. */
-    fun enqueueSourceH264(data: ByteArray, sourceTimestampMs: Long, delivered: (Int) -> Unit): Boolean {
+    fun enqueueSourceH264(data: ByteArray, sourceTimestampMs: Long, delivered: (Int) -> Unit): Boolean =
+        enqueueSourceH264(data, sourceTimestampMs, null, delivered)
+
+    /** CarLife 读线程为每帧分配独立数组，已由 CarLifeVideoFrames 分类，无需再拆帧或复制。 */
+    internal fun enqueueSourceH264(data: ByteArray, sourceTimestampMs: Long, ownedIdr: Boolean?, delivered: (Int) -> Unit): Boolean {
         if (!running.get()) return false
         val sourceGeneration = q4Handover.sourceGeneration()
         realSourceSeen.set(true)
         sourceDelivered = delivered
-        val idr = splitAnnexB(data).any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }
+        val idr = ownedIdr ?: splitAnnexB(data).any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }
         if (idr) sourceKeyFrames.arrived(sourceGeneration)?.let {
             log("KEYFRAME-DIAG: IDR_ARRIVED generation=$sourceGeneration elapsedMs=${uptimeMillis() - it.at}")
         }
-        return sourceQueue?.offer(data, idr, sourceTimestampMs, sourceGeneration) == true
+        // 普通背压丢弃时等待自然 IDR，不能因每一张依赖帧重发编码初始化。
+        return sourceQueue?.offer(data, idr, sourceTimestampMs, sourceGeneration, owned = ownedIdr != null) == true
     }
 
     private fun submitH264Locked(
@@ -762,6 +786,7 @@ class VideoSender(
         sourceTimestampMs: Long?,
         sourceFrame: Boolean = false,
         sourceGeneration: Long = q4Handover.sourceGeneration(),
+        queued: VideoIngressQueue.Frame? = null,
     ): Boolean {
         if (!running.get()) return false
         return try {
@@ -791,7 +816,7 @@ class VideoSender(
             }
             if (awaitingKeyFrameAfterRestart) {
                 val waitedMs = uptimeMillis() - awaitingKeyFrameSince
-                if (!isIdr && waitedMs < WAIT_KEY_FRAME_TIMEOUT_MS) {
+                if (!isIdr && (sourceFrame || waitedMs < WAIT_KEY_FRAME_TIMEOUT_MS)) {
                     droppedBeforeRestartKey++
                     if (droppedBeforeRestartKey == 1L || droppedBeforeRestartKey % 30 == 0L) {
                         log(
@@ -839,6 +864,8 @@ class VideoSender(
                         return false
                     }
                 }
+                // VideoConfig 可能阻塞。开始写图像前再次核对是否已过期或有更新的 IDR。
+                if (queued != null && sourceQueue?.readyToWrite(queued) != true) return false
             }
             // 纯 SPS/PPS 可以更新解码配置，但不能当作画面交付。
             if (onlyParameters || !q4Handover.isSourceCurrent(sourceGeneration)) return false

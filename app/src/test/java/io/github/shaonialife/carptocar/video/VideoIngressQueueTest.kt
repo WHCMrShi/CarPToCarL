@@ -8,6 +8,75 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
 class VideoIngressQueueTest {
+    @Test fun expiredWhileWaitingForWriterBreaksReferenceAndCacheCannotRenewItsBudget() {
+        for (cached in listOf(true, false)) {
+            val clock = AtomicLong()
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val checked = CountDownLatch(1)
+            val results = CopyOnWriteArrayList<Boolean>()
+            lateinit var queue: VideoIngressQueue
+            queue = VideoIngressQueue(clock = clock::get, consume = {
+                entered.countDown()
+                release.await()
+                results += queue.readyToWrite(it)
+                checked.countDown()
+            })
+            try {
+                if (cached) {
+                    assertTrue(queue.offerGop(listOf(byteArrayOf(1), byteArrayOf(2)), 1, pictureAgeMs = 220))
+                } else {
+                    assertTrue(queue.offer(byteArrayOf(1), true, 1, 1))
+                }
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                assertTrue(queue.offer(byteArrayOf(3), false, 2, 1))
+                clock.set(if (cached) 31_000_000 else 251_000_000)
+                release.countDown()
+                assertTrue(checked.await(2, TimeUnit.SECONDS))
+                assertEquals(listOf(false), results)
+                assertTrue(queue.needsIdr())
+                assertFalse(queue.offer(byteArrayOf(4), false, 3, 1))
+                assertTrue(queue.describe(clock.get()).contains("localWaitN=1,localWaitUs(p50<=/p95<=/p99<=/max)=0/0/0/0"))
+            } finally { release.countDown(); queue.close() }
+        }
+    }
+
+    @Test fun freshIdrReplacesQueuedPicturesEvenBeforeTheDeadline() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val consumed = CountDownLatch(3)
+        val clock = AtomicLong()
+        val seen = CopyOnWriteArrayList<Int>()
+        val queue = VideoIngressQueue(clock = clock::get, consume = {
+            if (it.data[0] == 1.toByte()) { entered.countDown(); release.await() }
+            seen += it.data[0].toInt()
+            consumed.countDown()
+        })
+        try {
+            assertTrue(queue.offerGop(listOf(byteArrayOf(1), byteArrayOf(2)), 1))
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertTrue(queue.offer(byteArrayOf(3), false, 1, 1))
+            clock.set(220_000_000)
+            assertTrue(queue.offer(byteArrayOf(4), true, 2, 1))
+            clock.set(260_000_000)
+            assertTrue(queue.offer(byteArrayOf(5), false, 3, 1))
+            release.countDown()
+            assertTrue(consumed.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf(1, 4, 5), seen.toList())
+        } finally { release.countDown(); queue.close() }
+    }
+
+    @Test fun aPartialOrOversizeCacheCannotOpenTheDeltaGate() {
+        val queue = VideoIngressQueue(maxFrames = 2, maxBytes = 3, consume = {})
+        try {
+            assertFalse(queue.offerGop(listOf(ByteArray(2), ByteArray(2)), 1))
+            assertFalse(queue.offerGop(List(3) { ByteArray(1) }, 1))
+            assertFalse(queue.offerGop(listOf(ByteArray(1), ByteArray(0)), 1))
+            assertFalse(queue.offer(ByteArray(1), false, 1, 1))
+            assertTrue(queue.needsIdr())
+        } finally { queue.close() }
+    }
+
     @Test fun queueWaitUsesLocalTimeAndStartsAFreshWindowAtEachSnapshot() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)

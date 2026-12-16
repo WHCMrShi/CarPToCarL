@@ -5,11 +5,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FirstFramePolicyTest {
+    private fun replay(enabled: Boolean = true, idr: Boolean = true, sameSource: Boolean = true,
+        latestAge: Long = 34, gopAge: Long = 529) =
+        FirstFramePolicy.shouldReplay(enabled, idr, sameSource, latestAge, gopAge)
+
     @Test fun replayRequiresCurrentSourceAndConfiguredIdr() {
-        assertTrue(FirstFramePolicy.shouldReplay(true, firstFrameIsConfiguredIdr = true, sameSource = true))
-        assertFalse(FirstFramePolicy.shouldReplay(true, firstFrameIsConfiguredIdr = false, sameSource = true))
-        assertFalse(FirstFramePolicy.shouldReplay(true, firstFrameIsConfiguredIdr = true, sameSource = false))
-        assertFalse(FirstFramePolicy.shouldReplay(false, firstFrameIsConfiguredIdr = true, sameSource = true))
+        assertTrue(replay())
+        assertFalse(replay(idr = false))
+        assertFalse(replay(sameSource = false))
+        assertFalse(replay(enabled = false))
     }
 
     @Test
@@ -18,21 +22,12 @@ class FirstFramePolicyTest {
         assertTrue(FirstFramePolicy.DEFAULT_USE_CACHED_GOP)
     }
 
-    private fun keep(replayed: Boolean = true, frames: Int = 12, written: Int = frames,
-        sameSource: Boolean = true, sourceAge: Long? = 15, gopAge: Long? = 478) =
-        FirstFramePolicy.shouldKeepEncoderAfterReplay(replayed, frames, written, sameSource, sourceAge, gopAge)
-
-    @Test fun freshFullyWrittenSameSourceKeepsEncoder() { assertTrue(keep()) }
-    @Test fun queuedOrPartialReplayStillRequestsRecovery() {
-        assertFalse(keep(written = 0)); assertFalse(keep(written = 1))
-        assertFalse(keep(frames = 0)); assertFalse(keep(replayed = false))
+    @Test fun freshnessBelongsToTheLatestPictureNotTheIdr() {
+        assertTrue(replay(latestAge = 250, gopAge = 3_000))
+        assertFalse(replay(latestAge = 251))
+        assertFalse(replay(latestAge = -1))
+        assertFalse(replay(gopAge = 3_001))
+        assertFalse(replay(gopAge = 33))
     }
-    @Test fun changedOrUnprovenSourceCannotSkipInitialization() { assertFalse(keep(sameSource = false)) }
-    @Test fun staleOrUnknownFrameAndGopAgesKeepRecovery() {
-        assertFalse(keep(sourceAge = null)); assertFalse(keep(gopAge = null))
-        assertFalse(keep(sourceAge = 1_001)); assertFalse(keep(gopAge = 3_001))
-        assertFalse(keep(sourceAge = -1)); assertFalse(keep(gopAge = -1))
-    }
-    @Test fun freshnessLimitsAreInclusive() { assertTrue(keep(sourceAge = 1_000, gopAge = 3_000)) }
 
 }

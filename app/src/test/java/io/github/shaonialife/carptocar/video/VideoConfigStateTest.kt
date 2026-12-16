@@ -30,6 +30,7 @@ class VideoConfigStateTest {
         out: Output,
         withStats: Boolean = true,
         log: (String) -> Unit = {},
+        queueClockNs: () -> Long = System::nanoTime,
         clock: () -> Long = { 1_000L },
     ): VideoSender {
         val s = VideoSender(
@@ -38,7 +39,7 @@ class VideoConfigStateTest {
         )
         val socket = object : java.net.Socket() { override fun getOutputStream() = out }
         VideoSender::class.java.getDeclaredField("socket").apply { isAccessible = true }.set(s,socket)
-        assertTrue(s.startPassthrough())
+        assertTrue(s.startPassthrough(queueClockNs))
         return s
     }
     private fun field(s: VideoSender, name: String): Any? =
@@ -103,6 +104,32 @@ class VideoConfigStateTest {
             assertNull(field(s, "lastIdrNals"))
             assertTrue(s.submitSourceH264(idr, true))
             assertEquals(2L, s.framesSentTotal)
+        } finally { s.stop() }
+    }
+
+    @Test fun aSlowConfigCannotExtendCacheFreshnessOrOpenTheDeltaGate() {
+        val now = java.util.concurrent.atomic.AtomicLong()
+        val configWritten = CountDownLatch(1)
+        val fresh = CountDownLatch(1)
+        val out = Output()
+        val s = sender(out, queueClockNs = now::get)
+        try {
+            out.onFlush = {
+                if (out.configs == 1) {
+                    out.onFlush = null
+                    now.set(31_000_000L)
+                    configWritten.countDown()
+                }
+            }
+            assertTrue(s.enqueueSourceGop(listOf(sps + pps + idr, pFrame), 220) { fail("expired picture") })
+            assertTrue(configWritten.await(2, TimeUnit.SECONDS))
+            synchronized(requireNotNull(field(s, "submissionLock"))) {
+                assertEquals(0L, s.framesSentTotal)
+                assertFalse(s.enqueueSourceH264(pFrame, 1, false) {})
+            }
+            assertTrue(s.enqueueSourceH264(sps + pps + idr, 2, true) { fresh.countDown() })
+            assertTrue(fresh.await(2, TimeUnit.SECONDS))
+            assertEquals(1L, s.framesSentTotal)
         } finally { s.stop() }
     }
 

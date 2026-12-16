@@ -76,6 +76,63 @@ class Q4ScreenHandoverVideoTest {
             assertFalse(current!!())
         } finally { sender.stop() }
     }
+    @Test fun carlifeFirstCacheAndLiveDeltaShareOneQueueWithoutExtraHandoverOrRequest() {
+        val sender = sender()
+        val handovers = AtomicInteger()
+        val requests = AtomicInteger()
+        val written = CountDownLatch(25)
+        sender.onSourceHandover = { handovers.incrementAndGet() }
+        sender.sourceKeyFrameRequest = { _, _, done -> requests.incrementAndGet(); done(true); true }
+        try {
+            val gop = listOf(csd + idr) + List(23) { pFrame }
+            assertTrue(sender.enqueueSourceGop(gop, pictureAgeMs = 34) { written.countDown() })
+            assertTrue(sender.enqueueSourceH264(pFrame, 1L, false) { written.countDown() })
+            assertTrue(written.await(2, TimeUnit.SECONDS))
+            assertEquals(25L, sender.framesSentTotal)
+            assertEquals(0, handovers.get())
+            assertEquals(0, requests.get())
+        } finally { sender.stop() }
+    }
+
+    @Test fun failedCacheWriteRejectsDependentPicturesAndCoalescesRecoveryUntilFreshIdr() {
+        val sender = sender()
+        val requests = AtomicInteger()
+        val requested = CountDownLatch(1)
+        val written = CountDownLatch(1)
+        sender.sourceKeyFrameRequest = { _, _, done ->
+            requests.incrementAndGet()
+            done(true)
+            requested.countDown()
+            true
+        }
+        try {
+            assertTrue(sender.enqueueSourceGop(listOf(idr, pFrame)) { fail("missing configuration") })
+            assertTrue(requested.await(2, TimeUnit.SECONDS))
+            assertFalse(sender.enqueueSourceH264(pFrame, 1L, false) { fail("missing reference") })
+            assertEquals(1, requests.get())
+            assertTrue(sender.enqueueSourceH264(csd + idr, 2L, true) { written.countDown() })
+            assertTrue(written.await(2, TimeUnit.SECONDS))
+            assertEquals(1L, sender.framesSentTotal)
+        } finally { sender.stop() }
+    }
+
+    @Test fun waitingForNaturalIdrDoesNotReinitializeForRejectedPictures() {
+        val sender = sender()
+        val requests = AtomicInteger()
+        val first = CountDownLatch(1)
+        sender.sourceKeyFrameRequest = { _, _, done -> requests.incrementAndGet(); done(true); true }
+        try {
+            assertTrue(sender.enqueueSourceH264(csd + idr, 1L, true) { first.countDown() })
+            assertTrue(first.await(2, TimeUnit.SECONDS))
+            sender.resetSourceQueue()
+            repeat(20) { assertFalse(sender.enqueueSourceH264(pFrame, 2L, false) {}) }
+            assertEquals(0, requests.get())
+            sender.requestMissingSourceIdr()
+            sender.requestMissingSourceIdr()
+            assertEquals(1, requests.get())
+        } finally { sender.stop() }
+    }
+
     @Test fun carlifeFirstCachedGopAndNextLiveIdrKeepExistingStartup() {
         val sender = sender()
         val calls = AtomicInteger()

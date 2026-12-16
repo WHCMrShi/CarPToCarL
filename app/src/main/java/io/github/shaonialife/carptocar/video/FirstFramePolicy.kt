@@ -70,23 +70,13 @@ object FirstFramePolicy {
             "等引擎当期 IDR（1.2.25 行为；RECORD 后可能空等数秒）"
         }
 
-    /** 帧类别由当前 HU 的解析结果决定，接屏时再核对缓存归属。 */
+    /** 旧 IDR 仅用于解出足够新的末图。参考链长度另受实时队列容量限制。 */
     fun shouldReplay(
         policyEnabled: Boolean = useCachedGop,
         firstFrameIsConfiguredIdr: Boolean,
         sameSource: Boolean,
-    ): Boolean = policyEnabled && firstFrameIsConfiguredIdr && sameSource
-
-    /** Local source health only, never peer-display confirmation; watchdog recovery remains armed. */
-    internal fun shouldKeepEncoderAfterReplay(
-        replayed: Boolean,
-        cachedFrames: Int,
-        writtenFrames: Int,
-        sameSource: Boolean,
-        sourceAgeMs: Long?,
-        gopAgeMs: Long?,
-    ): Boolean = replayed && cachedFrames > 0 && writtenFrames == cachedFrames && sameSource &&
-        sourceAgeMs != null && sourceAgeMs in 0..1_000L &&
-        gopAgeMs != null && gopAgeMs in 0..3_000L
-
+        latestPictureAgeMs: Long,
+        gopAgeMs: Long,
+    ): Boolean = policyEnabled && firstFrameIsConfiguredIdr && sameSource &&
+        latestPictureAgeMs in 0..VideoIngressQueue.MAX_AGE_MS && gopAgeMs in latestPictureAgeMs..3_000L
 }

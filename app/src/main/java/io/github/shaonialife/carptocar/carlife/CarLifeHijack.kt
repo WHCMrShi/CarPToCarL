@@ -93,10 +93,6 @@ object CarLifeHijack {
      * 关着劫持 = 永远黑屏，所以默认改回开启。老安装若被 v2 关掉过，这里一次性打开。
      */
 
-    /** 未接入会话时缓存的最大 GOP 字节数 / 帧数（约 2 秒 720p 的量级）。 */
-    private const val MAX_GOP_BYTES = 6 * 1024 * 1024
-    private const val MAX_GOP_FRAMES = 240
-
     /** 画面停摆检查间隔 / 判定阈值（毫秒）。 */
     private const val STALL_POLL_MILLIS = 2_000L
     private const val STALL_LOG_MILLIS = 8_000L
@@ -281,13 +277,22 @@ object CarLifeHijack {
     private var audioDroppedBytes = 0L
     private var lastAudioDropLog = 0L
 
-    /** 最近一个 GOP 缓存（从关键帧起），供会话建立瞬间「补历史帧」。 */
-    private val gop = ArrayDeque<Pair<ByteArray, Boolean>>()
-    @Volatile private var activeSourceIdentity: CarLifeSourceEvidence? = null
-    private var gopSourceIdentity: Any? = null
-    private var gopOriginAt = 0L // Diagnostic only; valid while the original keyframe is retained.
-    private var gopBytes = 0
     private val gopLock = Any()
+    private val gop = CarLifeVideoGop()
+    private var waitingForPicture: CarLifeHuClient.FrameKind? = null
+    @Volatile private var activeSourceIdentity: CarLifeSourceEvidence? = null
+        set(value) = synchronized(gopLock) {
+            if (field !== value) {
+                resetVideoInputLocked()
+                field = value
+            }
+        }
+
+    private fun resetVideoInputLocked() {
+        gop.clear()
+        waitingForPicture = null
+        sender?.resetSourceQueue()
+    }
 
 
     /** 已收到过至少一帧（用于 UI 判断「可以连车机了」）。 */
@@ -472,18 +477,7 @@ object CarLifeHijack {
         return true
     }
 
-    /**
-     * 会话建立后把车机通道接上：**默认用缓存关键帧立即起播**，之后每帧实时直通。
-     *
-     * 两条实车证据对着看（详见 [io.github.shaonialife.carptocar.video.FirstFramePolicy]）：
-     * 同源项目在奥迪 CL39 上 RECORD 后 **4 毫秒**就送出首帧（回放缓存 GOP），
-     * 我们 1.2.25 在奥迪 3810 上「清空缓存、等当期 IDR」，RECORD 后 **5.5 秒**才有首帧。
-     * 4580 的 HMI 在屏幕流 SETUP 之后只等很短时间就要画面，这个空窗可能就是
-     * 「连上、有声、全黑」的原因。
-     *
-     * 默认只回放当前 HU 以完整 SPS/PPS 和 IDR 起头的 GOP。
-     * 开关见 [io.github.shaonialife.carptocar.video.FirstFramePolicy]（可一键回退）。
-     */
+    /** 接屏时一次移交最新可解码的 GOP。缓存和实时输入共用队列，网络写入不占用交接锁。 */
     @Synchronized
     fun attach(videoSender: VideoSender, recoveringScreen: Boolean = false, log: (String) -> Unit) {
         if (!running.get() || !videoSender.isRunning || !projectionOwner.isCurrent(videoSender)) {
@@ -494,72 +488,7 @@ object CarLifeHijack {
         val attachSource = client
         val attachIdentity = activeSourceIdentity
         val deliveredBeforeAttach = framesDelivered
-        val observedSourceAt = lastSourceFrameAt
         logSink = log
-        sender = null
-        var cachedOriginAt = 0L
-        var cachedIdentity: Any? = null
-        val pending = synchronized(gopLock) {
-            cachedOriginAt = gopOriginAt
-            cachedIdentity = gopSourceIdentity
-            val snapshot = gop.toList()
-            gop.clear()
-            gopOriginAt = 0L
-            gopSourceIdentity = null
-            gopBytes = 0
-            snapshot
-        }
-        // 同一 HU 换屏时可以预置参数。新 HU 不继承旧源的编码配置。
-        attachSource?.videoConfig?.let { videoSender.seedCsd(it) }
-        // attach 期间暂存进 GOP 的帧属于上一轮时间基准，一律丢弃（不回放）。
-        val late = synchronized(gopLock) {
-            val snapshot = gop.toList()
-            gop.clear()
-            gopOriginAt = 0L
-            gopSourceIdentity = null
-            gopBytes = 0
-            snapshot
-        }
-        val firstPending = pending.firstOrNull()
-        val sameSource = attachIdentity != null && cachedIdentity === attachIdentity && attachSource?.isRunning == true
-        val replay = FirstFramePolicy.shouldReplay(
-            firstFrameIsConfiguredIdr = firstPending?.second == true,
-            sameSource = sameSource,
-        )
-        runCatching { log("PATH-DIAG: videoAttach cachedFrames=${pending.size} cachedBytes=${pending.sumOf { it.first.size.toLong() }} lateFrames=${late.size} replay=$replay configuredIdr=${firstPending?.second} sameSource=$sameSource lastSourceAgeMs=${if (observedSourceAt > 0) android.os.SystemClock.uptimeMillis() - observedSourceAt else null} cachedGopAgeMs=${if (cachedOriginAt > 0) android.os.SystemClock.uptimeMillis() - cachedOriginAt else null}") }
-        var cachedDelivered = 0
-        if (!replay && !recoveringScreen) videoSender.armSourceHandover("attach-without-cached-idr")
-        if (replay) {
-            log(
-                "CARLIFE: 回放缓存 ${pending.size} 帧立即起播（首帧为同源 SPS/PPS + IDR，" +
-                    "策略=${FirstFramePolicy.describe()}；丢弃 attach 期间 ${late.size} 帧）",
-            )
-            var pushed = 0
-            for ((frame, keyFrame) in pending) {
-                // 缓存帧本来就是旧的，不传 sourceTimestamp（避免被算成排队延迟）
-                if (videoSender.submitSourceH264(frame, keyFrame)) {
-                    pushed++
-                    noteDelivered(frame.size)
-                } else break
-            }
-            cachedDelivered = pushed
-            if (pushed == 0 && !recoveringScreen) videoSender.armSourceHandover("cached-idr-not-delivered")
-            log("CARLIFE: 缓存回放已推送 $pushed/${pending.size} 帧——后续实时直通")
-        } else {
-            log(
-                "CARLIFE: 已跳过 ${pending.size + late.size} 帧缓存" +
-                    "（历史 GOP + attach 期间暂存）——" +
-                    when {
-                        !FirstFramePolicy.useCachedGop -> "策略=等当期 IDR（可用偏好回退到立即起播）"
-                        firstPending == null -> "缓存里没有帧，等引擎当期 IDR"
-                        !sameSource -> "缓存已换源，等当前源 IDR"
-                        else -> "缓存缺少带完整参数的 IDR"
-                    },
-            )
-        }
-        // 回放完成后才开放实时通路，防止实时新帧先于缓存旧帧写入。
-        val receivedBeforeLive = frameSeq
-        sender = videoSender
         videoSender.sourceKeyFrameRequest = { _, current, complete ->
             val keyFrameSource = client
             val keyFrameScope = warmScope
@@ -573,26 +502,38 @@ object CarLifeHijack {
             }
         }
         if (!running.get() || !videoSender.isRunning || !projectionOwner.isCurrent(videoSender)) return
-        if (attachSource?.isRunning == true && framesDelivered == deliveredBeforeAttach) {
-            startFirstFrameWatchdog(videoSender, attachSource, 3_000L, receivedBeforeLive, deliveredBeforeAttach)
-            if (recoveringScreen) videoSender.requestKeyFrame()
+        val receivedBeforeLive = frameSeq
+        val cachedFrames: Int
+        val cachedBytes: Int
+        val sameSource: Boolean
+        val gopAgeMs: Long
+        val pictureAgeMs: Long
+        val replay: Boolean
+        synchronized(gopLock) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            cachedFrames = gop.frames.size
+            cachedBytes = gop.bytes
+            sameSource = attachIdentity != null && gop.source === attachIdentity && attachSource?.isRunning == true
+            gopAgeMs = now - gop.firstAt
+            pictureAgeMs = now - gop.lastAt
+            sender = videoSender
+            replay = FirstFramePolicy.shouldReplay(
+                firstFrameIsConfiguredIdr = cachedFrames > 0,
+                sameSource = sameSource,
+                latestPictureAgeMs = pictureAgeMs,
+                gopAgeMs = gopAgeMs,
+            ) && videoSender.enqueueSourceGop(gop.frames, pictureAgeMs) { size ->
+                if (sender === videoSender && running.get()) noteDelivered(size)
+            }
+            gop.clear()
+            if (!replay && !recoveringScreen && (!sameSource || !FirstFramePolicy.useCachedGop)) {
+                videoSender.armSourceHandover("attach-without-cached-idr")
+            }
         }
-        val checkedAt = android.os.SystemClock.uptimeMillis()
-        val sourceAt = lastSourceFrameAt
-        val keepEncoder = FirstFramePolicy.shouldKeepEncoderAfterReplay(
-            replayed = replay,
-            cachedFrames = pending.size,
-            writtenFrames = cachedDelivered,
-            sameSource = attachIdentity != null && cachedIdentity === attachIdentity &&
-                activeSourceIdentity === attachIdentity && client === attachSource && attachSource?.isRunning == true,
-            sourceAgeMs = sourceAt.takeIf { it > 0 }?.let { checkedAt - it },
-            gopAgeMs = cachedOriginAt.takeIf { it > 0 }?.let { checkedAt - it },
-        )
-        if (keepEncoder) {
-            log("CARLIFE: 同源新鲜 GOP 已完整写出——保留编码器")
-        } else if (!recoveringScreen) {
-            log("CARLIFE: 请求引擎重建编码器（约 1 秒后出当期首帧）")
-            client?.requestVideoReinit("attach")
+        runCatching { log("PATH-DIAG: videoAttach cachedFrames=$cachedFrames cachedBytes=$cachedBytes replay=$replay sameSource=$sameSource lastSourceAgeMs=${pictureAgeMs.takeIf { cachedFrames > 0 }} cachedGopAgeMs=${gopAgeMs.takeIf { cachedFrames > 0 }}") }
+        if (!replay && attachSource?.isRunning == true && framesDelivered == deliveredBeforeAttach) {
+            videoSender.requestMissingSourceIdr()
+            startFirstFrameWatchdog(videoSender, attachSource, 3_000L, receivedBeforeLive, deliveredBeforeAttach)
         }
         runCatching { log("PATH-DIAG: videoAttach event=END durationMs=${android.os.SystemClock.uptimeMillis() - attachAt} senderRunning=${videoSender.isRunning}; write success is not display confirmation") }
     }
@@ -635,7 +576,7 @@ object CarLifeHijack {
             releaseTouchLocked()
             if (!retainingControl) touchState.newSession()
         }
-        sender = null
+        synchronized(gopLock) { sender = null }
         hasDeliveredVideo = false
         deliverWindowFrames = 0
     }
@@ -658,7 +599,7 @@ object CarLifeHijack {
         nowPlayingState?.reset()
         nowPlayingState = null
         io.github.shaonialife.carptocar.media.NavigationNowPlaying.clear()
-        sender = null
+        synchronized(gopLock) { sender = null }
         client?.stop()
         client = null
         activeSourceIdentity = null
@@ -673,9 +614,6 @@ object CarLifeHijack {
         stallSince = 0L
         synchronized(gopLock) {
             gop.clear()
-            gopOriginAt = 0L
-            gopSourceIdentity = null
-            gopBytes = 0
         }
     }
 
@@ -719,6 +657,13 @@ object CarLifeHijack {
                     if (!scope.isClosed && activeSourceIdentity === sourceIdentity) {
                         zeroFrameRecovery.reset()
                         onFrame(data, kind, ts, sourceIdentity)
+                    }
+                },
+                onVideoReaderEnded = {
+                    synchronized(gopLock) {
+                        if (!scope.isClosed && activeSourceIdentity === sourceIdentity) {
+                            resetVideoInputLocked()
+                        }
                     }
                 },
                 requestZeroFrameRecovery = { idle, hasFrame, retries ->
@@ -920,31 +865,24 @@ object CarLifeHijack {
             logSink?.invoke("CARLIFE: ✓ 收到 CarLife 首帧（${data.size}B，keyFrame=$keyFrame）")
         }
         if (kind == CarLifeHuClient.FrameKind.METADATA) return
-        val target = sender
-        if (target != null) {
-            if (kind == CarLifeHuClient.FrameKind.NO_PICTURE) return
-            target.enqueueSourceH264(data, sourceTimestampMs) { size ->
-                if (sender === target && running.get()) {
-                    noteDelivered(size)
-                }
-            }
-            return
-        }
         synchronized(gopLock) {
-            // 只保留从完整 IDR 起连续可用的部分。丢掉开头后，剩余 P 帧没有回放价值。
-            if (keyFrame || kind == CarLifeHuClient.FrameKind.NO_PICTURE || gopSourceIdentity !== sourceIdentity ||
-                gop.size >= MAX_GOP_FRAMES || gopBytes + data.size > MAX_GOP_BYTES) {
-                gop.clear()
-                gopOriginAt = 0L
-                gopSourceIdentity = null
-                gopBytes = 0
+            if (activeSourceIdentity !== sourceIdentity || !running.get()) return
+            val target = sender ?: run {
+                gop.add(data, kind, sourceIdentity, android.os.SystemClock.elapsedRealtime())
+                return
             }
-            if (keyFrame && data.size <= MAX_GOP_BYTES) {
-                gopOriginAt = now
-                gopSourceIdentity = sourceIdentity
-            } else if (gop.isEmpty()) return
-            gop.addLast(data to keyFrame)
-            gopBytes += data.size
+            if (kind == CarLifeHuClient.FrameKind.NO_PICTURE || kind == CarLifeHuClient.FrameKind.MISSING_REFERENCE) {
+                // SPS、PPS 可分包到达。只有图像确实缺参考时才申请一次，不因参数包重启正常编码。
+                if (waitingForPicture == CarLifeHuClient.FrameKind.MISSING_REFERENCE) return
+                if (waitingForPicture == null) target.resetSourceQueue()
+                waitingForPicture = kind
+                if (kind == CarLifeHuClient.FrameKind.MISSING_REFERENCE) target.requestMissingSourceIdr()
+                return
+            }
+            if (keyFrame) waitingForPicture = null
+            target.enqueueSourceH264(data, sourceTimestampMs, keyFrame) { size ->
+                if (sender === target && running.get()) noteDelivered(size)
+            }
         }
     }
 

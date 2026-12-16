@@ -46,6 +46,7 @@ class CarLifeHuClient(
      *   下游 [io.github.shaonialife.carptocar.video.VideoDeliveryGate] 用它算排队延迟。
      */
     private val onVideoFrame: (data: ByteArray, kind: FrameKind, sourceTimestampMs: Long) -> Unit,
+    private val onVideoReaderEnded: () -> Unit = {},
     private val onVideoParams: (width: Int, height: Int, fps: Int) -> Unit = { _, _, _ -> },
     /**
      * **码流真实分辨率**（SPS 解析值）确认/变更时回调。
@@ -440,7 +441,6 @@ class CarLifeHuClient(
     ): Boolean {
         if (!keepStarting()) return false
         if (running.get()) return true
-        sourceFrames = CarLifeVideoFrames()
         controlConnected = false
         controlEndReason.set(null)
         versionMatched = false
@@ -1002,6 +1002,7 @@ class CarLifeHuClient(
     ) {
         val data = DataInputStream(input)
         val header = ByteArray(12)
+        val sourceFrames = CarLifeVideoFrames()
         var headerAllocation = header.size
         // 实测帧率窗口：每 5 秒统计一次，回答「98311 声明 60 到底有没有让引擎真的吐 60 帧」。
         var windowStart = android.os.SystemClock.uptimeMillis()
@@ -1067,6 +1068,7 @@ class CarLifeHuClient(
             // 但只有「仍是当前 socket」才允许判死——旧线程晚到的 finally 不能把新一轮
             // 刚建好的通道一起判死（否则看门狗立刻关掉它，周期性黑屏）。
             if (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner) {
+                onVideoReaderEnded()
                 videoDead = true
             }
         }
@@ -1392,10 +1394,7 @@ class CarLifeHuClient(
             drawUIOutsideSafeArea = drawUIOutsideSafeArea,
         )
 
-    enum class FrameKind { IDR, DELTA, METADATA, NO_PICTURE }
-
-    private var sourceFrames = CarLifeVideoFrames()
-    internal val videoConfig: ByteArray? get() = sourceFrames.config
+    enum class FrameKind { IDR, DELTA, METADATA, NO_PICTURE, MISSING_REFERENCE }
 
     internal fun updateSourceSize(payload: ByteArray, owner: Socket? = null) {
         val sps = H264Sps.parseAnnexB(payload)?.takeIf { isPlausibleSize(it.first, it.second) } ?: return

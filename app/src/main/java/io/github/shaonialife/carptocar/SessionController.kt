@@ -3252,7 +3252,9 @@ object SessionController {
                                             appendLog("Q4-HANDOVER: generation=${ticket.generation} result=${result.getOrNull() ?: "FAILED:${result.exceptionOrNull()?.javaClass?.simpleName}"}; activation response is not decoder confirmation")
                                         }
                                     }
-                                    if (!projectionCurrent() || videoSender !== target || !target.startPassthrough()) {
+                                    // 手机休眠也消耗画面时效，不能在恢复调度时补发休眠前的积压。
+                                    if (!projectionCurrent() || videoSender !== target ||
+                                        !target.startPassthrough(android.os.SystemClock::elapsedRealtimeNanos)) {
                                         target.stop()
                                         return false
                                     }

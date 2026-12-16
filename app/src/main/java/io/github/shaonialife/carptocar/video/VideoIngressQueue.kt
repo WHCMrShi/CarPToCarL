@@ -5,11 +5,18 @@ internal class VideoIngressQueue(
     private val consume: (Frame) -> Unit,
     private val log: (String) -> Unit = {},
     private val clock: () -> Long = System::nanoTime,
-    private val maxBytes: Int = 4 * 1024 * 1024,
-    private val maxFrames: Int = 32,
-    private val maxAgeNs: Long = 250_000_000L,
+    private val maxBytes: Int = MAX_BYTES,
+    private val maxFrames: Int = MAX_FRAMES,
+    private val maxAgeNs: Long = MAX_AGE_MS * 1_000_000L,
 ) : AutoCloseable {
-    data class Frame(val data: ByteArray, val idr: Boolean, val timestamp: Long?, val at: Long, val epoch: Long, val owner: Any, val sourceGeneration: Long = 0L)
+    companion object {
+        const val MAX_BYTES = 4 * 1024 * 1024
+        const val MAX_FRAMES = 32
+        const val MAX_AGE_MS = 250L
+    }
+
+    data class Frame(val data: ByteArray, val idr: Boolean, val timestamp: Long?, val at: Long, val epoch: Long,
+        val owner: Any, val sourceGeneration: Long = 0L, val pictureAt: Long = at)
     private val identity = Any()
     private val lock = Object()
     private val frames = ArrayDeque<Frame>()
@@ -23,7 +30,24 @@ internal class VideoIngressQueue(
     private var waits = WaitWindow()
     private val worker = Thread({ run() }, "video-source-send").apply { isDaemon = true; start() }
 
-    fun offer(data: ByteArray, idr: Boolean, timestamp: Long?, sourceGeneration: Long = 0L): Boolean = synchronized(lock) {
+    /** CarLife 已独占每帧数组。整组移交到空队列，首个配置 IDR 与后续实时帧走同一条参考链。 */
+    fun offerGop(gop: Collection<ByteArray>, sourceGeneration: Long, pictureAgeMs: Long = 0): Boolean = synchronized(lock) {
+        if (closed || !waitingIdr || frames.isNotEmpty() || gop.isEmpty() || gop.size > maxFrames ||
+            pictureAgeMs !in 0..(maxAgeNs / 1_000_000L) ||
+            gop.any { it.isEmpty() } || gop.sumOf { it.size.toLong() } > maxBytes) return false
+        val now = clock()
+        // 交接不能给缓存续期。本地排队统计仍从实际入队开始。
+        val pictureAt = now - pictureAgeMs * 1_000_000L
+        for (data in gop) {
+            frames += Frame(data, frames.isEmpty(), null, now, epoch, identity, sourceGeneration, pictureAt)
+            bytes += data.size
+        }
+        waitingIdr = false
+        lock.notifyAll()
+        true
+    }
+
+    fun offer(data: ByteArray, idr: Boolean, timestamp: Long?, sourceGeneration: Long = 0L, owned: Boolean = false): Boolean = synchronized(lock) {
         if (closed) return false
         val now = clock()
         if (data.isEmpty() || data.size > maxBytes) {
@@ -35,18 +59,37 @@ internal class VideoIngressQueue(
         if (frames.isNotEmpty()) {
             when {
                 bytes + data.size > maxBytes || frames.size >= maxFrames -> resetLocked(Drop.CAPACITY)
-                now - frames.first().at > maxAgeNs -> resetLocked(Drop.AGE)
+                now - frames.first().pictureAt > maxAgeNs -> resetLocked(Drop.AGE)
+                // 新 IDR 不依赖积压画面，不必等队头超龄再切换。
+                idr -> resetLocked(Drop.RESET)
             }
         }
         if (waitingIdr && !idr) { dropLocked(Drop.WAIT_IDR, 1); return false }
         if (idr) waitingIdr = false
-        frames += Frame(data.copyOf(), idr, timestamp, now, epoch, identity, sourceGeneration)
+        frames += Frame(if (owned) data else data.copyOf(), idr, timestamp, now, epoch, identity, sourceGeneration)
         bytes += data.size
         lock.notifyAll()
         true
     }
 
     fun reset() = synchronized(lock) { resetLocked(Drop.RESET) }
+
+    /** 出队后写失败的帧不能再用作参考。写入期间到达的新 IDR 仍可独立起播。 */
+    fun discardDependents(frame: Frame): Boolean = synchronized(lock) {
+        if (!currentLocked(frame) || frames.firstOrNull()?.idr == true) return false
+        resetLocked(Drop.RESET)
+        true
+    }
+
+    /** 出队后还可能等发送锁。尚未开始写入的旧帧不能阻挡更近的 IDR。 */
+    fun readyToWrite(frame: Frame): Boolean = synchronized(lock) {
+        if (!currentLocked(frame) || frames.firstOrNull()?.idr == true) return false
+        if (clock() - frame.pictureAt <= maxAgeNs) return true
+        resetLocked(Drop.AGE)
+        false
+    }
+
+    fun needsIdr(): Boolean = synchronized(lock) { !closed && waitingIdr }
 
     private fun dropLocked(reason: Drop, count: Int) {
         dropped += count
@@ -59,7 +102,8 @@ internal class VideoIngressQueue(
         frames.clear(); bytes = 0; waitingIdr = true; epoch++
     }
 
-    fun isCurrent(frame: Frame): Boolean = synchronized(lock) { !closed && frame.owner === identity && frame.epoch == epoch }
+    private fun currentLocked(frame: Frame) = !closed && frame.owner === identity && frame.epoch == epoch
+    fun isCurrent(frame: Frame): Boolean = synchronized(lock) { currentLocked(frame) }
 
     /** 丢弃与 dropped 同为队列生命周期累计值，排队分布只统计两次快照之间正常出队的帧。 */
     fun describe(now: Long): String {
@@ -82,7 +126,7 @@ internal class VideoIngressQueue(
             while (!closed && frames.isEmpty()) lock.wait()
             if (closed) return null
             val now = clock()
-            if (now - frames.first().at > maxAgeNs) {
+            if (now - frames.first().pictureAt > maxAgeNs) {
                 resetLocked(Drop.AGE); continue
             }
             val frame = frames.removeFirst()

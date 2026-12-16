@@ -2,6 +2,7 @@ package io.github.shaonialife.carptocar.carlife
 
 import io.github.shaonialife.carptocar.carlife.CarLifeHuClient.FrameKind
 import io.github.shaonialife.carptocar.video.AnnexBNals
+import io.github.shaonialife.carptocar.video.VideoIngressQueue
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -12,6 +13,42 @@ class CarLifeVideoFramesTest {
     private val pps = byteArrayOf(0, 0, 0, 1, 0x68, 1)
     private val idr = byteArrayOf(0, 0, 1, 0x65, 1)
     private val delta = byteArrayOf(0, 0, 0, 1, 0x61, 1)
+
+    @Test fun cacheKeepsOnlyLatestCompleteChainAndMetadataDoesNotRefreshIt() {
+        val gop = CarLifeVideoGop()
+        val source = Any()
+        gop.add(delta, FrameKind.DELTA, source, 1)
+        assertTrue(gop.frames.isEmpty())
+        gop.add(sps + pps + idr, FrameKind.IDR, source, 2)
+        gop.add(delta, FrameKind.DELTA, source, 3)
+        val latest = aud + sps + pps + idr
+        gop.add(latest, FrameKind.IDR, source, 4)
+        gop.add(delta, FrameKind.DELTA, source, 5)
+        gop.add(sei, FrameKind.METADATA, source, 500)
+        assertEquals(listOf(latest, delta), gop.frames.toList())
+        assertEquals(4L, gop.firstAt)
+        assertEquals(5L, gop.lastAt)
+        gop.add(delta, FrameKind.DELTA, Any(), 501)
+        assertTrue(gop.frames.isEmpty())
+        assertNull(gop.source)
+        gop.add(latest, FrameKind.IDR, source, 510)
+        gop.add(sps, FrameKind.NO_PICTURE, source, 511)
+        assertTrue(gop.frames.isEmpty())
+    }
+
+    @Test fun cacheLeavesSpaceForLiveFrameAndOverflowDoesNotTurnIntoLateSource() {
+        val gop = CarLifeVideoGop()
+        val source = Any()
+        gop.add(sps + pps + idr, FrameKind.IDR, source, 0)
+        repeat(VideoIngressQueue.MAX_FRAMES - 2) { gop.add(delta, FrameKind.DELTA, source, 1) }
+        assertEquals(VideoIngressQueue.MAX_FRAMES - 1, gop.frames.size)
+        gop.add(delta, FrameKind.DELTA, source, 2)
+        gop.add(delta, FrameKind.DELTA, source, 3)
+        assertTrue(gop.frames.isEmpty())
+        assertSame(source, gop.source)
+        gop.add(sps + pps + idr, FrameKind.IDR, source, 4)
+        assertEquals(1, gop.frames.size)
+    }
 
     private fun CarLifeVideoFrames.read(data: ByteArray, expected: FrameKind): ByteArray {
         var output: ByteArray? = null
@@ -36,28 +73,28 @@ class CarLifeVideoFramesTest {
     @Test fun separateParametersAreNotPicturesAndDoNotMigrateBetweenConnections() {
         val source = CarLifeVideoFrames()
         source.read(sps, FrameKind.NO_PICTURE)
-        source.read(idr, FrameKind.NO_PICTURE)
+        source.read(idr, FrameKind.MISSING_REFERENCE)
         source.read(pps, FrameKind.NO_PICTURE)
         val config = requireNotNull(source.config)
         assertArrayEquals(config + idr, source.read(idr, FrameKind.IDR))
         assertArrayEquals(config + idr, source.read(idr, FrameKind.IDR))
         val next = CarLifeVideoFrames()
-        next.read(idr, FrameKind.NO_PICTURE)
-        next.read(pps + idr, FrameKind.NO_PICTURE)
+        next.read(idr, FrameKind.MISSING_REFERENCE)
+        next.read(pps + idr, FrameKind.MISSING_REFERENCE)
         assertNull(next.config)
     }
 
     @Test fun parameterOnlyInputAndTruncatedUnitsCannotBeginReplay() {
         val source = CarLifeVideoFrames()
         source.read(sps + pps, FrameKind.NO_PICTURE)
-        source.read(aud + sei + delta, FrameKind.NO_PICTURE)
+        source.read(aud + sei + delta, FrameKind.MISSING_REFERENCE)
         for (length in 0 until idr.size) source.read(idr.copyOf(length), FrameKind.NO_PICTURE)
         source.read(byteArrayOf(0, 0, 0, 1), FrameKind.NO_PICTURE)
-        source.read(sps + idr, FrameKind.NO_PICTURE)
+        source.read(sps + idr, FrameKind.MISSING_REFERENCE)
         assertNull(source.config)
-        source.read(sps + pps.copyOf(5) + idr, FrameKind.NO_PICTURE)
-        source.read(sps.copyOf(6) + pps + idr, FrameKind.NO_PICTURE)
-        source.read(idr, FrameKind.NO_PICTURE)
+        source.read(sps + pps.copyOf(5) + idr, FrameKind.MISSING_REFERENCE)
+        source.read(sps.copyOf(6) + pps + idr, FrameKind.MISSING_REFERENCE)
+        source.read(idr, FrameKind.MISSING_REFERENCE)
     }
 
     @Test fun metadataAndUnchangedParametersKeepTheReferenceChain() {
@@ -74,10 +111,10 @@ class CarLifeVideoFramesTest {
         val source = CarLifeVideoFrames()
         source.read(sps + pps + idr, FrameKind.IDR)
         val newSps = sps.copyOf().apply { this[lastIndex] = 2 }
-        source.read(newSps + idr, FrameKind.NO_PICTURE)
-        source.read(delta, FrameKind.NO_PICTURE)
+        source.read(newSps + idr, FrameKind.MISSING_REFERENCE)
+        source.read(delta, FrameKind.MISSING_REFERENCE)
         source.read(pps, FrameKind.NO_PICTURE)
-        source.read(delta, FrameKind.NO_PICTURE)
+        source.read(delta, FrameKind.MISSING_REFERENCE)
         source.read(idr, FrameKind.IDR)
         source.read(delta, FrameKind.DELTA)
     }

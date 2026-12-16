@@ -2,8 +2,48 @@ package io.github.shaonialife.carptocar.carlife
 
 import io.github.shaonialife.carptocar.video.AnnexBNals
 import io.github.shaonialife.carptocar.carlife.CarLifeHuClient.FrameKind
+import io.github.shaonialife.carptocar.video.VideoIngressQueue
 
-/** 参数跟随一次 HU 连接。一个视频读线程解析，接屏时只读已配对的快照。 */
+/** 尚未接屏时只留最新可完整入队的参考链。元数据不能刷新末张画面的年龄。 */
+internal class CarLifeVideoGop {
+    val frames = ArrayDeque<ByteArray>()
+    var bytes = 0
+        private set
+    var source: Any? = null
+        private set
+    var firstAt = 0L
+        private set
+    var lastAt = 0L
+        private set
+
+    fun clear() {
+        frames.clear()
+        source = null
+        firstAt = 0L
+        lastAt = 0L
+        bytes = 0
+    }
+
+    fun add(data: ByteArray, kind: FrameKind, owner: Any, now: Long) {
+        if (kind == FrameKind.METADATA) return
+        if (kind != FrameKind.DELTA || source !== owner) clear()
+        if (kind == FrameKind.IDR) {
+            source = owner
+            firstAt = now
+        } else if (frames.isEmpty()) return
+        // 为交接后的第一帧留位。超限只作废图像，已见同源 IDR 的事实仍在，不触发晚到源接管。
+        if (frames.size >= VideoIngressQueue.MAX_FRAMES - 1 || data.size > VideoIngressQueue.MAX_BYTES - bytes) {
+            frames.clear()
+            bytes = 0
+            return
+        }
+        frames.addLast(data)
+        bytes += data.size
+        lastAt = now
+    }
+}
+
+/** 每个视频读口单独维护参数。重开同一 HU 的 8240 也必须等新参数和 IDR。 */
 internal class CarLifeVideoFrames {
     private var sps: ByteArray? = null
     private var waitingIdr = true
@@ -19,7 +59,7 @@ internal class CarLifeVideoFrames {
             else -> 0
         }
         if (body + 1 < data.size && (data[body].toInt() and 0x1f) in 1..4) {
-            deliver(data, if (waitingIdr) FrameKind.NO_PICTURE else FrameKind.DELTA, false)
+            deliver(data, if (waitingIdr) FrameKind.MISSING_REFERENCE else FrameKind.DELTA, false)
             return
         }
         val nals = AnnexBNals.split(data)
@@ -49,9 +89,11 @@ internal class CarLifeVideoFrames {
         } else {
             // 缺参数的 IDR 已断开参考链，不能让后续 P 帧借用发送端上一次的配置。
             if (idr != null) waitingIdr = true
+            val delta = nals.any { it.size >= 2 && (it[0].toInt() and 31) in 1..4 }
             val kind = when {
+                waitingIdr && (delta || (idr != null && idr.size >= 2)) -> FrameKind.MISSING_REFERENCE
                 waitingIdr -> FrameKind.NO_PICTURE
-                nals.any { it.size >= 2 && (it[0].toInt() and 31) in 1..4 } -> FrameKind.DELTA
+                delta -> FrameKind.DELTA
                 else -> FrameKind.METADATA
             }
             deliver(data, kind, sequence != null)
