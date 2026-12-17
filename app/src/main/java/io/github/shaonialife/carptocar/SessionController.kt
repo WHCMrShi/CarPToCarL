@@ -1082,9 +1082,6 @@ object SessionController {
 
     private fun mayRetry(ssid: String?): Boolean = recoveryState(ssid) != PairingRecovery.ABSENT
 
-    /** 仅限制已断开的本机源重新拉起；启动预热和仍在投屏的源照常运行。 */
-    internal fun mayStartCarLife(): Boolean = !sessionWanted || hasActiveTransport() || mayRetry(lastCarWifi?.ssid)
-
     @Volatile private var initialWifiPrompts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile private var rememberedWifi: io.github.shaonialife.carptocar.net.VerifiedWifi? = null
     @Volatile private var rememberedEndpoint: Iap2SenderSession.CarPlayEndpoint? = null
@@ -1480,7 +1477,6 @@ object SessionController {
             unreadableWifiTarget = null
             lastWifiRebindAt = 0L
         }
-        if (CarLifeHijack.isEnabled(context)) CarLifeHijack.prewarm(context) { line -> appendLog(line) }
         // 用户主动开链 = 解除「别再挂机」的抑制；这一轮由连接流程自己拉监听，
         // 不算挂机态（否则 isSessionRunning 会漏判）
         compatSuppressed = false
@@ -1542,7 +1538,6 @@ object SessionController {
         SessionTrace.sessionEnd(if (manual) "用户手动断开" else "启动或离车等待超时")
         pendingEndpointUpdate = null
         retireSession()
-        CarLifeHijack.stop()
         phaseHint = null
         CarPlayService
             .stop(context)
@@ -1583,15 +1578,10 @@ object SessionController {
 
     /** 会话结束/新周期开始前彻底退役上一代会话（旧管线泄漏会累积编码器/虚拟显示器，最终 dequeueBuffer -19）。 */
     fun retireSession() {
+        CarLifeHijack.stop()
         retireAudioOwner()
         appendLog("CONNECT-DIAG: retire temporary media pipelines; clientPresent=${currentClient != null} videoPresent=${videoSender != null} audioPresent=${audioSender != null}")
-        // 只断车机视频通道，不拆 CarLife 劫持本身：本方法在每轮配对起步也会执行，
-        // 而 CarLife 连接与 GOP 缓存要跨会话保留（用户可以在会话中途才进「无线连接」）。
-        val retiringVideo = videoSender
-        retiringVideo?.stop()
-        CarLifeHijack.detach(retiringVideo)
-        // 回调属于上一轮会话（捕获了旧的 appendLog 语境），退役时一并摘掉。
-        CarLifeHijack.onActualStreamSize = null
+        videoSender?.stop()
         videoSender = null
         // 暗幕/常亮随会话收掉（本方法在每轮配对起步也会执行，新一轮推流起来后会重新置位）
         ScreenDimmer.setSessionActive(false)
@@ -2310,8 +2300,7 @@ object SessionController {
             }
             if (!audioEpoch.isCurrent(lease)) return false
             if (audio == null) {
-                appendLog("AUDIO: 主路 48 kHz PCM 未建立，继续视频")
-                uiHintSink?.invoke("主路音频未建立，继续投屏")
+                appendLog("AUDIO: 主路 48 kHz PCM 未建立")
                 return false
             }
             val sender =
@@ -2589,13 +2578,15 @@ object SessionController {
             advertisedFeatures = late.advertisedFeatures ?: fallback.advertisedFeatures,
         )
 
-    /** 提示图只编码一次。发送器缓存其 IDR，真实源接入后拒绝再写提示图。 */
-    private fun startCarlifeWaitNotice(sender: VideoSender) {
+    /** 同屏提示图串行编码，主音频失败后不能被迟到的等待图覆盖。真实源接入后发送器拒绝提示图。 */
+    private fun startCarlifeWaitNotice(sender: VideoSender, message: String = ConnectionText.WAIT_VIDEO) {
         if (sender.onSourceIdrWritten == null) return
         Bg.run("carlife-wait-notice") {
-            sleepQuietly(NOTICE_FIRST_DELAY_MS)
-            if (!connectCancelled && videoSender === sender && sender.isRunning) {
-                sender.pushNotice(listOf(ConnectionText.WAIT_VIDEO))
+            if (message == ConnectionText.WAIT_VIDEO) sleepQuietly(NOTICE_FIRST_DELAY_MS)
+            synchronized(sender) {
+                if (connectCancelled || videoSender !== sender || !sender.isRunning) return@run
+                if (message == ConnectionText.WAIT_VIDEO && phaseHint == ConnectionText.AUDIO_FAILED) return@run
+                sender.pushNotice(listOf(message))
             }
         }
     }
@@ -2780,6 +2771,46 @@ object SessionController {
                 if (attemptCancelled()) return@run
                 val projection = ProjectionAttempt()
                 var screenOwner: AirPlayClient? = null
+                var audioRecorded = false
+                // 发布和仅换屏都在同一组连接、SETUP 票据内调用。发布前失去首屏时由替换屏补接。
+                fun attachCarLife() {
+                    val transport = screenOwner ?: return
+                    val target = videoSender ?: return
+                    val current = {
+                        !attemptCancelled() && currentClient === transport && projection.failure == null &&
+                            !transport.authenticationFailed && transport.controlConnectionAlive
+                    }
+                    if (!current()) return
+                    val audio = audioSender
+                    val audioRunning = audio?.isRunning == true
+                    fun reportAudioFailure() {
+                        if (!current() || phaseHint == ConnectionText.AUDIO_FAILED) return
+                        phaseHint = ConnectionText.AUDIO_FAILED
+                        appendLog("CARLIFE: 主音频未就绪，暂停接管本机车联 audioRunning=${audio?.isRunning} recorded=$audioRecorded")
+                        uiHintSink?.invoke(ConnectionText.AUDIO_FAILED)
+                        videoSender?.takeIf { it.isRunning }?.let { startCarlifeWaitNotice(it, ConnectionText.AUDIO_FAILED) }
+                    }
+                    when (projection.carLifeAction(target.isRunning, audioRunning, audioRecorded)) {
+                        ProjectionAttempt.CarLifeAction.SKIP -> return
+                        ProjectionAttempt.CarLifeAction.REPORT_AUDIO_FAILURE -> reportAudioFailure()
+                        ProjectionAttempt.CarLifeAction.ATTACH -> {
+                            phaseHint = null
+                            if (CarLifeHijack.isEnabled(context)) {
+                                CarLifeHijack.startAndAttach(
+                                    context, projection, target,
+                                    current = { current() && audioSender === audio && audio?.isRunning == true },
+                                    onStopped = {
+                                        mutate {
+                                            if (audioSender === audio && audio?.isRunning != true) reportAudioFailure()
+                                        }
+                                    },
+                                    log = ::appendLog,
+                                )
+                                if (audio?.isRunning != true) reportAudioFailure()
+                            }
+                        }
+                    }
+                }
                 try {
                     if (attemptCancelled()) {
                         appendLog("AIRPLAY: 当前建链已取消或退役——中止配对")
@@ -3144,6 +3175,8 @@ object SessionController {
                                     val published = projection.terminate(reason)
                                     // Closing the data socket also unblocks a cached GOP replay during attach.
                                     if (!attemptCancelled() && currentClient === transport) sender?.stop()
+                                    // 端点可能已取得下一张 SETUP 票据。按投屏身份释放，不依赖异步重试的票据。
+                                    if (published) CarLifeHijack.stop(projection)
                                     if (published) Bg.run("projection-ended") {
                                         mutate {
                                             if (sessionWanted && !connectCancelled && currentClient === transport) {
@@ -3174,8 +3207,6 @@ object SessionController {
                                 }
                                 appendLog("DISPLAY: Q4 ${streamW}×$streamH @${sessionTargetFps}fps，源 ${streamOutW}×$streamOutH")
                                 appendLog("VIDEO: VideoConfig 画布声明 = ${VideoCanvasMode.describe()}")
-                                // 断线重连时重新接管，已取消或被替换的 SETUP 不能再拉起车联。
-                                if (hijackMode && !mutate { CarLifeHijack.prewarm(context, ::appendLog) }) return@run
                                 fun startScreen(stream: AirPlayClient.ScreenStreamInfo, previous: VideoSender?): Boolean {
                                     val target = VideoSender(
                                         host = host,
@@ -3274,14 +3305,6 @@ object SessionController {
                                         screenOwner = transport
                                         phaseHint = null
                                     }
-                                    // 引擎**实编**尺寸只有 SPS 说得准：98311 申请值/65544
-                                    // 回包值都只是「谈定的档位」，引擎会按白名单降档
-                                    // （申请 1412×654 实编 1280×720，2026-10-29 实测）。
-                                    CarLifeHijack.onActualStreamSize = { w, h ->
-                                        val (width, height) = Q4HeadUnit.canvas
-                                        appendLog("DISPLAY: 实际码流 ${w}×$h，Q4 画布 ${width}×$height")
-                                    }
-                                    CarLifeHijack.attach(target, recoveringScreen = previous != null) { line -> appendLog(line) }
                                     // 蓝牙交接归属整个 SETUP。仅换屏时不重复登记，晚到源按当时的发送器核对。
                                     if (activated) {
                                         transport.disableBluetoothAfterActivation(
@@ -3304,6 +3327,7 @@ object SessionController {
                                             projectionEstablished = true
                                             ScreenDimmer.setSessionActive(true)
                                             startCarlifeWaitNotice(target)
+                                            if (previous != null) attachCarLife()
                                         }
                                     } && projectionCurrent()
                                 }
@@ -3311,8 +3335,7 @@ object SessionController {
                                     projection.terminate("screen-start-failed")
                                     return@run
                                 }
-                                // 音频通道（可选）：SETUP type=100 → UDP RTP 推流。
-                                // 会话已激活（RECORD 完成）后再协商；失败不影响视频主链路。
+                                // 主音频失败保留 CarPlay 控制和提示图，禁止启动本机 CarLife。
                                 //
                                 // **等隧道控制会话（MFi）就绪再 SETUP**（2026-11-06 实车）：
                                 // 抢在 MFi 前发，车机要 5097ms 才回应，同期 MFi 20B/32B 挑战
@@ -3344,6 +3367,7 @@ object SessionController {
                                     // 沿用已验证的追加激活顺序，保持 101 在 RECORD 成功之后启动。
                                     appendLog("AUDIO: 音频流已加入——补发 RECORD 激活（流后加入会话）")
                                     val recorded = recordStage("audio-added") == RecordResult.ACCEPTED
+                                    audioRecorded = recorded
                                     appendLog("ALT-AUDIO-PROBE: SETUP accepted=${alternate != null}, RECORD accepted=$recorded")
                                     if (!recorded && alternate != null) client.navigationUnavailableReason = "导航 RECORD 未通过"
                                     if (recorded && alternate != null && navigationLease != null) {
@@ -3396,6 +3420,7 @@ object SessionController {
                             if (linked) {
                                 // Transport is ready. Actual source delivery is tracked independently.
                                 SessionTrace.markLinked()
+                                attachCarLife()
                             } else {
                                 if (active != null || videoSender != null) retireSession()
                             }

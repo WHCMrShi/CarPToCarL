@@ -5,20 +5,23 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 
-/** 每轮接管只判定一次。由 CarLifeHijack 在同一把锁内调用。 */
-internal class CarLifeLaunchGate {
-    private enum class State { PASSIVE, WAITING, DONE }
+/** 同轮只排队一次。主线程执行前若已连上 7240 或投屏失效，取消拉起。由接管方串行调用。 */
+internal class CarLifeLaunchGate(private val current: () -> Boolean) {
+    private enum class State { FIRST, QUEUED, DONE }
 
-    private var state = State.PASSIVE
+    private var state = State.FIRST
 
-    fun request(alreadyConnected: Boolean) {
-        if (state == State.PASSIVE) state = if (alreadyConnected) State.DONE else State.WAITING
+    fun shouldQueue(controlConnected: Boolean): Boolean {
+        if (controlConnected) state = State.DONE
+        if (state != State.FIRST) return false
+        state = State.QUEUED
+        return true
     }
 
-    fun takeIfNeeded(controlConnected: Boolean): Boolean {
-        if (state != State.WAITING) return false
+    fun takeQueued(): Boolean {
+        if (state != State.QUEUED) return false
         state = State.DONE
-        return !controlConnected
+        return current()
     }
 }
 

@@ -720,21 +720,6 @@ class MainActivity : AppCompatActivity() {
         VirtualLauncher.logSink = { line -> log(line) }
         CarInputClient.logSink = { line -> log(line) }
 
-        // 界面初始化只守候。通过连接前置检查后，SessionController 才会按需请求打开车联。
-        if (CarLifeHijack.isEnabled(this)) {
-            mainHandler.postDelayed(
-                {
-                    if (missingConnectionHint() != null) return@postDelayed
-                    CarLifeHijack.prewarmFromStartup(applicationContext) { line ->
-                        runOnUiThread { log(line) }
-                    }
-                },
-                800L,
-            )
-        } else {
-            log("CARLIFE: 本地劫持已在设置里关闭——本轮不会有车机画面")
-        }
-
         // 版本号走运行时读取：BuildConfig.VERSION_NAME 会被 Kotlin 折叠成字面量，
         // 改版本号后增量编译不重编本类时，日志会印上一版的号（1.2.13 踩过一次）。
         log("CarPToCarL ${AppVersion.nameWithTag(this)}（画面=本地劫持 CarLife · 音频=PCM 直通）就绪")

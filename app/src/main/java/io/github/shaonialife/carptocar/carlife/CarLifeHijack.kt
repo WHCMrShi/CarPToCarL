@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.ProjectionAttempt
 import io.github.shaonialife.carptocar.Q4HeadUnit
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 
@@ -24,8 +25,7 @@ internal class FirstFrameWatch(
 }
 
 /**
- * Q4 本机 CarLife 接管。界面启动时先守候，连接车机时按需打开厂商车联。
- * CarLife 先就绪时缓存最近一个 GOP，CarPlay 先就绪时等源上线后直通。
+ * Q4 本机 CarLife 只在本轮 CarPlay 投屏就绪后接管。仅换屏期间缓存最近一个 GOP。
  */
 object CarLifeHijack {
 
@@ -181,8 +181,6 @@ object CarLifeHijack {
         mediaInfoListeners.remove(listener)
     }
 
-    private var worker: Thread? = null
-
     /** Only control the source player. Never classify or discard samples in the merged audio stream. */
     fun handleMediaKey(keyCode: Int, fallback: () -> Unit): Boolean {
         if (!CarLifeMediaCommands.accepts(keyCode)) return false
@@ -236,7 +234,7 @@ object CarLifeHijack {
         CarLifePlaybackSnapshot(playing, now, changed, matches, controller.packageName)
     }.getOrNull()
 
-    /** 会话日志出口（prewarm 时注入）。 */
+    /** 会话日志出口（开始接管时注入）。 */
     @Volatile
     private var logSink: ((String) -> Unit)? = null
 
@@ -295,12 +293,12 @@ object CarLifeHijack {
     }
 
 
-    /** 已收到过至少一帧（用于 UI 判断「可以连车机了」）。 */
+    /** 当前接管已收到过至少一帧。 */
     @Volatile
     var hasVideo: Boolean = false
         private set
 
-    /** 已劫持并收到流（车机连接前就该为 true）。 */
+    /** 已劫持并收到流。 */
     val isStreaming: Boolean get() = running.get() && client?.isRunning == true && hasVideo
 
     internal fun bluetoothHandoffSource(owner: VideoSender): (() -> Boolean)? {
@@ -312,7 +310,7 @@ object CarLifeHijack {
         }
     }
 
-    /** 当前接管会话的源端数据，冷启动预热接管同样可见。 */
+    /** 当前接管会话的源端数据。 */
     internal fun outputStatus(): CarLifeHuClient.OutputStatus? {
         val source = client?.takeIf { running.get() && it.isRunning } ?: return null
         return source.outputStatus().takeIf { client === source && source.isRunning && running.get() }
@@ -399,31 +397,37 @@ object CarLifeHijack {
     val actualStreamSize: Pair<Int, Int>?
         get() = client?.let { if (it.videoSizeConfirmed) it.videoSize else null }
 
-    /** SPS 确认/变更时回调（上层刷界面、更新落盘快照）。 */
-    @Volatile
-    var onActualStreamSize: ((Int, Int) -> Unit)? = null
-
     /** Q4 始终启用本地 CarLife 接管，忽略历史设置。 */
     @Suppress("UNUSED_PARAMETER")
     fun isEnabled(context: Context): Boolean = true
 
-    private var startupPrewarmAllowed = true
-    private var launchGate = CarLifeLaunchGate()
+    private var projection: ProjectionAttempt? = null
 
-    /** 界面初始化只守候，且不能覆盖用户稍早的最终断开。 */
+    /** 同轮换屏复用工作线程。失效检查只读票据和链路状态，不反向取得建链工作锁。 */
     @Synchronized
-    fun prewarmFromStartup(context: Context, log: (String) -> Unit): Boolean =
-        startupPrewarmAllowed && startWorker(context, log)
-
-    /** 启动连接和断线后的屏幕 SETUP 共用这一入口，包括守候线程已在运行的情况。 */
-    @Synchronized
-    fun prewarm(context: Context, log: (String) -> Unit): Boolean {
-        launchGate.request(isActive)
-        return startWorker(context, log)
+    internal fun startAndAttach(
+        context: Context,
+        owner: ProjectionAttempt,
+        target: VideoSender,
+        current: () -> Boolean,
+        onStopped: () -> Unit,
+        log: (String) -> Unit,
+    ) {
+        if (!current() || !target.isRunning || !projectionOwner.isCurrent(target)) return
+        if (!running.get()) {
+            projection = owner
+            startWorker(context, owner, current, onStopped, log)
+        }
+        if (projection === owner && current()) attach(target, log)
     }
 
-    private fun startWorker(context: Context, log: (String) -> Unit): Boolean {
-        if (running.get()) return true
+    private fun startWorker(
+        context: Context,
+        owner: ProjectionAttempt,
+        current: () -> Boolean,
+        onStopped: () -> Unit,
+        log: (String) -> Unit,
+    ) {
         zeroFrameRecovery.reset()
         running.set(true)
         val scope = ConnectionResources()
@@ -470,14 +474,21 @@ object CarLifeHijack {
 
         val prompt = MediaQualityPrompt()
         mediaPrompt = prompt
-        worker = scope.start("carlife-hijack") { workerLoop(scope, app, prompt) }
+        scope.start("carlife-hijack") {
+            try {
+                workerLoop(scope, app, prompt, current)
+            } finally {
+                if (!scope.isClosed) {
+                    stop(owner)
+                    onStopped() // 释放接管锁后才允许复核连接、SETUP 票据。
+                }
+            }
+        }
         startStallWatchdog(scope)
-        return true
     }
 
     /** 接屏时一次移交最新可解码的 GOP。缓存和实时输入共用队列，网络写入不占用交接锁。 */
-    @Synchronized
-    fun attach(videoSender: VideoSender, recoveringScreen: Boolean = false, log: (String) -> Unit) {
+    private fun attach(videoSender: VideoSender, log: (String) -> Unit) {
         if (!running.get() || !videoSender.isRunning || !projectionOwner.isCurrent(videoSender)) {
             log("CONNECT-DIAG: skipped attachment of ended or retired video owner")
             return
@@ -524,14 +535,12 @@ object CarLifeHijack {
                 if (sender === videoSender && running.get()) noteDelivered(size)
             }
             gop.clear()
-            if (!replay && !recoveringScreen && (!sameSource || !FirstFramePolicy.useCachedGop)) {
-                videoSender.armSourceHandover("attach-without-cached-idr")
-            }
+            // 首次接管由下方 HU 采用后的 onSourceRestart 登记交接；锁内不等待提示图写入。
         }
         runCatching { log("PATH-DIAG: videoAttach cachedFrames=$cachedFrames cachedBytes=$cachedBytes replay=$replay sameSource=$sameSource lastSourceAgeMs=${pictureAgeMs.takeIf { cachedFrames > 0 }} cachedGopAgeMs=${gopAgeMs.takeIf { cachedFrames > 0 }}") }
         if (!replay && attachSource?.isRunning == true && framesDelivered == deliveredBeforeAttach) {
             videoSender.requestMissingSourceIdr()
-            startFirstFrameWatchdog(videoSender, attachSource, 3_000L, receivedBeforeLive, deliveredBeforeAttach)
+            startFirstFrameWatchdog(warmScope, videoSender, attachSource, 3_000L, receivedBeforeLive, deliveredBeforeAttach)
         }
         runCatching { log("PATH-DIAG: videoAttach event=END durationMs=${android.os.SystemClock.uptimeMillis() - attachAt} senderRunning=${videoSender.isRunning}; write success is not display confirmation") }
     }
@@ -539,6 +548,7 @@ object CarLifeHijack {
 
     /** 接屏 3 秒或换源 4 秒后，仅同一源有新输入却零送达时补请求关键帧。 */
     private fun startFirstFrameWatchdog(
+        scope: ConnectionResources,
         videoSender: VideoSender,
         hu: CarLifeHuClient,
         delayMs: Long,
@@ -546,11 +556,11 @@ object CarLifeHijack {
         delivered: Long,
     ) {
         val watch = FirstFrameWatch(videoSender, hu, received, delivered)
-        Thread {
+        scope.start("carlife-first-frame") {
             try {
                 Thread.sleep(delayMs)
             } catch (_: InterruptedException) {
-                return@Thread
+                return@start
             }
             synchronized(this) {
                 if (running.get() && hu.isRunning && videoSender.isRunning && projectionOwner.isCurrent(videoSender) &&
@@ -558,7 +568,7 @@ object CarLifeHijack {
                     videoSender.requestKeyFrame()
                 }
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     /** 只换屏幕时结束当前手势，保留事件通道的触摸代次，直到下次绑定或整轮退役。 */
@@ -581,14 +591,14 @@ object CarLifeHijack {
     @Synchronized
     fun bindProjection(owner: VideoSender) { projectionOwner.bind(owner) }
 
-    /** 退出应用、关闭开关或结束连接请求时完整停止。 */
+    /** 控制结束回调只能关闭自己的投屏。整轮退役同时作废触摸代次和排队拉起。 */
     @Synchronized
-    fun stop() {
-        projectionOwner.clear()
-        startupPrewarmAllowed = false
+    internal fun stop(owner: ProjectionAttempt? = null) {
+        if (owner != null && projection !== owner) return
+        projection = null
+        detach(null)
         synchronized(touchLock) { running.set(false) }
         warmScope.close()
-        launchGate = CarLifeLaunchGate()
         artworkRepository = null
         mediaArtworkEncodingCache = null
         mediaArtwork = null
@@ -596,14 +606,11 @@ object CarLifeHijack {
         nowPlayingState?.reset()
         nowPlayingState = null
         io.github.shaonialife.carptocar.media.NavigationNowPlaying.clear()
-        synchronized(gopLock) { sender = null }
         client?.stop()
         client = null
         activeSourceIdentity = null
         audioSink?.stop()
         audioSink = null
-        worker?.interrupt()
-        worker = null
         logSink = null
         hasVideo = false
         hasDeliveredVideo = false
@@ -618,31 +625,26 @@ object CarLifeHijack {
 
     @Volatile private var warmScope = ConnectionResources()
 
-    private fun workerLoop(scope: ConnectionResources, app: Context, prompt: MediaQualityPrompt) {
+    private fun workerLoop(scope: ConnectionResources, app: Context, prompt: MediaQualityPrompt, current: () -> Boolean) {
         var announcedWait = false
         var failedHandshakes = 0
-        while (running.get() && !scope.isClosed) {
-            if (!SessionController.mayStartCarLife()) {
-                sleep(1_500)
-                continue
-            }
+        fun live() = !scope.isClosed && running.get() && current()
+        var launchGate = CarLifeLaunchGate(::live)
+        while (live()) {
             // A successful control connection is the real session, never a throwaway probe.
             if (!announcedWait) {
                 announcedWait = true
                 logSink?.invoke("CARLIFE: 等待本机车联引擎监听 7240")
             }
             val sink: CarLifeAudioSink
-            synchronized(this) {
-                if (scope.isClosed) return
-                sink = CarLifeAudioSink(logSink ?: {})
-                audioSink = sink
-            }
-            // CarLife mixes music/navigation/prompts; no music-pause gate on this stream.
             val mediaState = CarLifeNowPlayingState()
-            nowPlayingState = mediaState
             val sourceIdentity = CarLifeSourceEvidence { android.os.SystemClock.uptimeMillis() }
             synchronized(this) {
-                if (!scope.isClosed && running.get()) io.github.shaonialife.carptocar.media.NavigationNowPlaying.begin(sourceIdentity)
+                if (!live()) return
+                sink = CarLifeAudioSink(logSink ?: {})
+                audioSink = sink
+                nowPlayingState = mediaState
+                io.github.shaonialife.carptocar.media.NavigationNowPlaying.begin(sourceIdentity)
             }
             val hu = CarLifeHuClient(
                 targetProvider = { TargetDevicePrefs.get(app) },
@@ -668,7 +670,10 @@ object CarLifeHijack {
                 },
                 onVideoParams = { w, h, f -> if (!scope.isClosed) logSink?.invoke("CARLIFE: 手机编码参数 ${w}x$h@$f") },
                 // SPS 是码流的真相：确认后立刻告诉上层（界面显示、落盘快照都跟着它）。
-                onStreamSize = { w, h -> if (!scope.isClosed) onActualStreamSize?.invoke(w, h) },
+                onStreamSize = { w, h ->
+                    val (width, height) = Q4HeadUnit.canvas
+                    if (!scope.isClosed) logSink?.invoke("DISPLAY: 实际码流 ${w}×$h，Q4 画布 ${width}×$height")
+                },
                 onAudioFormat = { rate, channels -> if (!scope.isClosed) sink.configure(rate, channels) },
                 onAudioPcm = { pcm, size -> if (!scope.isClosed) routeAudio(sink, pcm, size) },
                 // 9241 独立语音只进 101。媒体 PCM 仍由上面的 onAudioPcm 处理。
@@ -710,9 +715,7 @@ object CarLifeHijack {
             val cleanup = AutoCloseable { hu.stop() }
             val connected = try {
                 scope.own(cleanup) &&
-                    hu.start(quietWhenUnavailable = true, connectionAttempts = failedHandshakes + 1) {
-                        running.get() && !scope.isClosed
-                    }
+                    hu.start(quietWhenUnavailable = true, connectionAttempts = failedHandshakes + 1, keepStarting = ::live)
             } catch (error: Exception) {
                 hu.stop()
                 if (error is InterruptedException) Thread.currentThread().interrupt()
@@ -724,29 +727,33 @@ object CarLifeHijack {
             } else if (hu.controlConnected) {
                 failedHandshakes++
             }
+            var attachedScreen: VideoSender? = null
             val adopted = synchronized(this) {
-                if (!running.get() || scope.isClosed) return@synchronized false
+                if (!live()) return@synchronized false
                 // 用本次真实的 7240 连接结果决定，其他通道或协议握手失败不重新打开车联。
-                if (launchGate.takeIfNeeded(hu.controlConnected)) {
+                val gate = launchGate
+                if (gate.shouldQueue(hu.controlConnected)) {
                     app.mainExecutor.execute {
-                        if (scope.isClosed || SessionController.connectCancelled || isActive || !SessionController.mayStartCarLife()) return@execute
-                        CarLifeLauncher.open(app, SessionController::appendLog)
+                        synchronized(this) {
+                            if (gate.takeQueued()) CarLifeLauncher.open(app, SessionController::appendLog)
+                        }
                     }
                 }
                 if (!connected || !hu.isRunning) false
                 else {
                     client = hu
                     activeSourceIdentity = sourceIdentity
+                    attachedScreen = sender
                     true
                 }
             }
             if (adopted) {
                 announcedWait = false
-                sender?.let { target ->
+                attachedScreen?.let { target ->
                     val received = frameSeq
                     val delivered = framesDelivered
                     target.onSourceRestart("CarLife 会话重建（引擎重连）")
-                    startFirstFrameWatchdog(target, hu, 4_000L, received, delivered)
+                    startFirstFrameWatchdog(scope, target, hu, 4_000L, received, delivered)
                 }
                 hu.startVideoReaders()
                 logSink?.invoke("CARLIFE: 已接管本机 CarLife 码流")
@@ -754,35 +761,34 @@ object CarLifeHijack {
                 logSink?.invoke("CARLIFE: 握手失败，1500ms 后重试（确认 CarLife 停在「正在连接」）")
             }
             // 让原工作线程串行关闭旧 HU，保留 CarPlay、视频发送端及当前工作作用域。
-            while (running.get() && !scope.isClosed && hu.isRunning && !prompt.requestedFor(sourceIdentity)) {
+            while (live() && hu.isRunning && !prompt.requestedFor(sourceIdentity)) {
                 sleep(500)
             }
             sourceIdentity.retire()
             hu.stop()
-            if (nowPlayingState === mediaState) {
-                nowPlayingState = null
-                mediaState.reset()
-                io.github.shaonialife.carptocar.media.NavigationNowPlaying.end(sourceIdentity)
-            }
             scope.release(cleanup)
+            sink.stop()
             synchronized(this) {
+                if (scope.isClosed) return
+                if (nowPlayingState === mediaState) {
+                    nowPlayingState = null
+                    mediaState.reset()
+                    io.github.shaonialife.carptocar.media.NavigationNowPlaying.end(sourceIdentity)
+                }
                 if (client === hu) {
-                    if (!scope.isClosed && prompt.takeReconnect(sourceIdentity)) {
+                    if (prompt.takeReconnect(sourceIdentity)) {
                         // 复用首次连接逻辑。引擎仍监听时直接接管，否则仅拉起一次。
-                        launchGate = CarLifeLaunchGate().apply { request(alreadyConnected = false) }
+                        launchGate = CarLifeLaunchGate(::live)
                         logSink?.invoke("CARLIFE: 已修改媒体输出设置，仅重连本机 CarLife")
                     }
                     client = null
                     activeSourceIdentity = null
                 }
-            }
-            sink.stop()
-            if (audioSink === sink) audioSink = null
-            if (warmScope === scope) {
+                if (audioSink === sink) audioSink = null
                 hasVideo = false
                 hasDeliveredVideo = false
             }
-            if (running.get() && !scope.isClosed) sleep(1500)
+            if (live()) sleep(1500)
         }
     }
 

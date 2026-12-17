@@ -8,26 +8,36 @@ import org.junit.Test
 
 class CarLifeLauncherTest {
     @Test
-    fun startupOnlyWaitsAndConnectionOpensOnceEvenWithRepeatedSetup() {
-        val gate = CarLifeLaunchGate()
-        assertFalse(gate.takeIfNeeded(controlConnected = false))
-        gate.request(alreadyConnected = false)
-        assertTrue(gate.takeIfNeeded(controlConnected = false))
-        gate.request(alreadyConnected = false)
-        assertFalse(gate.takeIfNeeded(controlConnected = false))
+    fun unavailableLocalEngineOpensOnlyOnceDuringRetries() {
+        val gate = CarLifeLaunchGate { true }
+        assertTrue(gate.shouldQueue(controlConnected = false))
+        assertFalse(gate.shouldQueue(controlConnected = false))
+        assertTrue(gate.takeQueued())
+        assertFalse(gate.takeQueued())
+        assertFalse(gate.shouldQueue(controlConnected = false))
     }
 
     @Test
-    fun existingSourceAndControlSuccessBothSuppressLaunch() {
-        val warm = CarLifeLaunchGate()
-        warm.request(alreadyConnected = true)
-        assertFalse(warm.takeIfNeeded(controlConnected = false))
+    fun realControlConnectionSuppressesEvenAnAlreadyQueuedLaunch() {
+        for (alreadyQueued in listOf(false, true)) {
+            val gate = CarLifeLaunchGate { true }
+            if (alreadyQueued) assertTrue(gate.shouldQueue(controlConnected = false))
+            assertFalse(gate.shouldQueue(controlConnected = true))
+            assertFalse(gate.takeQueued())
+            assertFalse(gate.shouldQueue(controlConnected = false))
+        }
+    }
 
-        val cold = CarLifeLaunchGate()
-        cold.request(alreadyConnected = false)
-        assertFalse(cold.takeIfNeeded(controlConnected = true))
-        cold.request(alreadyConnected = false)
-        assertFalse(cold.takeIfNeeded(controlConnected = false))
+    @Test
+    fun retiredProjectionCannotOpenTheEngineAfterRebuild() {
+        val old = io.github.shaonialife.carptocar.util.ConnectionResources()
+        val gate = CarLifeLaunchGate { !old.isClosed }
+        assertTrue(gate.shouldQueue(controlConnected = false))
+        old.close()
+        val rebuilt = CarLifeLaunchGate { true }
+        assertTrue(rebuilt.shouldQueue(controlConnected = false))
+        assertFalse(gate.takeQueued())
+        assertTrue(rebuilt.takeQueued())
     }
 
     @Test

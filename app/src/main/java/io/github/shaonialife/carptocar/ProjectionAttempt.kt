@@ -14,6 +14,17 @@ internal class ProjectionAttempt {
     @Volatile var failure: String? = null
         private set
 
+    enum class CarLifeAction { SKIP, REPORT_AUDIO_FAILURE, ATTACH }
+
+    /** 发布和换屏成功后复查。没有可用屏幕时保留同轮音频和已有本机连接。 */
+    @Synchronized
+    fun carLifeAction(screenRunning: Boolean, audioRunning: Boolean, audioRecorded: Boolean): CarLifeAction = when {
+        !published || failure != null -> CarLifeAction.SKIP
+        !audioRunning || !audioRecorded -> CarLifeAction.REPORT_AUDIO_FAILURE
+        !screenRunning -> CarLifeAction.SKIP
+        else -> CarLifeAction.ATTACH
+    }
+
     @Synchronized
     fun terminate(reason: String): Boolean {
         if (failure != null) return false

@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar
 
 import io.github.shaonialife.carptocar.airplay.AirPlayClient.RecordResult
+import io.github.shaonialife.carptocar.ProjectionAttempt.CarLifeAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -10,6 +11,34 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class ProjectionAttemptTest {
+    @Test fun carLifeNeedsPublishedProjectionAndRecordedRunningMainAudio() {
+        val attempt = ProjectionAttempt()
+        assertEquals(CarLifeAction.SKIP, attempt.carLifeAction(true, true, true))
+        assertTrue(attempt.publish(true, true))
+        assertEquals(CarLifeAction.REPORT_AUDIO_FAILURE, attempt.carLifeAction(true, false, true))
+        assertEquals(CarLifeAction.REPORT_AUDIO_FAILURE, attempt.carLifeAction(true, true, false))
+        assertEquals(CarLifeAction.ATTACH, attempt.carLifeAction(true, true, true))
+        assertTrue(attempt.terminate("control-eof"))
+        assertEquals(CarLifeAction.SKIP, attempt.carLifeAction(true, true, true))
+    }
+
+    @Test fun firstScreenLostDuringAudioSetupDefersCarLifeUntilReplacementRuns() {
+        val attempt = ProjectionAttempt()
+        var replacing = false
+        attempt.screenFailed { replacing = it }
+        assertTrue(attempt.publish(true, true))
+        assertTrue(replacing)
+        assertEquals(CarLifeAction.SKIP, attempt.carLifeAction(false, true, true))
+        assertEquals(CarLifeAction.ATTACH, attempt.carLifeAction(true, true, true))
+    }
+
+    @Test fun audioFailureDoesNotTellTheUserToWaitForAnUnstartedSource() {
+        val text = ConnectionText.resolve(true, false, true, ConnectionText.AUDIO_FAILED)
+        assertEquals(R.string.connection_status_paused, text.title)
+        assertEquals(ConnectionText.AUDIO_FAILED, text.detail)
+        assertEquals(ConnectionText.WAIT_VIDEO, ConnectionText.resolve(true, false, true, null).detail)
+    }
+
     @Test fun screenLossDuringAudioSetupWaitsForPublicationAndDoesNotConsumeControlEof() {
         val attempt = ProjectionAttempt()
         val renewals = mutableListOf<Boolean>()
