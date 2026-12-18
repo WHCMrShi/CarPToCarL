@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.carlife.CarLifeLaunchGate.Attempt
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -15,11 +16,25 @@ class CarLifeStartupSocketTest {
     private fun client() = CarLifeHuClient(log = {}, onVideoFrame = { _, _, _ -> })
 
     @Test fun eitherStartupOrderRevokesLaunchBeforeHandshakeAndCancellationClosesControl() {
-        for (launchPending in listOf(false, true)) {
+        for (pending in listOf(null, Attempt.FIRST, Attempt.RETRY, Attempt.MANUAL)) {
             ServerSocket(0, 1, loopback).use { server ->
                 server.soTimeout = 2_000
-                val gate = CarLifeLaunchGate { true }
-                if (launchPending) assertTrue(gate.shouldQueue(refused = true, foregroundUnlocked = true))
+                var now = 0L
+                val gate = CarLifeLaunchGate(nowMs = { now }) { true }
+                if (pending != null) assertTrue(gate.shouldQueue(true, true))
+                if (pending == Attempt.RETRY || pending == Attempt.MANUAL) {
+                    assertEquals(Attempt.FIRST, gate.takeQueued(true))
+                    repeat(7) { assertFalse(gate.shouldQueue(true, true)) }
+                    assertTrue(gate.shouldQueue(true, true))
+                }
+                if (pending == Attempt.MANUAL) {
+                    assertEquals(Attempt.RETRY, gate.takeQueued(true))
+                    gate.recordResult(CarLifeLauncher.Result.SUBMITTED)
+                    now = 1_500
+                    assertFalse(gate.shouldQueue(true, true))
+                    assertTrue(gate.requestManualLaunch())
+                    assertTrue(gate.shouldQueue(true, true))
+                }
                 val hu = client()
                 var peer: Socket? = null
                 try {
@@ -37,6 +52,8 @@ class CarLifeStartupSocketTest {
                     assertFalse(hu.isRunning)
                     assertNull(gate.takeQueued(foregroundUnlocked = true))
                     assertFalse(gate.shouldQueue(refused = true, foregroundUnlocked = true))
+                    assertNull(gate.recoveryHint())
+                    assertFalse(gate.requestManualLaunch())
                     val accepted = requireNotNull(peer)
                     accepted.soTimeout = 2_000
                     assertEquals(-1, accepted.getInputStream().read())

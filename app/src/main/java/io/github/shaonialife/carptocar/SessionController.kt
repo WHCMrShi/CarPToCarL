@@ -1420,7 +1420,7 @@ object SessionController {
     fun isStreaming(): Boolean = videoSender?.isRunning == true
 
     internal fun connectionText(streaming: Boolean, connecting: Boolean) =
-        ConnectionText.resolve(streaming, CarLifeHijack.hasDeliveredVideo, connecting, phaseHint)
+        ConnectionText.resolve(streaming, CarLifeHijack.hasDeliveredVideo, connecting, phaseHint, CarLifeHijack.recoveryHint)
 
     /** 仅供应用顶部连接状态卡片显示推流时长。 */
     internal fun connectionCardSubtitle(): String {

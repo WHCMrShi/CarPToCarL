@@ -24,6 +24,9 @@
     <string name="carlife_status_title">CarLife</string>
     <string name="carlife_not_attached">未接管</string>
     <string name="carlife_waiting">等待手机车联</string>
+    <string name="carlife_return_to_app">返回应用继续</string>
+    <string name="carlife_retry_open">再次打开手机车联</string>
+    <string name="carlife_retry_requested">已申请重新打开手机车联</string>
     <string name="carlife_negotiating">协商中</string>
     <string name="carlife_waiting_video">等待首帧</string>
     <string name="carlife_attached">已接管</string>

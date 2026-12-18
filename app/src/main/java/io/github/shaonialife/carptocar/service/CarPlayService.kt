@@ -19,6 +19,7 @@ import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
+import io.github.shaonialife.carptocar.carlife.CarLifeHijack.RecoveryHint
 import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
@@ -50,6 +51,7 @@ class CarPlayService : Service() {
 
     private data class NotificationState(
         val title: String, val text: String?, val promote: Boolean, val compact: String?, val action: String,
+        val recovery: RecoveryHint? = null,
     )
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -297,6 +299,7 @@ class CarPlayService : Service() {
 
         /** 通知上的「断开」——直接断开并停服务，不依赖界面是否存活。 */
         const val ACTION_DISCONNECT = "io.github.shaonialife.carptocar.action.NOTIFICATION_DISCONNECT"
+        internal const val ACTION_VIEW_CARLIFE = "io.github.shaonialife.carptocar.action.VIEW_CARLIFE"
 
         fun start(context: Context) {
             pendingWidgetStart = null
@@ -330,7 +333,7 @@ class CarPlayService : Service() {
         val status = SessionController.connectionText(streaming, connecting)
         return NotificationState(
             getString(status.title), status.detail, streaming || connecting, status.compact,
-            if (connecting) "取消" else "断开",
+            if (connecting) "取消" else "断开", status.recovery,
         )
     }
 
@@ -360,6 +363,7 @@ class CarPlayService : Service() {
                 this,
                 0,
                 Intent(this, MainActivity::class.java).apply {
+                    if (state.recovery != null) action = ACTION_VIEW_CARLIFE
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -380,6 +384,11 @@ class CarPlayService : Service() {
             .setContentText(state.text)
             .setStyle(state.text?.let { NotificationCompat.BigTextStyle().bigText(it) })
             .setContentIntent(contentIntent)
+            .apply {
+                if (state.recovery == RecoveryHint.RETURN_TO_APP || state.recovery == RecoveryHint.RETRY_AVAILABLE) {
+                    addAction(0, getString(R.string.carlife_return_to_app), contentIntent)
+                }
+            }
             .addAction(0, state.action, disconnectIntent)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

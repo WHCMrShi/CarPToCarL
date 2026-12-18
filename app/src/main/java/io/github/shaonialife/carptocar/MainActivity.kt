@@ -86,6 +86,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnResidualCleanup: TextView
     private lateinit var heroSubline: TextView
     private lateinit var carLifeStatus: TextView
+    private lateinit var btnCarLifeRetry: View
+    private var carLifeRetryTicket: Any? = null
     private lateinit var carLifeOutput: View
     private lateinit var carLifeVideo: TextView
     private lateinit var carLifeMedia: TextView
@@ -460,6 +462,13 @@ class MainActivity : AppCompatActivity() {
         }
         heroSubline = findViewById(R.id.heroSubline)
         carLifeStatus = findViewById(R.id.carLifeStatus)
+        btnCarLifeRetry = findViewById(R.id.btnCarLifeRetry)
+        btnCarLifeRetry.setOnClickListener {
+            val ticket = carLifeRetryTicket ?: return@setOnClickListener
+            carLifeRetryTicket = null
+            btnCarLifeRetry.visibility = View.GONE
+            if (CarLifeHijack.requestManualLaunch(ticket)) snack(getString(R.string.carlife_retry_requested))
+        }
         carLifeOutput = findViewById(R.id.carLifeOutput)
         carLifeVideo = findViewById(R.id.carLifeVideo)
         carLifeMedia = findViewById(R.id.carLifeMedia)
@@ -469,6 +478,7 @@ class MainActivity : AppCompatActivity() {
             isChecked = settings.getBoolean(CarLifeLauncher.AUTO_OPEN, true)
             setOnCheckedChangeListener { _, enabled ->
                 settings.edit().putBoolean(CarLifeLauncher.AUTO_OPEN, enabled).apply()
+                CarLifeHijack.onAutoOpenChanged()
                 log("CARLIFE: autoOpen=$enabled")
             }
         }
@@ -544,6 +554,8 @@ class MainActivity : AppCompatActivity() {
         // 它会把 startupCheckRunning 置真。延后判定是为了让残留虚拟屏扫描先开跑——
         // 一边扫描一边起新会话会互相踩（旧屏未清就建新屏）。扫描结束时它也会再调一次
         // maybeAutoConnect，所以真正的发起时机以自检完成为准，这里只是起步。
+        // 恢复通知仅查看本机车联进度。旧通知不能解除手动断开或发起新投屏。
+        if (intent?.action == CarPlayService.ACTION_VIEW_CARLIFE) return
         val launchedByApproach = intent?.getBooleanExtra(EXTRA_CAR_APPROACH, false) == true
         // 用户**自己**点开了 App = 明确想用：立刻解除「刚断开过」的抑制。
         // 否则在车上（蓝牙一直连着，不会再收到 ACL_DISCONNECTED）关掉 App 之后，
@@ -779,8 +791,8 @@ class MainActivity : AppCompatActivity() {
             heroState = s
             applyHeroState(s)
         }
+        val status = SessionController.connectionText(s == HeroState.CONNECTED, connecting = s != HeroState.IDLE)
         if (s != HeroState.IDLE) {
-            val status = SessionController.connectionText(s == HeroState.CONNECTED, connecting = true)
             val title = getString(status.title)
             if (heroStateText.text != title) heroStateText.text = title
             heroSubline.text = status.detail ?: SessionController.connectionCardSubtitle()
@@ -790,7 +802,7 @@ class MainActivity : AppCompatActivity() {
             heroStateText.text = "检查中"
             heroSubline.text = "正在检查残留屏"
         }
-        updateCarLifeCard()
+        updateCarLifeCard(status)
         updateMediaQualityPrompt()
         updateReadyRow()
     }
@@ -826,15 +838,20 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun updateCarLifeCard() {
+    private fun updateCarLifeCard(status: ConnectionText) {
         val output = CarLifeHijack.outputStatus()
-        carLifeStatus.setText(when (CarLifeHijack.phase) {
+        carLifeRetryTicket = if (status.recovery == CarLifeHijack.RecoveryHint.RETRY_AVAILABLE) {
+            CarLifeHijack.manualLaunchTicket
+        } else null
+        btnCarLifeRetry.visibility = if (carLifeRetryTicket != null) View.VISIBLE else View.GONE
+        val label = when (CarLifeHijack.phase) {
             CarLifeHijack.Phase.IDLE -> R.string.carlife_not_attached
             CarLifeHijack.Phase.WAITING -> R.string.carlife_waiting
             CarLifeHijack.Phase.NEGOTIATING -> R.string.carlife_negotiating
             CarLifeHijack.Phase.WAITING_VIDEO -> R.string.carlife_waiting_video
             CarLifeHijack.Phase.STREAMING -> R.string.carlife_attached
-        })
+        }
+        carLifeStatus.text = if (status.recovery != null) status.compact else getString(label)
         val video = output?.videoSize?.let { (width, height) ->
             getString(R.string.carlife_resolution, width, height)
         }
@@ -1784,6 +1801,10 @@ class MainActivity : AppCompatActivity() {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                 .cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
         }
+        if (intent.action == CarPlayService.ACTION_VIEW_CARLIFE) {
+            autoConnectRequested = false
+            return
+        }
         val fromWidget = intent.action == WideConnectionWidget.ACTION_SETUP
         if (!fromWidget && !intent.getBooleanExtra(EXTRA_CAR_APPROACH, false)) return
         intent.removeExtra(EXTRA_CAR_APPROACH)
@@ -1951,6 +1972,7 @@ class MainActivity : AppCompatActivity() {
         if (::ctaTexture.isInitialized) ctaTexture.pause()
         super.onPause()
         AppUiPresence.markPaused()
+        if (!AppUiPresence.isVisible) CarLifeHijack.onAppBackgrounded()
         mainHandler.removeCallbacks(heroTick)
     }
 

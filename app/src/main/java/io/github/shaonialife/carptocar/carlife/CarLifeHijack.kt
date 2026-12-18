@@ -294,6 +294,52 @@ object CarLifeHijack {
     }
 
     internal enum class Phase { IDLE, WAITING, NEGOTIATING, WAITING_VIDEO, STREAMING }
+    internal enum class RecoveryHint { AUTO_OPEN_OFF, RETURN_TO_APP, STILL_WAITING, OPEN_MANUALLY, RETRY_AVAILABLE }
+
+    // WAITING 也可能是握手失败后的重拨。只有尚未接通过控制端口的启动流程能提供恢复入口。
+    private var waitingGate: CarLifeLaunchGate? = null
+    @Volatile internal var recoveryHint: RecoveryHint? = null
+        private set
+    @Volatile internal var manualLaunchTicket: Any? = null
+        private set
+
+    /** 仅在接管锁内发布，通知和界面读取快照，无需等待接管线程。 */
+    private fun updateRecovery(gate: CarLifeLaunchGate?) {
+        val hint = gate?.recoveryHint()
+        if (waitingGate === gate && recoveryHint == hint) return
+        waitingGate = gate
+        manualLaunchTicket = if (hint == RecoveryHint.RETRY_AVAILABLE) Any() else null
+        if (recoveryHint == hint) return
+        recoveryHint = hint
+        SessionController.notifyConnectionStatusChanged()
+    }
+
+    @Synchronized
+    internal fun requestManualLaunch(ticket: Any): Boolean {
+        val gate = waitingGate ?: return false
+        if (ticket !== manualLaunchTicket || !gate.requestManualLaunch()) return false
+        updateRecovery(gate)
+        return true
+    }
+
+    @Synchronized
+    internal fun onAppBackgrounded() {
+        val gate = waitingGate ?: return
+        if (gate.withdrawManual()) updateRecovery(gate)
+    }
+
+    @Synchronized
+    internal fun onAutoOpenChanged() {
+        val gate = waitingGate ?: return
+        gate.withdrawQueued()
+        updateRecovery(gate)
+    }
+
+    private fun clearLaunchRequests() {
+        waitingGate?.withdrawQueued()
+        updateRecovery(null)
+    }
+
     @Volatile private var negotiating = false
     /** 仅描述手机侧进度。首次本地写出另计，车机解码仍需实车确认。 */
     internal val phase: Phase
@@ -571,6 +617,7 @@ object CarLifeHijack {
             if (owner != null && !projectionOwner.end(owner)) return
             if (owner == null) projectionOwner.clear()
         }
+        clearLaunchRequests()
         synchronized(touchLock) {
             releaseTouchLocked()
             if (!retainingControl) touchState.newSession()
@@ -580,7 +627,10 @@ object CarLifeHijack {
     }
 
     @Synchronized
-    fun bindProjection(owner: VideoSender) { projectionOwner.bind(owner) }
+    fun bindProjection(owner: VideoSender) {
+        if (owner !== sender) clearLaunchRequests()
+        projectionOwner.bind(owner)
+    }
 
     /** 控制结束回调只能关闭自己的投屏。整轮退役同时作废触摸代次和排队拉起。 */
     @Synchronized
@@ -620,7 +670,7 @@ object CarLifeHijack {
         fun live() = !scope.isClosed && running.get() && current()
         fun usableScreen() = sender?.let { it.isRunning && projectionOwner.isCurrent(it) } == true
         fun autoOpen() = settings.getBoolean(CarLifeLauncher.AUTO_OPEN, true)
-        var launchGate = CarLifeLaunchGate { live() && usableScreen() && autoOpen() }
+        var launchGate = CarLifeLaunchGate(autoOpen = ::autoOpen) { live() && usableScreen() }
         while (live()) {
             val attempt = ++dial
             val gate = launchGate
@@ -711,6 +761,7 @@ object CarLifeHijack {
                             // 先撤单，不等接管锁。主线程即使正复核屏幕和设置，也不能再提交。
                             gate.connected()
                             synchronized(this) {
+                                if (waitingGate === gate) clearLaunchRequests()
                                 if (live()) negotiating = true
                             }
                             if (live()) logSink?.invoke("CARLIFE-DIAG: connected dial=$attempt elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
@@ -735,6 +786,7 @@ object CarLifeHijack {
                 negotiating = false
                 if (presence != null) {
                     val queued = gate.shouldQueue(hu.controlRefused, presence.foregroundUnlocked)
+                    updateRecovery(gate)
                     if (queued || attempt == 1 || attempt % 10 == 0) {
                         logSink?.invoke("CARLIFE-DIAG: waiting port=7240 dial=$attempt refused=${hu.controlRefused} " +
                             "autoOpen=${autoOpen()} queued=$queued $presence")
@@ -791,14 +843,19 @@ object CarLifeHijack {
     }
 
     private fun queueLaunch(app: Context, gate: CarLifeLaunchGate, screen: VideoSender?) {
+        val ticket = gate.queuedTicket ?: return
         app.mainExecutor.execute {
-            val presence = CarLifeLauncher.presence(app)
             synchronized(this) {
+                if (waitingGate !== gate || gate.queuedTicket !== ticket) return@synchronized
                 if (screen !== sender) gate.withdrawQueued()
-                val attempt = gate.takeQueued(presence.foregroundUnlocked) ?: return@synchronized
-                val result = CarLifeLauncher.open(app, SessionController::appendLog)
-                if (result == CarLifeLauncher.Result.MISSING) gate.close()
-                logSink?.invoke("CARLIFE-DIAG: launch=$attempt result=$result refusals=${gate.refusals} $presence")
+                val presence = CarLifeLauncher.presence(app)
+                val attempt = gate.takeQueued(presence.foregroundUnlocked)
+                if (attempt != null) {
+                    val result = CarLifeLauncher.open(app, SessionController::appendLog)
+                    gate.recordResult(result)
+                    logSink?.invoke("CARLIFE-DIAG: launch=$attempt result=$result refusals=${gate.refusals} $presence")
+                }
+                updateRecovery(gate)
             }
         }
     }

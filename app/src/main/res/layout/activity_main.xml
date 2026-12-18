@@ -212,6 +212,16 @@
                                         android:textColor="@color/m3_on_var"
                                         android:textSize="14sp" />
                                 </LinearLayout>
+                                <androidx.appcompat.widget.AppCompatButton
+                                    android:id="@+id/btnCarLifeRetry"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="8dp"
+                                    android:background="@drawable/bg_btn_tonal"
+                                    android:minHeight="48dp"
+                                    android:text="@string/carlife_retry_open"
+                                    android:textColor="@color/m3_on_sec_container"
+                                    android:visibility="gone" />
                                 <androidx.appcompat.widget.SwitchCompat
                                     android:id="@+id/switchCarLifeAutoOpen"
                                     android:layout_width="match_parent"

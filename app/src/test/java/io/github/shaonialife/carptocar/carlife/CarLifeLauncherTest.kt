@@ -1,8 +1,11 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.carlife.CarLifeHijack.RecoveryHint
 import io.github.shaonialife.carptocar.carlife.CarLifeLaunchGate.Attempt
+import io.github.shaonialife.carptocar.carlife.CarLifeLauncher.Result
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,6 +19,160 @@ class CarLifeLauncherTest {
     private fun CarLifeLaunchGate.launch(ready: Boolean = true) {
         assertTrue(refused(ready))
         assertEquals(Attempt.FIRST, takeQueued(ready))
+    }
+
+    private var now = 0L
+
+    private fun CarLifeLaunchGate.retry(result: Result = Result.SUBMITTED) {
+        launch()
+        recordResult(Result.SUBMITTED)
+        repeat(7) { assertFalse(refused()) }
+        assertTrue(refused())
+        assertEquals(Attempt.RETRY, takeQueued(true))
+        recordResult(result)
+    }
+
+    @Test
+    fun passiveMissingAndRejectedEntriesGuideWithoutOfferingManualLaunch() {
+        val passive = CarLifeLaunchGate(autoOpen = { false }) { true }
+        assertFalse(passive.refused())
+        assertEquals(RecoveryHint.AUTO_OPEN_OFF, passive.recoveryHint())
+        assertFalse(passive.requestManualLaunch())
+        passive.connected()
+        assertNull(passive.recoveryHint())
+
+        gate.launch()
+        gate.recordResult(Result.MISSING)
+        repeat(12) { assertFalse(gate.refused()) }
+        assertEquals(RecoveryHint.OPEN_MANUALLY, gate.recoveryHint())
+        assertFalse(gate.requestManualLaunch())
+
+        val denied = CarLifeLaunchGate { true }
+        denied.retry(Result.REJECTED)
+        repeat(12) { assertFalse(denied.refused()) }
+        assertEquals(RecoveryHint.OPEN_MANUALLY, denied.recoveryHint())
+        assertFalse(denied.requestManualLaunch())
+    }
+
+    @Test
+    fun mixedTimeoutOnlyShowsWaitingAndLockedRefusalsAskToReturn() {
+        val auto = CarLifeLaunchGate(nowMs = { now }) { true }
+        auto.launch(ready = false)
+        repeat(7) { assertFalse(auto.refused()) }
+        now = 11_999
+        assertFalse(auto.shouldQueue(false, true))
+        assertNull(auto.recoveryHint())
+        now++
+        assertFalse(auto.shouldQueue(false, true))
+        assertEquals(RecoveryHint.STILL_WAITING, auto.recoveryHint())
+        assertFalse(auto.requestManualLaunch())
+        repeat(8) { assertFalse(auto.refused(ready = false)) }
+        assertEquals(RecoveryHint.RETURN_TO_APP, auto.recoveryHint())
+        assertTrue(auto.refused())
+        assertNull(auto.recoveryHint())
+        assertEquals(Attempt.RETRY, auto.takeQueued(true))
+        assertNull(auto.recoveryHint())
+    }
+
+    @Test
+    fun manualLaunchNeedsFreshFailedDialAfterSubmittedRetryAndNeverRepeats() {
+        val auto = CarLifeLaunchGate(nowMs = { now }) { true }
+        auto.retry()
+        now = 1_499
+        assertFalse(auto.refused())
+        now++
+        assertNull(auto.recoveryHint())
+        assertFalse(auto.requestManualLaunch())
+        assertFalse(auto.refused())
+        assertEquals(RecoveryHint.RETRY_AVAILABLE, auto.recoveryHint())
+        assertTrue(auto.requestManualLaunch())
+        assertFalse(auto.requestManualLaunch())
+        assertNull(auto.takeQueued(true))
+        assertTrue(auto.refused())
+        assertFalse(auto.requestManualLaunch())
+        assertNull(auto.recoveryHint())
+        assertEquals(Attempt.MANUAL, auto.takeQueued(true))
+        auto.recordResult(Result.SUBMITTED)
+        now += 1_500
+        repeat(15) { assertFalse(auto.refused()) }
+        assertEquals(RecoveryHint.OPEN_MANUALLY, auto.recoveryHint())
+        assertFalse(auto.requestManualLaunch())
+        auto.connected()
+        assertNull(auto.recoveryHint())
+    }
+
+    @Test
+    fun withdrawingOrLockingInvalidatesTheUserRequestWithoutLatentDelivery() {
+        var enabled = true
+        val auto = CarLifeLaunchGate(autoOpen = { enabled }, nowMs = { now }) { true }
+        auto.retry()
+        now = 1_500
+        assertFalse(auto.refused())
+        assertTrue(auto.requestManualLaunch())
+        assertTrue(auto.refused())
+        val old = requireNotNull(auto.queuedTicket)
+        auto.withdrawQueued()
+        assertNull(auto.takeQueued(true))
+        assertFalse(auto.refused())
+        assertTrue(auto.requestManualLaunch())
+        assertTrue(auto.refused())
+        assertNotSame(old, requireNotNull(auto.queuedTicket))
+        assertNull(auto.takeQueued(false))
+        assertFalse(auto.refused())
+        assertTrue(auto.requestManualLaunch())
+        assertTrue(auto.refused())
+        enabled = false
+        assertNull(auto.takeQueued(true))
+        assertEquals(RecoveryHint.AUTO_OPEN_OFF, auto.recoveryHint())
+        enabled = true
+        assertFalse(auto.refused())
+        assertTrue(auto.requestManualLaunch())
+        assertFalse(auto.refused(ready = false))
+        assertFalse(auto.refused())
+        auto.close()
+        assertNull(auto.recoveryHint())
+        assertFalse(auto.requestManualLaunch())
+    }
+
+    @Test
+    fun leavingAndReturningCannotResurrectAManualClickOrCancelFirstLaunch() {
+        assertTrue(gate.refused())
+        assertFalse(gate.withdrawManual())
+        assertEquals(Attempt.FIRST, gate.takeQueued(false))
+
+        val auto = CarLifeLaunchGate(nowMs = { now }) { true }
+        auto.retry()
+        now = 1_500
+        assertFalse(auto.refused())
+        assertTrue(auto.requestManualLaunch())
+        assertTrue(auto.withdrawManual()) // onPause and onResume between dials
+        assertFalse(auto.refused())
+        assertTrue(auto.requestManualLaunch())
+        assertTrue(auto.refused()) // dial queued the click, main executor hasn't run yet
+        assertFalse(auto.refused(ready = false))
+        assertNull(auto.queuedTicket)
+        assertNull(auto.takeQueued(true))
+        assertFalse(auto.refused())
+        assertEquals(RecoveryHint.RETRY_AVAILABLE, auto.recoveryHint())
+    }
+
+    @Test
+    fun controlConnectionDuringFinalManualCheckWinsOverUserRequest() {
+        var checking = false
+        lateinit var auto: CarLifeLaunchGate
+        auto = CarLifeLaunchGate(nowMs = { now }) {
+            if (checking) auto.connected()
+            true
+        }
+        auto.retry()
+        now = 1_500
+        assertFalse(auto.refused())
+        assertTrue(auto.requestManualLaunch())
+        assertTrue(auto.refused())
+        checking = true
+        assertNull(auto.takeQueued(true))
+        assertNull(auto.recoveryHint())
+        assertFalse(auto.requestManualLaunch())
     }
 
     @Test
@@ -146,6 +303,8 @@ class CarLifeLauncherTest {
         assertNull(gate.takeQueued(true))
         assertEquals(Attempt.FIRST, manual.takeQueued(true))
         repeat(10) { assertFalse(manual.refused()) }
+        assertNull(manual.recoveryHint())
+        assertFalse(manual.requestManualLaunch())
     }
 
     @Test

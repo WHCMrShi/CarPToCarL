@@ -7,41 +7,112 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import io.github.shaonialife.carptocar.bt.AppUiPresence
+import io.github.shaonialife.carptocar.carlife.CarLifeHijack.RecoveryHint
 import java.util.concurrent.atomic.AtomicReference
 
 /** 同轮首次请求后连续八次 7240 拒连才允许前台补拉一次。除控制端口接通外，由接管方串行调用。 */
-internal class CarLifeLaunchGate(private val current: () -> Boolean) {
-    enum class Attempt { FIRST, RETRY }
+internal class CarLifeLaunchGate(
+    private val autoOpen: () -> Boolean = { true },
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val current: () -> Boolean,
+) {
+    enum class Attempt { FIRST, RETRY, MANUAL }
 
-    private val next = AtomicReference<Attempt?>(Attempt.FIRST)
+    private enum class Step(val attempt: Attempt? = null) {
+        FIRST(Attempt.FIRST), RETRY(Attempt.RETRY), RETRIED, MANUAL(Attempt.MANUAL), COMPLETE,
+    }
+
+    private val next = AtomicReference<Step?>(Step.FIRST)
     private var allowRetry = true
-    private var queued = false
+    private var lastResult: CarLifeLauncher.Result? = null
+    private var sentAt = 0L
+    private var failedAt: Long? = null
+    private var foreground = false
+    var queuedTicket: Any? = null
+        private set
     var refusals = 0
         private set
 
-    private fun eligible(foregroundUnlocked: Boolean): Attempt? {
-        val attempt = next.get() ?: return null
-        if (attempt == Attempt.RETRY && (refusals < 8 || !foregroundUnlocked)) return null
-        return attempt.takeIf { current() }
+    /** 仅用实际拨号结果推进提示。混合超时只提示，不计作连续拒连。 */
+    fun recoveryHint(): RecoveryHint? {
+        val step = next.get() ?: return null
+        if (!allowRetry || !current() || queuedTicket != null || step == Step.MANUAL) return null
+        if (!autoOpen()) return RecoveryHint.AUTO_OPEN_OFF
+        if (lastResult == CarLifeLauncher.Result.MISSING || lastResult == CarLifeLauncher.Result.REJECTED) {
+            return RecoveryHint.OPEN_MANUALLY
+        }
+        val waited = (failedAt ?: return null) - sentAt
+        return when {
+            step == Step.RETRY && refusals >= 8 && !foreground -> RecoveryHint.RETURN_TO_APP
+            step == Step.RETRY && waited >= 12_000 -> RecoveryHint.STILL_WAITING
+            step == Step.RETRIED && waited >= 1_500 && lastResult == CarLifeLauncher.Result.SUBMITTED ->
+                RecoveryHint.RETRY_AVAILABLE
+            step == Step.COMPLETE && waited >= 1_500 -> RecoveryHint.OPEN_MANUALLY
+            else -> null
+        }
+    }
+
+    /** 同一拨号循环再直连一次，仍不可用才允许主线程处理用户请求。 */
+    fun requestManualLaunch(): Boolean =
+        recoveryHint() == RecoveryHint.RETRY_AVAILABLE && next.compareAndSet(Step.RETRIED, Step.MANUAL)
+
+    private fun eligible(foregroundUnlocked: Boolean): Step? {
+        val step = next.get() ?: return null
+        if (step.attempt == null || lastResult == CarLifeLauncher.Result.MISSING) return null
+        if (step != Step.FIRST && !foregroundUnlocked) return null
+        if (step == Step.RETRY && refusals < 8) return null
+        return step.takeIf { current() && autoOpen() }
     }
 
     fun shouldQueue(refused: Boolean, foregroundUnlocked: Boolean): Boolean {
-        if (next.get() == Attempt.RETRY) refusals = if (refused) refusals + 1 else 0
-        if (queued || eligible(foregroundUnlocked) == null) return false
-        queued = true
+        foreground = foregroundUnlocked
+        failedAt = nowMs()
+        if (!foregroundUnlocked) withdrawManual()
+        if (next.get() == Step.RETRY) refusals = if (refused) refusals + 1 else 0
+        if (queuedTicket != null) return false
+        if (eligible(foregroundUnlocked) == null) {
+            withdrawQueued()
+            return false
+        }
+        queuedTicket = Any()
         return true
     }
 
     fun takeQueued(foregroundUnlocked: Boolean): Attempt? {
-        if (!queued) return null
-        queued = false
-        val attempt = eligible(foregroundUnlocked) ?: return null
-        val following = if (attempt == Attempt.FIRST && allowRetry) Attempt.RETRY else null
-        return attempt.takeIf { next.compareAndSet(attempt, following) }
+        if (queuedTicket == null) return null
+        queuedTicket = null
+        foreground = foregroundUnlocked
+        val step = eligible(foregroundUnlocked) ?: run {
+            withdrawQueued()
+            return null
+        }
+        val following = when (step) {
+            Step.FIRST -> if (allowRetry) Step.RETRY else null
+            Step.RETRY -> Step.RETRIED
+            Step.MANUAL -> Step.COMPLETE
+            else -> return null
+        }
+        if (!next.compareAndSet(step, following)) return null
+        sentAt = nowMs()
+        failedAt = null
+        lastResult = null
+        return step.attempt
+    }
+
+    fun recordResult(result: CarLifeLauncher.Result) {
+        lastResult = result
+    }
+
+    /** 离开前台即撤回这一点击，回到前台也不能恢复它。首次自动请求仍按原策略执行。 */
+    fun withdrawManual(): Boolean {
+        if (next.get() != Step.MANUAL) return false
+        withdrawQueued()
+        return true
     }
 
     fun withdrawQueued() {
-        queued = false
+        queuedTicket = null
+        next.compareAndSet(Step.MANUAL, Step.RETRIED)
     }
 
     /** 真实控制连接一旦建立，后续通道故障、握手失败或换屏均不得再自动拉起。 */
@@ -49,13 +120,13 @@ internal class CarLifeLaunchGate(private val current: () -> Boolean) {
 
     fun close() {
         next.set(null)
-        queued = false
+        queuedTicket = null
     }
 
     /** 用户同意重连媒体时只允许一次新请求。迟到的主线程任务仍握有旧实例。 */
     fun forManualReconnect(): CarLifeLaunchGate {
         close()
-        return CarLifeLaunchGate(current).also { it.allowRetry = false }
+        return CarLifeLaunchGate(autoOpen, nowMs, current).also { it.allowRetry = false }
     }
 }
 
