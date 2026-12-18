@@ -526,9 +526,6 @@ object SessionController {
     /** 两次「叫醒」的最小间隔（ms）：比 AirPlay 端口重试节奏慢，避免把 iAP2 会话喂成噪声。 */
     private const val CARPLAY_WAKE_GAP_MS = 10_000L
 
-    /** 连上后先等这么久再判「没有 CarLife 画面」（给缓存回放/引擎首帧一点时间，正常 <1s）。 */
-    private const val NOTICE_FIRST_DELAY_MS = 1_200L
-
     /** 兼容模式常开监听的复检间隔：监听/占位记录掉了多久之内必须被发现。 */
     private const val BT_COMPAT_REVIVE_MILLIS = 30_000L
 
@@ -2578,19 +2575,6 @@ object SessionController {
             advertisedFeatures = late.advertisedFeatures ?: fallback.advertisedFeatures,
         )
 
-    /** 等待 CarLife 时车机只显示黑帧，不能覆盖主音频失败提示或真实画面。 */
-    private fun startCarlifeWaitNotice(sender: VideoSender, message: String? = null) {
-        if (sender.onSourceIdrWritten == null) return
-        Bg.run("carlife-wait-notice") {
-            if (message == null) sleepQuietly(NOTICE_FIRST_DELAY_MS)
-            synchronized(sender) {
-                if (connectCancelled || videoSender !== sender || !sender.isRunning) return@run
-                if (message == null && phaseHint == ConnectionText.AUDIO_FAILED) return@run
-                sender.pushNotice(listOfNotNull(message))
-            }
-        }
-    }
-
     /** BT 会话交接点：拿到 0x5703/0x4301 后两条路径流程一致——绑 WiFi → AirPlay 配对 → SETUP → 推流。 */
     private fun onCarPlayEndpoint(
         incoming: Iap2SenderSession.CarPlayEndpoint,
@@ -2788,7 +2772,12 @@ object SessionController {
                         phaseHint = ConnectionText.AUDIO_FAILED
                         appendLog("CARLIFE: 主音频未就绪，暂停接管本机车联 audioRunning=${audio?.isRunning} recorded=$audioRecorded")
                         uiHintSink?.invoke(ConnectionText.AUDIO_FAILED)
-                        videoSender?.takeIf { it.isRunning }?.let { startCarlifeWaitNotice(it, ConnectionText.AUDIO_FAILED) }
+                        val sender = videoSender ?: return
+                        if (!sender.isRunning || sender.onSourceIdrWritten == null) return
+                        Bg.run("audio-failure-notice") {
+                            if (connectCancelled || videoSender !== sender || !sender.isRunning) return@run
+                            sender.pushNotice(listOf(ConnectionText.AUDIO_FAILED))
+                        }
                     }
                     when (projection.carLifeAction(target.isRunning, audioRunning, audioRecorded)) {
                         ProjectionAttempt.CarLifeAction.SKIP -> return
@@ -3326,7 +3315,6 @@ object SessionController {
                                         if (projectionCurrent() && videoSender === target && target.isRunning) {
                                             projectionEstablished = true
                                             ScreenDimmer.setSessionActive(true)
-                                            startCarlifeWaitNotice(target)
                                             if (previous != null) attachCarLife()
                                         }
                                     } && projectionCurrent()
