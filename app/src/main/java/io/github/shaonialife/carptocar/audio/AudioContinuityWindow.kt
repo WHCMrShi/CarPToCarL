@@ -15,6 +15,14 @@ internal class AudioContinuityWindow {
     private var pcmTailStarts = 0L
     private var pcmTailBytes = 0L
     private var pcmTailMaxBytes = 0
+    private var pcmTailPadded = 0L
+    private var pcmTailDiscarded = 0L
+    private var pcmPaceWait = 0L
+    private var pcmSampleAge = 0L
+    private var pcmExpired = 0L
+    private var pcmYielded = 0L
+    private var pcmBurst = 0
+    private var pcmBurstMax = 0
     private var inputGap = 0L
     private var outputGap = 0L
     private var sendTime = 0L
@@ -26,7 +34,7 @@ internal class AudioContinuityWindow {
         if (admitted) accepted++
     }
 
-    @Synchronized fun silence(firstPcmFill: Boolean = false, tailBytes: Int = 0) {
+    @Synchronized fun silence(firstPcmFill: Boolean = false, tailBytes: Int = 0, retainedBytes: Int = 0) {
         silence++
         if (!firstPcmFill) return
         pcmSilenceStarts++
@@ -34,17 +42,30 @@ internal class AudioContinuityWindow {
             pcmTailStarts++
             pcmTailBytes += tailBytes
             pcmTailMaxBytes = maxOf(pcmTailMaxBytes, tailBytes)
+            pcmTailPadded += retainedBytes
+            pcmTailDiscarded += tailBytes - retainedBytes
         }
     }
 
-    @Synchronized fun output(now: Long, duration: Long, zeroWrite: Boolean = false) {
+    @Synchronized fun pcmBlock(waitNs: Long, maxAgeNs: Long, expiredBytes: Int, yieldedBytes: Int) {
+        pcmPaceWait += waitNs
+        pcmSampleAge = maxOf(pcmSampleAge, maxAgeNs)
+        pcmExpired += expiredBytes
+        pcmYielded += yieldedBytes
+    }
+
+    @Synchronized fun output(now: Long, duration: Long, zeroWrite: Boolean = false, realPcm: Boolean = false) {
         if (started == null) started = now
         lastWriteAt = now
         if (zeroWrite) {
             udpZeroWrites++
             return
         }
-        lastOutput?.let { outputGap = maxOf(outputGap, now - it) }
+        val previous = lastOutput
+        if (previous != null) outputGap = maxOf(outputGap, now - previous)
+        // 连续成功写出且相邻间隔小于 1 ms，排除静音保活批次。
+        pcmBurst = if (!realPcm) 0 else if (previous != null && now - previous < 1_000_000L) pcmBurst + 1 else 1
+        pcmBurstMax = maxOf(pcmBurstMax, pcmBurst)
         lastOutput = now; packets++; sendTime = maxOf(sendTime, duration)
     }
 
@@ -60,9 +81,14 @@ internal class AudioContinuityWindow {
         val text = "AUDIO-DIAG: windowMs=${(now - (started ?: now)) / 1_000_000} realFeeds=$feeds admittedFeeds=$accepted rejectedFeeds=${feeds - accepted} udpPackets=$packets " +
             "inputGapMaxMs=${inputGap / 1_000_000} outputGapMaxMs=${outputGap / 1_000_000} sendMaxUs=${sendTime / 1_000} silenceSubmissions=$silence " +
             "udpZeroWrites=$udpZeroWrites pcmSilenceStarts=$pcmSilenceStarts pcmTailStarts=$pcmTailStarts " +
-            "pcmTailBytes=$pcmTailBytes pcmTailMaxBytes=$pcmTailMaxBytes"
+            "pcmTailBytes=$pcmTailBytes pcmTailMaxBytes=$pcmTailMaxBytes " +
+            "pcmTailPaddedBytes=$pcmTailPadded pcmTailDiscardedBytes=$pcmTailDiscarded " +
+            "pcmWaitMs=${pcmPaceWait / 1_000_000} pcmSampleAgeMaxMs=${pcmSampleAge / 1_000_000} " +
+            "pcmExpiredBytes=$pcmExpired pcmYieldedBytes=$pcmYielded pcmBurstMax=$pcmBurstMax"
         feeds = 0; packets = 0; silence = 0; inputGap = 0; outputGap = 0; sendTime = 0
         udpZeroWrites = 0; pcmSilenceStarts = 0; pcmTailStarts = 0; pcmTailBytes = 0; pcmTailMaxBytes = 0
+        pcmTailPadded = 0; pcmTailDiscarded = 0; pcmPaceWait = 0; pcmSampleAge = 0
+        pcmExpired = 0; pcmYielded = 0; pcmBurstMax = 0
         accepted = 0
         started = now
         return text

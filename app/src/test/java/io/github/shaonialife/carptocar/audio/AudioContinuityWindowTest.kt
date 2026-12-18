@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioContinuityWindowTest {
+    @Test fun pacedTimeSampleAgeAndShortBurstsAreSeparateFromFillAndZeroWrites() {
+        val window = AudioContinuityWindow()
+        repeat(3) { window.output(it * 300_000L, 10_000, realPcm = true) }
+        window.output(700_000, 10_000, zeroWrite = true, realPcm = true)
+        repeat(6) { window.output(800_000 + it * 5_000L, 1_000) }
+        window.pcmBlock(10_000_000L, 240_000_000L, 1408, 0)
+        window.pcmBlock(5_000_000L, 90_000_000L, 0, 2048)
+        val first = window.summary(300_000_000L)!!
+        assertTrue(first.contains("pcmWaitMs=15 pcmSampleAgeMaxMs=240"))
+        assertTrue(first.contains("pcmExpiredBytes=1408 pcmYieldedBytes=2048 pcmBurstMax=3"))
+        window.output(400_000_000L, 1_000, realPcm = true)
+        val next = window.summary(500_000_000L)!!
+        assertTrue(next.contains("pcmWaitMs=0 pcmSampleAgeMaxMs=0"))
+        assertTrue(next.contains("pcmExpiredBytes=0 pcmYieldedBytes=0 pcmBurstMax=1"))
+    }
+
     @Test fun capturesInputAndNetworkStallsWithoutLoggingEachPacket() {
         val window = AudioContinuityWindow()
         window.input(0)

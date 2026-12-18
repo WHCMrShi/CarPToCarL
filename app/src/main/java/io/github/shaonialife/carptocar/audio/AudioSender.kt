@@ -257,7 +257,7 @@ class AudioSender(
                     "通路=t$streamType/${codec.name}，目标 ${sampleRate}Hz 立体声）",
             )
             ingress = AudioIngressQueue(
-                consume = { data, rate, channels, gap -> processPcm(data, data.size, rate, channels, gap) },
+                consume = ::processPcm,
                 log = log,
                 failed = { error -> log("AUDIO-DIAG: PCM worker failed=${error.javaClass.simpleName}"); stop() },
             )
@@ -274,6 +274,8 @@ class AudioSender(
     /** 直通模式下的帧对齐累积缓冲（把任意大小的注入 PCM 切成固定帧长）。 */
     private val passthroughBuffer = java.io.ByteArrayOutputStream() // AAC 回退路径
     private val pcmFrames = PcmFrameBuffer(PACKET_BYTES)
+    private val pacer = MainPcmPacer(sampleRate)
+    private var tailAtNs = 0L
     private val pcm441To480 = Pcm441To480()
     private var resampleChannels = 0
     private val pcmPackets by lazy { PcmPacketSealer(streamKey, streamType) }
@@ -281,7 +283,9 @@ class AudioSender(
         running.get() && dispatchPcm(source, offset, PACKET_BYTES)
     }
 
-    /** 最近一次收到**真实** PCM 的时刻（uptimeMillis）；静音保活据此判断要不要补帧。 */
+    /** 与入口年龄和发送节拍使用同一单调时钟。 */
+    private fun nowMs() = System.nanoTime() / 1_000_000L
+
     @Volatile
     private var lastRealFeedAt = 0L
     private val silencePolicy = SilenceFillPolicy()
@@ -290,7 +294,7 @@ class AudioSender(
     }
     fun endIdleFill() { silencePolicy.resumed() }
     private val continuity = AudioContinuityWindow()
-    // 仅供诊断。由消费线程和保活线程在发送锁下更新，跨统计窗口保留。
+    // 由消费线程和保活线程在发送锁下更新，跨统计窗口保留。
     private var inPcmSilence = false
     @Volatile private var ingress: AudioIngressQueue? = null
 
@@ -313,7 +317,7 @@ class AudioSender(
      */
     private fun startSilenceKeepAlive() {
         if (keepAliveThread != null) return
-        lastRealFeedAt = android.os.SystemClock.uptimeMillis()
+        lastRealFeedAt = nowMs()
         val frameBytes = framePcmBytes
         val frameMillis = 1000.0 * samplesPerPacket / sampleRate
         val pcm = codec == AudioCodec.PCM
@@ -331,7 +335,7 @@ class AudioSender(
                             break
                         }
                         if (!running.get()) break
-                        val now = android.os.SystemClock.uptimeMillis()
+                        val now = nowMs()
                         if (now - lastRealFeedAt < silencePolicy.thresholdMs() || ingress?.pending() == true) {
                             nextFillAt = 0.0
                             continue
@@ -351,14 +355,14 @@ class AudioSender(
                             nextFillAt <= now &&
                             guard < maxFrames
                         ) {
-                            if (android.os.SystemClock.uptimeMillis() - lastRealFeedAt <
+                            if (nowMs() - lastRealFeedAt <
                                 silencePolicy.thresholdMs() || ingress?.pending() == true
                             ) {
                                 break // 真实 PCM 回来了，本拍不再补
                             }
                             val report = synchronized(this) {
                                 if (running.get() && ingress?.pending() != true &&
-                                    android.os.SystemClock.uptimeMillis() - lastRealFeedAt >= silencePolicy.thresholdMs()) {
+                                    nowMs() - lastRealFeedAt >= silencePolicy.thresholdMs()) {
                                     dispatchSilenceLocked(silence)
                                     continuityReportLocked()
                                 } else null
@@ -380,9 +384,19 @@ class AudioSender(
 
     private fun dispatchSilenceLocked(silence: ByteArray) {
         val pcm = codec == AudioCodec.PCM
-        continuity.silence(firstPcmFill = pcm && !inPcmSilence, tailBytes = pcmFrames.pendingBytes)
+        val first = pcm && !inPcmSilence
+        val tail = pcmFrames.pendingBytes
+        // 仅第一次真正补静音才切断旧样本。新鲜尾部占用本次补帧额度，不多发一包。
+        val keep = if (first && tail > 0 && System.nanoTime() - tailAtNs <= AudioIngressQueue.MEDIA_MAX_AGE_NS) {
+            tail - tail % (CHANNELS * 2)
+        } else 0
+        continuity.silence(first, tail, keep)
         inPcmSilence = pcm
-        dispatchPcm(silence)
+        if (first) {
+            pcm441To480.reset()
+            if (keep == 0) pcmFrames.clear()
+        }
+        dispatchPcm(if (keep > 0) pcmFrames.drainPadded(keep) else silence)
     }
 
     private fun continuityReportLocked(): String? =
@@ -418,7 +432,7 @@ class AudioSender(
         if (size <= 0 || size > srcPcm.size) return
         val admitted = ingress?.offer(srcPcm, size, if (srcRate > 0) srcRate else sampleRate, if (srcChannels == 1) 1 else 2, speech) == true
         if (admitted) {
-            lastRealFeedAt = android.os.SystemClock.uptimeMillis()
+            lastRealFeedAt = nowMs()
             silencePolicy.resumed() // Real PCM wins even if START was absent or delayed.
         }
         continuity.input(System.nanoTime(), admitted)
@@ -430,51 +444,88 @@ class AudioSender(
     private var sampledSealNs = 0L
     private var sampledSendNs = 0L
 
-    private fun processPcm(srcPcm: ByteArray, size: Int, srcRate: Int, srcChannels: Int, gap: Boolean) {
-        val waiting = System.nanoTime()
-        var acquired = waiting
-        var finished = waiting
-        var seal = 0L
-        var send = 0L
-        try {
-            val report = synchronized(this) {
-                acquired = System.nanoTime()
-                samplePacket = true; sampledSealNs = 0; sampledSendNs = 0
-                try { processPcmLocked(srcPcm, size, srcRate, srcChannels, gap) } finally {
-                    samplePacket = false
-                    seal = sampledSealNs; send = sampledSendNs
-                    finished = System.nanoTime()
-                }
-                continuityReportLocked()
+    private fun processPcm(block: AudioIngressQueue.Block, gap: Boolean) {
+        val started = System.nanoTime()
+        var lockWait: Long
+        var paceWait = 0L
+        var maxAge = 0L
+        var expired = 0
+        var yielded = 0
+        val limit = if (block.speech) AudioIngressQueue.SPEECH_MAX_AGE_NS else AudioIngressQueue.MEDIA_MAX_AGE_NS
+        val aligned = synchronized(this) {
+            if (!running.get()) return
+            val now = System.nanoTime()
+            lockWait = now - started
+            samplePacket = true; sampledSealNs = 0; sampledSendNs = 0
+            inPcmSilence = false
+            // 正常补静音阈值为 300 ms，恢复可能落在尾部已过龄但尚未补静音的空窗。
+            val staleTail = pcmFrames.pendingBytes > 0 && now - tailAtNs > AudioIngressQueue.MEDIA_MAX_AGE_NS
+            if (staleTail) expired += pcmFrames.pendingBytes
+            if (gap || staleTail || block.rate != 44_100 || block.channels != resampleChannels) pcm441To480.reset()
+            resampleChannels = block.channels
+            if (gap || staleTail) {
+                pcmFrames.clear(); passthroughBuffer.reset(); markerPending = true
             }
-            report?.let(log)
-        } finally {
-            stageWindow.record(finished, acquired - waiting, finished - acquired, seal, send, gap)?.let(log)
+            val data = alignPcm(block.data, block.data.size, block.rate, block.channels)
+            if (codec == AudioCodec.PCM) data else {
+                processAacLocked(data)
+                null
+            }
         }
+        // 仍由唯一消费线程同步借用整块。等待时 ingress.inFlight 保持为真，保活不能插队。
+        var offset = 0
+        while (aligned != null && offset < aligned.size) {
+            val waiting = System.nanoTime()
+            val delay = synchronized(this) {
+                if (!running.get()) return
+                val now = System.nanoTime()
+                lockWait += now - waiting
+                val at = pacer.sampleAt(block.at, offset)
+                val age = now - at
+                maxAge = maxOf(maxAge, age)
+                val remaining = aligned.size - offset
+                val pressure = now - block.at > limit && ingress?.evictedWhileBusy() == true
+                val skip = if (pressure) remaining else pacer.expiredBytes(age, limit, remaining)
+                if (skip > 0) {
+                    // 未封包的样本不占用序号、时间戳或 nonce。队列另行统计被淘汰的其他块。
+                    val discarded = skip + pcmFrames.pendingBytes
+                    if (pressure) yielded += discarded else expired += discarded
+                    offset += skip
+                    pcmFrames.clear()
+                    if (offset == aligned.size) pcm441To480.reset()
+                    markerPending = true
+                    return@synchronized 0L
+                }
+                val needed = PACKET_BYTES - pcmFrames.pendingBytes
+                if (remaining >= needed) {
+                    val wait = pacer.waitNs(now)
+                    if (wait > 0) return@synchronized wait
+                }
+                if (pcmFrames.pendingBytes == 0) tailAtNs = at
+                val count = minOf(remaining, needed)
+                pcmFrames.feed(aligned, offset, count, forwardPcmFrame)
+                offset += count
+                if (count == needed) pacer.attempted(System.nanoTime(), age)
+                0L
+            }
+            if (delay > 0) {
+                val before = System.nanoTime()
+                Thread.sleep(delay / 1_000_000L, (delay % 1_000_000L).toInt())
+                paceWait += System.nanoTime() - before
+            }
+        }
+        val report = synchronized(this) {
+            samplePacket = false
+            if (aligned != null) continuity.pcmBlock(paceWait, maxAge, expired, yielded)
+            continuityReportLocked()
+        }
+        val finished = System.nanoTime()
+        stageWindow.record(finished, lockWait, finished - started - lockWait - paceWait,
+            sampledSealNs, sampledSendNs, gap || expired > 0 || yielded > 0)?.let(log)
+        report?.let(log)
     }
 
-    private fun processPcmLocked(srcPcm: ByteArray, size: Int, srcRate: Int, srcChannels: Int, gap: Boolean) {
-        if (!running.get()) return
-        inPcmSilence = false
-        // Never interpolate across a dropped block or a source format change.
-        if (gap || srcRate != 44_100 || srcChannels != resampleChannels) pcm441To480.reset()
-        resampleChannels = srcChannels
-        if (gap) {
-            pcmFrames.clear(); passthroughBuffer.reset(); markerPending = true
-            // Count discontinuities in the bounded stage summary, preserving reset semantics.
-        }
-        if (codec == AudioCodec.PCM) {
-            // CarLife 合并音频已在源端混音；原生同格式直接组帧，不重采样、不复制整块输入。
-            if ((srcRate <= 0 || srcRate == sampleRate) && srcChannels != 1) {
-                pcmFrames.feed(srcPcm, size, forwardPcmFrame)
-            } else {
-                val aligned = alignPcm(srcPcm, size, srcRate, srcChannels)
-                pcmFrames.feed(aligned, aligned.size, forwardPcmFrame)
-            }
-            return
-        }
-        val resampled = alignPcm(srcPcm, size, srcRate, srcChannels)
-        // 累积到固定帧长，凑满一帧才发（PCM 通路逐包、AAC 通路逐帧）
+    private fun processAacLocked(resampled: ByteArray) {
         val frameBytes = framePcmBytes
         passthroughBuffer.write(resampled, 0, resampled.size)
         while (passthroughBuffer.size() >= frameBytes) {
@@ -763,7 +814,8 @@ class AudioSender(
             if (sampled) sampledSendNs = sentAt - sendStarted
             // Non-blocking UDP writes one whole datagram or zero. Zero drops this packet;
             // the RTP/nonce cursors above remain advanced. No retry and no link teardown.
-            continuity.output(sentAt, sentAt - sendStarted, zeroWrite = written == 0)
+            continuity.output(sentAt, sentAt - sendStarted, zeroWrite = written == 0,
+                realPcm = codec == AudioCodec.PCM && !inPcmSilence)
             if (written == 0) return true
             packetsSent++
             bytesSent += written

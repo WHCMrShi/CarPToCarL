@@ -33,7 +33,7 @@ class CarLifeMergedAudioTest {
         val completed = CountDownLatch(3)
         val received = CopyOnWriteArrayList<ByteArray>()
         val merged = List(3) { block -> ByteArray(32) { (it * 7 + block).toByte() } }
-        AudioIngressQueue(consume = { bytes, _, _, _ ->
+        AudioIngressQueue(consume = { (bytes), _ ->
             if (received.isEmpty()) { entered.countDown(); release.await(3, TimeUnit.SECONDS) }
             received.add(bytes)
             completed.countDown()

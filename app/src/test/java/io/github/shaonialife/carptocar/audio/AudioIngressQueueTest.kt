@@ -7,13 +7,46 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioIngressQueueTest {
+    @Test fun deliveryKeepsItsArrivalAndSeparatesExpiredFromEvictedBlocksAtShutdown() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val clock = AtomicLong(100)
+        val logs = mutableListOf<String>()
+        val received = mutableListOf<Pair<Long, Boolean>>()
+        val queue = AudioIngressQueue(consume = { block, gap ->
+            received += block.at to gap
+            if (received.size == 1) { entered.countDown(); release.await(3, TimeUnit.SECONDS) }
+            else done.countDown()
+        }, clock = clock::get, log = { logs.add(it) }, maxBytes = 8)
+        fun offer() = assertTrue(queue.offer(ByteArray(4), 4, 48_000, 2))
+        queue.use {
+            try {
+                offer()
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                offer()
+                offer()
+                assertFalse(queue.evictedWhileBusy())
+                clock.set(201_000_000)
+                offer()
+                assertTrue(queue.evictedWhileBusy())
+                clock.set(220_000_000)
+                release.countDown()
+                assertTrue(done.await(3, TimeUnit.SECONDS))
+            } finally { release.countDown() }
+        }
+        assertEquals(listOf(100L to false, 201_000_000L to true), received)
+        assertTrue(logs.single().contains("droppedBlocks=2"))
+        assertTrue(logs.single().contains("expiredBlocks=1 evictedBlocks=1 final=true"))
+    }
+
     @Test fun healthyLargeTtsBlocksPreserveEverySampleWithoutDiscontinuity() {
         for (size in listOf(8192, 65536)) {
         val done = CountDownLatch(1)
         val input = ByteArray(size) { (it / 2).toByte() }
         var received: ByteArray? = null
         var discontinuity = false
-        AudioIngressQueue(consume = { bytes, rate, channels, gap ->
+        AudioIngressQueue(consume = { (bytes, rate, channels), gap ->
             assertEquals(16000, rate)
             assertEquals(1, channels)
             received = bytes; discontinuity = gap; done.countDown()
@@ -31,7 +64,7 @@ class AudioIngressQueueTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val done = CountDownLatch(1)
-        AudioIngressQueue(consume = { bytes, _, _, gap ->
+        AudioIngressQueue(consume = { (bytes), gap ->
             if (bytes[0].toInt() == 1) { entered.countDown(); release.await(3, TimeUnit.SECONDS) }
             else { assertFalse(gap); done.countDown() }
         }, clock = clock::get).use { queue ->
@@ -52,7 +85,7 @@ class AudioIngressQueueTest {
         val done = CountDownLatch(1)
         val firstFinished = CountDownLatch(1)
         val values = mutableListOf<Int>()
-        AudioIngressQueue(consume = { bytes, _, _, _ ->
+        AudioIngressQueue(consume = { (bytes), _ ->
             if (bytes[0].toInt() == 1) { entered.countDown(); release.await(3, TimeUnit.SECONDS); firstFinished.countDown() }
             synchronized(values) { values += bytes[0].toInt() }
             if (bytes[0].toInt() == 2) done.countDown()
@@ -76,7 +109,7 @@ class AudioIngressQueueTest {
         val release = CountDownLatch(1)
         val done = CountDownLatch(1)
         val values = mutableListOf<Pair<Int, Boolean>>()
-        AudioIngressQueue(consume = { bytes, _, _, gap ->
+        AudioIngressQueue(consume = { (bytes), gap ->
             if (bytes[0].toInt() == 1) { entered.countDown(); release.await(3, TimeUnit.SECONDS) }
             synchronized(values) { values += bytes[0].toInt() to gap }
             if (bytes[0].toInt() == 3) done.countDown()
@@ -99,7 +132,7 @@ class AudioIngressQueueTest {
         val done = CountDownLatch(1)
         val clock = AtomicLong()
         val values = mutableListOf<Int>()
-        val queue = AudioIngressQueue(consume = { bytes, _, _, _ ->
+        val queue = AudioIngressQueue(consume = { (bytes), _ ->
             if (bytes[0].toInt() == 1) { entered.countDown(); release.await(3, TimeUnit.SECONDS) }
             synchronized(values) { values += bytes[0].toInt() }
             if (bytes[0].toInt() == 3) done.countDown()
