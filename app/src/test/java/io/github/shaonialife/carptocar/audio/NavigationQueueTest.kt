@@ -9,13 +9,34 @@ class NavigationQueueTest {
     @Test fun onlyTrimAPauseWhenAnOtherwiseTimelySignalWouldExpireWithinTheSameSegment() {
         fun decision(vararg entries: Item?, tailLimit: Boolean = false) =
             ArrayDeque(entries.toList()).navigationSilence(100L, 7L, tailLimit) { it }
-        assertEquals(NavigationSilence.TRIM, decision(Item(106, true)))
-        assertEquals(NavigationSilence.KEEP, decision(Item(107, true), tailLimit = true))
-        assertEquals(NavigationSilence.TRIM, decision(Item(108, false), Item(113, true)))
-        assertEquals(NavigationSilence.KEEP, decision(Item(99, true), Item(107, true)))
+        assertEquals(NavigationSilence.TRIM, decision(Item(100, true)))
+        assertEquals(NavigationSilence.TRIM, decision(Item(127, true)))
+        assertEquals(NavigationSilence.KEEP, decision(Item(128, true), tailLimit = true))
+        assertEquals(NavigationSilence.TRIM, decision(Item(108, false), Item(134, true)))
+        assertEquals(NavigationSilence.KEEP, decision(Item(108, false), Item(135, true)))
+        assertEquals(NavigationSilence.KEEP, decision(Item(99, true), Item(128, true)))
         assertEquals(NavigationSilence.KEEP, decision(null, Item(106, true)))
         assertEquals(NavigationSilence.END, decision(Item(100, false), null, Item(101, true), tailLimit = true))
         assertEquals(NavigationSilence.END, decision(tailLimit = true))
+    }
+
+    @Test fun fullQueueKeepsLastWordDespiteLateWakeupsWithoutExtendingTheAgeLimit() {
+        val frame = 7_333_333L
+        val maxAge = 250_000_000L
+        for (pauseMs in listOf(10, 40, 90, 140, 200)) {
+            val queue = ArrayDeque(List(34) { Item(0, false) })
+            assertNotNull(queue.evictNavigationPcm(true, -maxAge) { it })
+            queue.addLast(Item(0, true))
+            var now = pauseMs * 1_000_000L
+            while (!queue.removeFirst().hasSignal) {
+                when (queue.navigationSilence(now - maxAge, frame, false) { it }) {
+                    NavigationSilence.KEEP -> now += 16_000_000L
+                    NavigationSilence.TRIM -> Unit
+                    NavigationSilence.END -> error("signal still queued")
+                }
+            }
+            assertTrue("hold=${pauseMs}ms, signal age=$now", now <= maxAge)
+        }
     }
 
     @Test fun outputSeparatesExpiredSignalAndExcludesIdleBetweenSegmentsFromWriteGaps() {

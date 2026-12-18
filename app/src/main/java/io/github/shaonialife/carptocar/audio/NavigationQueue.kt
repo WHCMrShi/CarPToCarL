@@ -30,6 +30,9 @@ internal inline fun <T> ArrayDeque<T>.evictNavigationPcm(
 
 internal enum class NavigationSilence { KEEP, TRIM, END }
 
+// 满队列回环中，按理想节拍贴着过龄线发送仍会误丢末字。仅在可让位的静音前预留约 22 ms。
+private const val SIGNAL_MARGIN_FRAMES = 3
+
 /**
  * 当前包是全零。按正常节拍估算后续包的最早写入时刻，尚可挽救的非零包优先。
  * 仅检查当前段。没有后续语音时才应用尾部上限，不抹掉已排队的正常句间停顿。
@@ -47,7 +50,7 @@ internal inline fun <T> ArrayDeque<T>.navigationSilence(
         if (next.pcmAtNs < cutoffNs) continue
         cutoff += frameNs
         if (next.hasSignal) {
-            if (next.pcmAtNs < cutoff) return NavigationSilence.TRIM
+            if (next.pcmAtNs < cutoff + SIGNAL_MARGIN_FRAMES * frameNs) return NavigationSilence.TRIM
             pending = true
         }
     }
