@@ -15,9 +15,11 @@ does not apply to them.
   Design reference, revision 1c5e5b460dd3bb68131460f73112dc3528dac169 (GPLv3).
 
   HyperCar informed the Q4 branch's design for waiting for the system CarLife
-  service, cancelling pending launches, and limiting startup retries. The Q4
-  implementation was written independently in Kotlin. No HyperCar source code
-  or binary is included.
+  service, cancelling pending launches, and limiting startup retries. Its
+  navigation audio handling also informed how the Q4 branch prioritizes
+  nonzero PCM when queues fill and restores music during extended silence.
+  The Q4 implementation was written independently in Kotlin. No HyperCar
+  source code or binary is included.
 
   CarDeck — https://github.com/shaonialife/cardeck
   Copyright (c) 2026 lizhihua, released under the MIT License.

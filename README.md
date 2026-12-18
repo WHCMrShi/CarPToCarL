@@ -1,5 +1,7 @@
 # CarPToCarL — 让 Android 手机充当 CarPlay 发送端，把原生 CarLife 投到车机
 
+> **Q4 独立导航音频 · 2026-12-18**　借鉴 [HyperCar](https://github.com/fw867/hypercar) 的有声数据优先策略，结合奥迪 P3873 的独立导航缓冲，拥塞时优先让全零包腾出位置，持续补零时恢复音乐。已完成本机回环，实车听感待验证。详见[导航混音与验证记录](docs/q4-p3873-navigation-mixer.md)。
+
 > **Q4 分支 · 2026-12-18**　CarLife 卡片新增「自动打开手机车联」，默认开启。关闭后可在原厂车联中打开无线连接，应用会自动接入。启动和恢复策略借鉴了 [HyperCar](https://github.com/fw867/hypercar)，由本项目独立实现。详见[两种启动顺序与验证记录](docs/q4-carplay-interaction-model.md#2026-12-18-本机-carlife-启动首帧与断线恢复)。
 
 > **当前 RAW 实车实验（2026-11-09）**：默认只声明实际码流解码尺寸，不写显示视口；此前 SPLIT 保留为 `stream` 选项。已有显式 `raw/stream/car` 偏好不被覆盖，实验异常可单独回退此提交。详见 [Q4 实验记录](docs/q4-carplay-interaction-model.md#2026-11-09-raw-默认声明实验)。下方“保留 SPLIT”的合并记录描述的是切换前基线。
