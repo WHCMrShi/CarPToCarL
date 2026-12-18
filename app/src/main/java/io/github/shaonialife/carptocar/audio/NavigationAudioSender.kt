@@ -7,7 +7,7 @@ import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.DatagramChannel
-import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -24,21 +24,32 @@ internal class NavigationAudioSender(
         val channels: Int,
         val source: Any,
         val generation: Int,
-        val atNs: Long,
+        override val pcmAtNs: Long,
+        override val hasSignal: Boolean,
+        val depth: Int,
         val queueFullBefore: Int,
+        val signalDropsBefore: Int,
         val invalidBefore: Int,
-    )
+    ) : NavigationPcm
 
     private sealed interface RtpWork {
-        data class Packet(val payload: ByteArray, val pcmAtNs: Long, val startsPrompt: Boolean) : RtpWork
+        data class Packet(
+            val payload: ByteArray,
+            override val pcmAtNs: Long,
+            val startsPrompt: Boolean,
+            override val hasSignal: Boolean,
+        ) : RtpWork, NavigationPcm
         data class End(val prompt: NavigationPromptStats?) : RtpWork
     }
 
-    private val queue = ArrayBlockingQueue<Block>(8)
+    // 入队、淘汰和出队共用发送器锁。等待输入时释放锁，替换队内块不改变许可数。
+    private val queue = ArrayDeque<Block>()
+    private val available = Semaphore(0)
     private val rejected = AtomicInteger()
     private val rtpLock = Object()
     private val rtpQueue = ArrayDeque<RtpWork>()
     private var queueFull = 0
+    private var signalDrops = 0
     private var invalid = 0
     @Volatile private var closed = false
     internal val isClosed: Boolean get() = closed
@@ -71,14 +82,28 @@ internal class NavigationAudioSender(
             reject("invalid PCM block bytes=$size for ${rate}Hz ${channels}ch")
             return
         }
-        if (queue.remainingCapacity() == 0) {
-            queueFull++
+        val atNs = System.nanoTime()
+        val hasSignal = pcm.hasPcmSignal(size)
+        val full = queue.size >= MAX_INPUT_BLOCKS
+        if (full) {
+            val removed = queue.evictNavigationPcm(hasSignal, atNs - MAX_AUDIO_AGE_NS) {
+                it.takeIf { block ->
+                    block.source === source && block.generation == generation &&
+                        block.rate == rate && block.channels == channels
+                }
+            }
+            queueFull += 1 + (removed?.queueFullBefore ?: 0)
+            signalDrops += (removed?.signalDropsBefore ?: 0) + if (removed?.hasSignal ?: hasSignal) 1 else 0
+            invalid += removed?.invalidBefore ?: 0
             reject("9241 queue full")
-            return
+            if (removed == null) return
         }
         // offer is serialized. Carry preceding rejections with the block, even when RTP lags a prompt behind.
-        queue.offer(Block(pcm.copyOf(size), rate, channels, source, generation, System.nanoTime(), queueFull, invalid))
+        queue.addLast(Block(pcm.copyOf(size), rate, channels, source, generation, atNs, hasSignal,
+            queue.size + 1, queueFull, signalDrops, invalid))
+        if (!full) available.release()
         queueFull = 0
+        signalDrops = 0
         invalid = 0
         if (firstInput) {
             firstInput = false
@@ -90,8 +115,10 @@ internal class NavigationAudioSender(
     private fun takeTrailingRejections(prompt: NavigationPromptStats) {
         if (queue.isNotEmpty()) return
         prompt.inputQueueDrops += queueFull
+        prompt.inputSignalDrops += signalDrops
         prompt.invalidInput += invalid
         queueFull = 0
+        signalDrops = 0
         invalid = 0
     }
 
@@ -158,7 +185,16 @@ internal class NavigationAudioSender(
         var lastSync = 0L
         var syncSequence = 0
         var lastPacketEndNs: Long? = null
+        var silentPackets = 0
         val origin = System.nanoTime()
+
+        fun endSegment() {
+            // 空段不覆盖前一段已安排的恢复。连续补零时也必须能结束压低。
+            lastPacketEndNs?.let { ducking?.end(it) }
+            lastPacketEndNs = null
+            firstPacket = true
+            silentPackets = 0
+        }
 
         while (!closed) {
             val work = synchronized(rtpLock) {
@@ -168,28 +204,40 @@ internal class NavigationAudioSender(
             }
             when (work) {
                 is RtpWork.End -> {
-                    // Empty segments must not cancel the previous prompt's pending restore.
-                    lastPacketEndNs?.let { ducking?.end(it) }
-                    lastPacketEndNs = null
-                    firstPacket = true
+                    endSegment()
                     if (work.prompt != null) {
                         log(work.prompt.summary(output))
                         output = NavigationPromptOutput()
                     }
                 }
                 is RtpWork.Packet -> {
-                    firstPacket = firstPacket || work.startsPrompt
-                    val now = System.nanoTime()
-                    val wait = deadline - now
-                    val expiresBeforeSend = !firstPacket && deadline - work.pcmAtNs > MAX_AUDIO_AGE_NS
-                    if (!firstPacket && wait > 0 && !expiresBeforeSend) {
+                    if (work.startsPrompt) endSegment()
+                    if (!work.hasSignal) {
+                        // 重采样之后再判数字静音。没有写出过非零样本时，不发前导零包或请求压低。
+                        val action = if (lastPacketEndNs == null) NavigationSilence.TRIM else synchronized(rtpLock) {
+                            rtpQueue.navigationSilence(maxOf(System.nanoTime(), deadline) - MAX_AUDIO_AGE_NS, FRAME_NS,
+                                silentPackets >= MAX_SILENT_TAIL) {
+                                (it as? RtpWork.Packet)?.takeUnless { packet -> packet.startsPrompt }
+                            }
+                        }
+                        if (action != NavigationSilence.KEEP) {
+                            if (action == NavigationSilence.END) endSegment()
+                            output.skippedSilence++
+                            continue
+                        }
+                        silentPackets++
+                    }
+                    // 首包需要新标记，但换源时仍须等上一包的时间槽结束。
+                    val wait = deadline - System.nanoTime()
+                    val expiresBeforeSend = packetCount > 0 && deadline - work.pcmAtNs > MAX_AUDIO_AGE_NS
+                    if (packetCount > 0 && wait > 0 && !expiresBeforeSend) {
                         TimeUnit.NANOSECONDS.sleep(wait)
                     }
                     if (closed) return
                     val sentAt = System.nanoTime()
                     val pcmAge = sentAt - work.pcmAtNs
                     if (expiresBeforeSend || pcmAge > MAX_AUDIO_AGE_NS) {
-                        output.rtpAgeDrops++
+                        output.expired(work.hasSignal)
                         if (!firstPacket) sampleTime += FRAME_SAMPLES
                         continue
                     }
@@ -212,8 +260,9 @@ internal class NavigationAudioSender(
                     val wire = sealer.seal(work.payload, 0, packetCount.toInt(), sampleTime, packetCount + 1, output.markerPending)
                     val written = data.write(ByteBuffer.wrap(wire))
                     val completedNs = System.nanoTime()
-                    output.write(written, completedNs)
+                    output.write(written, completedNs, work.hasSignal)
                     if (written > 0) {
+                        if (work.hasSignal) silentPackets = 0
                         if (lastPacketEndNs == null) {
                             ducking?.begin()
                             val ageUs = (completedNs - work.pcmAtNs) / 1_000
@@ -223,7 +272,8 @@ internal class NavigationAudioSender(
                     }
                     packetCount++
                     sampleTime += FRAME_SAMPLES
-                    deadline = maxOf(deadline + FRAME_NS, sentAt)
+                    // 调度停顿超过一包时从当前时刻重新计时，避免恢复后立即连发两包。
+                    deadline = if (sentAt - deadline >= FRAME_NS) sentAt + FRAME_NS else deadline + FRAME_NS
                     firstPacket = false
                 }
             }
@@ -247,45 +297,78 @@ internal class NavigationAudioSender(
         var nextId = 1L
         var current: NavigationPromptStats? = null
         var startsPrompt = true
+        var canFlushTail = false
         var loggedRate = 0
         var loggedChannels = 0
 
         fun queuePacket(prompt: NavigationPromptStats) {
             if (prompt.packetized++ == 0) prompt.firstPacketNs = System.nanoTime()
+            val hasSignal = frame.array().hasPcmSignal()
+            if (startsPrompt && !hasSignal) {
+                // 首包标记留给首个非零包。已组成过完整帧，后续不足一包的尾音仍可在自然结束时补齐。
+                prompt.leadingSilence++
+                canFlushTail = true
+                frame.clear()
+                return
+            }
             val accepted = synchronized(rtpLock) {
                 if (closed) return
-                if (rtpQueue.size >= MAX_PENDING_RTP) false else {
-                    rtpQueue.addLast(RtpWork.Packet(frame.array().copyOf(), frameAtNs, startsPrompt))
-                    rtpLock.notify()
-                    true
+                if (rtpQueue.size >= MAX_PENDING_RTP) {
+                    val removed = if (startsPrompt) null else {
+                        rtpQueue.evictNavigationPcm(hasSignal, System.nanoTime() - MAX_AUDIO_AGE_NS) {
+                            (it as? RtpWork.Packet)?.takeUnless { packet -> packet.startsPrompt }
+                        } as? RtpWork.Packet
+                    }
+                    prompt.rtpQueueDrops++
+                    if (removed?.hasSignal ?: hasSignal) prompt.rtpSignalDrops++
+                    if (removed == null) return@synchronized false
                 }
+                rtpQueue.addLast(RtpWork.Packet(frame.array().copyOf(), frameAtNs, startsPrompt, hasSignal))
+                prompt.rtpQueuePeak = maxOf(prompt.rtpQueuePeak, rtpQueue.size)
+                rtpLock.notify()
+                true
             }
             frame.clear()
-            if (accepted) startsPrompt = false
-            else prompt.rtpQueueDrops++
+            if (accepted) {
+                startsPrompt = false
+                canFlushTail = true
+            }
         }
 
         fun endPrompt(prompt: NavigationPromptStats?) {
             val coalesced = synchronized(rtpLock) {
                 if (closed) return
-                if (rtpQueue.lastOrNull() is RtpWork.End) true else {
+                val last = rtpQueue.lastOrNull()
+                if (last is RtpWork.End && last.prompt == null && prompt != null) {
+                    // 换代后只有前导静音，沿用前一段的写入统计并在同一个位置结算。
+                    rtpQueue[rtpQueue.lastIndex] = RtpWork.End(prompt)
+                    false
+                } else if (last is RtpWork.End) true else {
                     rtpQueue.addLast(RtpWork.End(prompt))
                     rtpLock.notify()
                     false
                 }
             }
             startsPrompt = true
+            canFlushTail = false
             // Adjacent Ends share the original slot. No packet from this prompt entered the RTP queue.
             if (coalesced && prompt != null) log(prompt.summary(NavigationPromptOutput()))
         }
 
         while (!closed) {
             val prior = previous
-            val block = if (current == null) queue.take() else queue.poll(60, TimeUnit.MILLISECONDS)
+            val ready = if (current == null) {
+                available.acquire()
+                true
+            } else available.tryAcquire(IDLE_MS, TimeUnit.MILLISECONDS)
+            val block = if (ready) synchronized(this) {
+                if (closed) return
+                queue.removeFirst()
+            } else null
             if (block == null) {
                 val prompt = current ?: continue
                 takeTrailingRejections(prompt)
-                if (!startsPrompt && frame.position() > 0) {
+                if (canFlushTail && frame.position() > 0) {
                     // Natural idle only. Keep the original PCM age and never replay bytes from the prior packet.
                     frame.array().fill(0, frame.position())
                     queuePacket(prompt)
@@ -301,12 +384,15 @@ internal class NavigationAudioSender(
                 continue
             }
             val readNs = System.nanoTime()
-            val prompt = current ?: NavigationPromptStats(nextId++, block.atNs, readNs).also { current = it }
+            val prompt = current ?: NavigationPromptStats(nextId++, block.pcmAtNs, readNs).also { current = it }
             prompt.inputBlocks++
+            prompt.inputQueuePeak = maxOf(prompt.inputQueuePeak, block.depth)
             prompt.inputQueueDrops += block.queueFullBefore
+            prompt.inputSignalDrops += block.signalDropsBefore
             prompt.invalidInput += block.invalidBefore
-            if (readNs - block.atNs > MAX_AUDIO_AGE_NS) {
+            if (readNs - block.pcmAtNs > MAX_AUDIO_AGE_NS) {
                 prompt.staleBlocks++
+                if (block.hasSignal) prompt.staleSignalBlocks++
                 prompt.tailSamples += frame.position() / 2
                 frame.clear()
                 resampler.reset()
@@ -326,12 +412,14 @@ internal class NavigationAudioSender(
                 prompt.tailSamples += frame.position() / 2
                 frame.clear()
                 resampler.reset()
-                startsPrompt = true
+                // 新来源即使一直补零，也不能继续压低上一段的音乐。
+                if (!startsPrompt) endPrompt(null)
+                canFlushTail = false
             }
             previous = block
             val pcm = ByteBuffer.wrap(block.pcm).order(ByteOrder.LITTLE_ENDIAN)
             fun write(sample: Short) {
-                if (frame.position() == 0) frameAtNs = block.atNs
+                if (frame.position() == 0) frameAtNs = block.pcmAtNs
                 frame.putShort(sample)
                 if (!frame.hasRemaining()) queuePacket(prompt)
             }
@@ -373,6 +461,9 @@ internal class NavigationAudioSender(
         private const val PACKET_BYTES = FRAME_SAMPLES * 2
         private const val FRAME_NS = FRAME_SAMPLES * 1_000_000_000L / SAMPLE_RATE
         private const val MAX_AUDIO_AGE_NS = 250_000_000L
+        private const val IDLE_MS = 60L
+        private const val MAX_SILENT_TAIL = (IDLE_MS * 1_000_000L / FRAME_NS).toInt()
+        private const val MAX_INPUT_BLOCKS = 8
         private const val MAX_PENDING_RTP = (MAX_AUDIO_AGE_NS / FRAME_NS).toInt()
     }
 }
