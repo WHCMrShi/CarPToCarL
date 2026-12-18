@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.carlife.CarLifeLaunchGate.Attempt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -7,37 +8,144 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarLifeLauncherTest {
-    @Test
-    fun unavailableLocalEngineOpensOnlyOnceDuringRetries() {
-        val gate = CarLifeLaunchGate { true }
-        assertTrue(gate.shouldQueue(controlConnected = false))
-        assertFalse(gate.shouldQueue(controlConnected = false))
-        assertTrue(gate.takeQueued())
-        assertFalse(gate.takeQueued())
-        assertFalse(gate.shouldQueue(controlConnected = false))
+    private val gate = CarLifeLaunchGate { true }
+
+    private fun CarLifeLaunchGate.refused(ready: Boolean = true) =
+        shouldQueue(refused = true, foregroundUnlocked = ready)
+
+    private fun CarLifeLaunchGate.launch(ready: Boolean = true) {
+        assertTrue(refused(ready))
+        assertEquals(Attempt.FIRST, takeQueued(ready))
     }
 
     @Test
-    fun realControlConnectionSuppressesEvenAnAlreadyQueuedLaunch() {
-        for (alreadyQueued in listOf(false, true)) {
-            val gate = CarLifeLaunchGate { true }
-            if (alreadyQueued) assertTrue(gate.shouldQueue(controlConnected = false))
-            assertFalse(gate.shouldQueue(controlConnected = true))
-            assertFalse(gate.takeQueued())
-            assertFalse(gate.shouldQueue(controlConnected = false))
+    fun passiveModeAlsoBlocksQueuedAndManualMediaLaunches() {
+        var enabled = false
+        val auto = CarLifeLaunchGate { enabled }
+        repeat(12) { assertFalse(auto.refused()) }
+        enabled = true
+        assertTrue(auto.refused())
+        enabled = false
+        assertNull(auto.takeQueued(true))
+        auto.connected()
+        val manual = auto.forManualReconnect()
+        repeat(12) { assertFalse(manual.refused()) }
+        enabled = true
+        manual.launch()
+    }
+
+    @Test
+    fun retryRequiresVisibleInteractiveAndUnlockedTogetherInEitherOrder() {
+        for (resumeFirst in listOf(false, true)) {
+            val auto = CarLifeLaunchGate { true }
+            auto.launch(ready = false)
+            val partial = CarLifeLauncher.Presence(visible = resumeFirst, locked = resumeFirst, interactive = true)
+            repeat(40) { assertFalse(auto.refused(partial.foregroundUnlocked)) }
+            assertFalse(auto.refused(CarLifeLauncher.Presence(true, false, false).foregroundUnlocked))
+            val ready = CarLifeLauncher.Presence(true, false, true)
+            assertTrue(auto.refused(ready.foregroundUnlocked))
+            assertEquals(Attempt.RETRY, auto.takeQueued(ready.foregroundUnlocked))
+        }
+    }
+
+    @Test
+    fun countOnlyConsecutiveRefusalsAfterDispatchAndNeverRetryTwice() {
+        assertTrue(gate.refused())
+        repeat(10) { assertFalse(gate.refused()) }
+        assertEquals(Attempt.FIRST, gate.takeQueued(true))
+        assertNull(gate.takeQueued(true))
+        repeat(7) { assertFalse(gate.refused()) }
+        assertFalse(gate.shouldQueue(refused = false, foregroundUnlocked = true))
+        repeat(7) { assertFalse(gate.refused()) }
+        assertTrue(gate.refused())
+        assertFalse(gate.refused())
+        assertEquals(Attempt.RETRY, gate.takeQueued(true))
+        repeat(30) { assertFalse(gate.refused()) }
+    }
+
+    @Test
+    fun lockedStartupWaitsForForegroundAndUnlockAndRechecksBeforeDispatch() {
+        gate.launch(ready = false)
+        repeat(40) { assertFalse(gate.refused(ready = false)) }
+        assertTrue(gate.refused())
+        assertNull(gate.takeQueued(foregroundUnlocked = false))
+        assertTrue(gate.refused())
+        assertEquals(Attempt.RETRY, gate.takeQueued(true))
+    }
+
+    @Test
+    fun losingScreenOrRefusalEvidenceWhileQueuedDoesNotSpendTheAttempt() {
+        assertTrue(gate.refused())
+        gate.withdrawQueued()
+        assertNull(gate.takeQueued(true))
+        gate.launch()
+        repeat(7) { assertFalse(gate.refused()) }
+        assertTrue(gate.refused())
+        assertFalse(gate.shouldQueue(refused = false, foregroundUnlocked = true))
+        assertNull(gate.takeQueued(true))
+        repeat(7) { assertFalse(gate.refused()) }
+        assertTrue(gate.refused())
+        gate.withdrawQueued()
+        assertTrue(gate.refused())
+        assertEquals(Attempt.RETRY, gate.takeQueued(true))
+    }
+
+    @Test
+    fun controlConnectionDuringFinalScreenCheckCancelsDispatch() {
+        var checking = false
+        lateinit var auto: CarLifeLaunchGate
+        auto = CarLifeLaunchGate {
+            if (checking) auto.connected()
+            true
+        }
+        assertTrue(auto.refused())
+        checking = true
+        assertNull(auto.takeQueued(true))
+        repeat(10) { assertFalse(auto.refused()) }
+    }
+
+    @Test
+    fun realControlConnectionSuppressesInitialAndQueuedLaunchesEvenBeforeHandshake() {
+        for (phase in 0..2) {
+            val owner = CarLifeLaunchGate { true }
+            if (phase == 1) assertTrue(owner.refused())
+            if (phase == 2) {
+                owner.launch()
+                repeat(7) { assertFalse(owner.refused()) }
+                assertTrue(owner.refused())
+            }
+            owner.connected()
+            assertNull(owner.takeQueued(true))
+            repeat(10) { assertFalse(owner.refused()) }
         }
     }
 
     @Test
     fun retiredProjectionCannotOpenTheEngineAfterRebuild() {
         val old = io.github.shaonialife.carptocar.util.ConnectionResources()
-        val gate = CarLifeLaunchGate { !old.isClosed }
-        assertTrue(gate.shouldQueue(controlConnected = false))
+        val previous = CarLifeLaunchGate { !old.isClosed }
+        assertTrue(previous.refused())
         old.close()
-        val rebuilt = CarLifeLaunchGate { true }
-        assertTrue(rebuilt.shouldQueue(controlConnected = false))
-        assertFalse(gate.takeQueued())
-        assertTrue(rebuilt.takeQueued())
+        assertNull(previous.takeQueued(true))
+        assertFalse(previous.refused())
+        gate.launch()
+    }
+
+    @Test
+    fun missingEntryEndsAutomaticRequests() {
+        gate.launch()
+        gate.close()
+        repeat(10) { assertFalse(gate.refused()) }
+    }
+
+    @Test
+    fun mediaReconnectAllowsOneNewRequestWithoutRestoringAutomaticRetry() {
+        assertTrue(gate.refused())
+        val manual = gate.forManualReconnect()
+        assertTrue(manual.refused())
+        assertNull(gate.takeQueued(true))
+        assertEquals(Attempt.FIRST, manual.takeQueued(true))
+        repeat(10) { assertFalse(manual.refused()) }
     }
 
     @Test

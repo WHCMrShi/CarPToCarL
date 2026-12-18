@@ -212,6 +212,24 @@
                                         android:textColor="@color/m3_on_var"
                                         android:textSize="14sp" />
                                 </LinearLayout>
+                                <androidx.appcompat.widget.SwitchCompat
+                                    android:id="@+id/switchCarLifeAutoOpen"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:minHeight="48dp"
+                                    android:text="@string/carlife_auto_open"
+                                    android:textColor="@color/m3_on_surface"
+                                    android:textSize="16sp"
+                                    android:thumb="@drawable/sw_thumb"
+                                    app:switchMinWidth="48dp"
+                                    app:switchPadding="16dp"
+                                    app:track="@drawable/sw_track" />
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/carlife_auto_open_hint"
+                                    android:textColor="@color/m3_on_var"
+                                    android:textSize="13sp" />
                             </LinearLayout>
                         </LinearLayout>
                         <LinearLayout

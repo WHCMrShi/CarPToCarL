@@ -30,6 +30,7 @@ import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.carlife.CarLifeLauncher
 import io.github.shaonialife.carptocar.carlife.CarLifeHuClient
 import io.github.shaonialife.carptocar.carlife.MediaQualityPrompt
 import io.github.shaonialife.carptocar.input.CarInputClient
@@ -463,6 +464,14 @@ class MainActivity : AppCompatActivity() {
         carLifeVideo = findViewById(R.id.carLifeVideo)
         carLifeMedia = findViewById(R.id.carLifeMedia)
         carLifeNavigation = findViewById(R.id.carLifeNavigation)
+        findViewById<SwitchCompat>(R.id.switchCarLifeAutoOpen).apply {
+            val settings = getSharedPreferences("settings", Context.MODE_PRIVATE)
+            isChecked = settings.getBoolean(CarLifeLauncher.AUTO_OPEN, true)
+            setOnCheckedChangeListener { _, enabled ->
+                settings.edit().putBoolean(CarLifeLauncher.AUTO_OPEN, enabled).apply()
+                log("CARLIFE: autoOpen=$enabled")
+            }
+        }
         ctaButton = findViewById(R.id.ctaButton)
         ctaTexture = ConnectionButtonTexture(ctaButton)
         ctaIcon = findViewById(R.id.ctaIcon)
@@ -819,7 +828,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateCarLifeCard() {
         val output = CarLifeHijack.outputStatus()
-        carLifeStatus.setText(if (output == null) R.string.carlife_not_attached else R.string.carlife_attached)
+        carLifeStatus.setText(when (CarLifeHijack.phase) {
+            CarLifeHijack.Phase.IDLE -> R.string.carlife_not_attached
+            CarLifeHijack.Phase.WAITING -> R.string.carlife_waiting
+            CarLifeHijack.Phase.NEGOTIATING -> R.string.carlife_negotiating
+            CarLifeHijack.Phase.WAITING_VIDEO -> R.string.carlife_waiting_video
+            CarLifeHijack.Phase.STREAMING -> R.string.carlife_attached
+        })
         val video = output?.videoSize?.let { (width, height) ->
             getString(R.string.carlife_resolution, width, height)
         }

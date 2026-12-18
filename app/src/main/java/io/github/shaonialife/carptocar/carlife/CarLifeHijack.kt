@@ -153,7 +153,6 @@ object CarLifeHijack {
     @Volatile
     private var sender: VideoSender? = null
     private val projectionOwner = ProjectionOwner<VideoSender>()
-    private val zeroFrameRecovery = ZeroFrameRecoveryBudget()
 
     /** 当前合并音频输出；生命周期线程更新，数据线程读取。 */
     @Volatile
@@ -290,16 +289,23 @@ object CarLifeHijack {
         gop.clear()
         waitingForPicture = null
         sender?.resetSourceQueue()
+        hasDeliveredVideo = false
+        stallSince = 0L
     }
 
+    internal enum class Phase { IDLE, WAITING, NEGOTIATING, WAITING_VIDEO, STREAMING }
+    @Volatile private var negotiating = false
+    /** 仅描述手机侧进度。首次本地写出另计，车机解码仍需实车确认。 */
+    internal val phase: Phase
+        get() = when {
+            !running.get() -> Phase.IDLE
+            negotiating -> Phase.NEGOTIATING
+            client?.isRunning != true -> Phase.WAITING
+            activeSourceIdentity?.hasPicture != true -> Phase.WAITING_VIDEO
+            else -> Phase.STREAMING
+        }
 
-    /** 当前接管已收到过至少一帧。 */
-    @Volatile
-    var hasVideo: Boolean = false
-        private set
-
-    /** 已劫持并收到流。 */
-    val isStreaming: Boolean get() = running.get() && client?.isRunning == true && hasVideo
+    val isStreaming: Boolean get() = phase == Phase.STREAMING
 
     internal fun bluetoothHandoffSource(owner: VideoSender): (() -> Boolean)? {
         val hu = client ?: return null
@@ -330,16 +336,7 @@ object CarLifeHijack {
         return mediaPrompt.answer(shown, mediaQualityOffer(muted = false), reconnect)
     }
 
-    /**
-     * 最近 10s 内源侧**真的出过视频帧**。判定一律以真实视频流为准（用户明确要求）：
-     * [hasVideo] 一旦置位只会在断开/重启路径复位，源中途停摆（来电、引擎不出帧）时
-     * 它仍挂着 true，会误导「未劫持/已劫持」的判断；本属性带新鲜度，不会。
-     */
-    val sourceActive: Boolean
-        get() = lastSourceFrameAt > 0 &&
-            android.os.SystemClock.uptimeMillis() - lastSourceFrameAt < 10_000
-
-    /** 已成功写进车机通道的帧数（区分「握手成功」与「车机真在收画面」）。 */
+    /** 本地写入视频通道的帧数。 */
     @Volatile
     var framesDelivered: Long = 0
         private set
@@ -354,10 +351,6 @@ object CarLifeHijack {
     private var deliverWindowFrames = 0
     private var deliverWindowBytes = 0
     private val receivedPictures = ReceivedPictures()
-
-    /** 最近一次收到 CarLife 视频帧的时刻（uptimeMillis）；0 = 本轮还没收到过。 */
-    @Volatile
-    private var lastSourceFrameAt = 0L
 
     /** 本次停摆的起点（0 = 当前没在停摆）。用于「只记一次 + 恢复时报时长」。 */
     @Volatile
@@ -428,7 +421,6 @@ object CarLifeHijack {
         onStopped: () -> Unit,
         log: (String) -> Unit,
     ) {
-        zeroFrameRecovery.reset()
         running.set(true)
         val scope = ConnectionResources()
         warmScope = scope
@@ -438,9 +430,6 @@ object CarLifeHijack {
         val app = context.applicationContext
         val (canvasWidth, canvasHeight) = Q4HeadUnit.canvas
         log("CARLIFE: Q4 固定申请画布 $canvasWidth×$canvasHeight（含重连）")
-        hasVideo = false
-        lastSourceFrameAt = 0L
-        stallSince = 0L
         requestedFps = context
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getInt(KEY_FPS, DEFAULT_FPS)
@@ -532,7 +521,9 @@ object CarLifeHijack {
                 latestPictureAgeMs = pictureAgeMs,
                 gopAgeMs = gopAgeMs,
             ) && videoSender.enqueueSourceGop(gop.frames, pictureAgeMs) { size ->
-                if (sender === videoSender && running.get()) noteDelivered(size)
+                if (sender === videoSender && running.get() && activeSourceIdentity === attachIdentity && attachIdentity?.hasPicture == true) {
+                    noteDelivered(size)
+                }
             }
             gop.clear()
             // 首次接管由下方 HU 采用后的 onSourceRestart 登记交接；锁内不等待提示图写入。
@@ -598,6 +589,7 @@ object CarLifeHijack {
         projection = null
         detach(null)
         synchronized(touchLock) { running.set(false) }
+        negotiating = false
         warmScope.close()
         artworkRepository = null
         mediaArtworkEncodingCache = null
@@ -608,17 +600,11 @@ object CarLifeHijack {
         io.github.shaonialife.carptocar.media.NavigationNowPlaying.clear()
         client?.stop()
         client = null
+        activeSourceIdentity?.retire()
         activeSourceIdentity = null
         audioSink?.stop()
         audioSink = null
         logSink = null
-        hasVideo = false
-        hasDeliveredVideo = false
-        lastSourceFrameAt = 0L
-        stallSince = 0L
-        synchronized(gopLock) {
-            gop.clear()
-        }
     }
 
     // ---- 后台主循环 ----
@@ -626,19 +612,21 @@ object CarLifeHijack {
     @Volatile private var warmScope = ConnectionResources()
 
     private fun workerLoop(scope: ConnectionResources, app: Context, prompt: MediaQualityPrompt, current: () -> Boolean) {
-        var announcedWait = false
+        val settings = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val zeroFrameRecovery = ZeroFrameRecoveryBudget()
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        var dial = 0
         var failedHandshakes = 0
         fun live() = !scope.isClosed && running.get() && current()
-        var launchGate = CarLifeLaunchGate(::live)
+        fun usableScreen() = sender?.let { it.isRunning && projectionOwner.isCurrent(it) } == true
+        fun autoOpen() = settings.getBoolean(CarLifeLauncher.AUTO_OPEN, true)
+        var launchGate = CarLifeLaunchGate { live() && usableScreen() && autoOpen() }
         while (live()) {
-            // A successful control connection is the real session, never a throwaway probe.
-            if (!announcedWait) {
-                announcedWait = true
-                logSink?.invoke("CARLIFE: 等待本机车联引擎监听 7240")
-            }
+            val attempt = ++dial
+            val gate = launchGate
             val sink: CarLifeAudioSink
             val mediaState = CarLifeNowPlayingState()
-            val sourceIdentity = CarLifeSourceEvidence { android.os.SystemClock.uptimeMillis() }
+            val sourceIdentity = CarLifeSourceEvidence({ android.os.SystemClock.uptimeMillis() }, zeroFrameRecovery)
             synchronized(this) {
                 if (!live()) return
                 sink = CarLifeAudioSink(logSink ?: {})
@@ -654,19 +642,20 @@ object CarLifeHijack {
                 log = { line -> logSink?.invoke(line) },
                 onVideoFrame = { data, kind, ts ->
                     if (!scope.isClosed && activeSourceIdentity === sourceIdentity) {
-                        zeroFrameRecovery.reset()
                         onFrame(data, kind, ts, sourceIdentity)
                     }
                 },
                 onVideoReaderEnded = {
                     synchronized(gopLock) {
                         if (!scope.isClosed && activeSourceIdentity === sourceIdentity) {
+                            sourceIdentity.readerEnded()
                             resetVideoInputLocked()
                         }
                     }
                 },
                 requestZeroFrameRecovery = { idle, hasFrame, retries ->
-                    !scope.isClosed && running.get() && zeroFrameRecovery.acquire(idle, hasFrame, retries, sender != null)
+                    live() && activeSourceIdentity === sourceIdentity &&
+                        zeroFrameRecovery.acquire(idle, hasFrame, retries, usableScreen())
                 },
                 onVideoParams = { w, h, f -> if (!scope.isClosed) logSink?.invoke("CARLIFE: 手机编码参数 ${w}x$h@$f") },
                 // SPS 是码流的真相：确认后立刻告诉上层（界面显示、落盘快照都跟着它）。
@@ -674,11 +663,11 @@ object CarLifeHijack {
                     val (width, height) = Q4HeadUnit.canvas
                     if (!scope.isClosed) logSink?.invoke("DISPLAY: 实际码流 ${w}×$h，Q4 画布 ${width}×$height")
                 },
-                onAudioFormat = { rate, channels -> if (!scope.isClosed) sink.configure(rate, channels) },
-                onAudioPcm = { pcm, size -> if (!scope.isClosed) routeAudio(sink, pcm, size) },
+                onAudioFormat = { rate, channels -> if (!scope.isClosed && audioSink === sink) sink.configure(rate, channels) },
+                onAudioPcm = { pcm, size -> if (!scope.isClosed && audioSink === sink) routeAudio(sink, pcm, size) },
                 // 9241 独立语音只进 101。媒体 PCM 仍由上面的 onAudioPcm 处理。
                 onTtsPcm = { pcm, size, rate, channels, bits, generation, type ->
-                    if (!scope.isClosed) {
+                    if (!scope.isClosed && audioSink === sink) {
                         SessionController.routeQ4NavigationAudio(
                             pcm, size, rate, channels, bits, sourceIdentity, generation, type,
                         )
@@ -715,7 +704,19 @@ object CarLifeHijack {
             val cleanup = AutoCloseable { hu.stop() }
             val connected = try {
                 scope.own(cleanup) &&
-                    hu.start(quietWhenUnavailable = true, connectionAttempts = failedHandshakes + 1, keepStarting = ::live)
+                    hu.start(
+                        quietWhenUnavailable = true,
+                        connectionAttempts = failedHandshakes + 1,
+                        onControlConnected = {
+                            // 先撤单，不等接管锁。主线程即使正复核屏幕和设置，也不能再提交。
+                            gate.connected()
+                            synchronized(this) {
+                                if (live()) negotiating = true
+                            }
+                            if (live()) logSink?.invoke("CARLIFE-DIAG: connected dial=$attempt elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                        },
+                        keepStarting = ::live,
+                    )
             } catch (error: Exception) {
                 hu.stop()
                 if (error is InterruptedException) Thread.currentThread().interrupt()
@@ -728,16 +729,17 @@ object CarLifeHijack {
                 failedHandshakes++
             }
             var attachedScreen: VideoSender? = null
+            val presence = if (!hu.controlConnected && live()) CarLifeLauncher.presence(app) else null
             val adopted = synchronized(this) {
                 if (!live()) return@synchronized false
-                // 用本次真实的 7240 连接结果决定，其他通道或协议握手失败不重新打开车联。
-                val gate = launchGate
-                if (gate.shouldQueue(hu.controlConnected)) {
-                    app.mainExecutor.execute {
-                        synchronized(this) {
-                            if (gate.takeQueued()) CarLifeLauncher.open(app, SessionController::appendLog)
-                        }
+                negotiating = false
+                if (presence != null) {
+                    val queued = gate.shouldQueue(hu.controlRefused, presence.foregroundUnlocked)
+                    if (queued || attempt == 1 || attempt % 10 == 0) {
+                        logSink?.invoke("CARLIFE-DIAG: waiting port=7240 dial=$attempt refused=${hu.controlRefused} " +
+                            "autoOpen=${autoOpen()} queued=$queued $presence")
                     }
+                    if (queued) queueLaunch(app, gate, sender)
                 }
                 if (!connected || !hu.isRunning) false
                 else {
@@ -748,15 +750,14 @@ object CarLifeHijack {
                 }
             }
             if (adopted) {
-                announcedWait = false
                 attachedScreen?.let { target ->
                     val received = frameSeq
                     val delivered = framesDelivered
                     target.onSourceRestart("CarLife 会话重建（引擎重连）")
                     startFirstFrameWatchdog(scope, target, hu, 4_000L, received, delivered)
                 }
+                if (live()) logSink?.invoke("CARLIFE: 版本协商完成，等待本机 CarLife 首帧")
                 hu.startVideoReaders()
-                logSink?.invoke("CARLIFE: 已接管本机 CarLife 码流")
             } else if (!scope.isClosed && hu.controlConnected) {
                 logSink?.invoke("CARLIFE: 握手失败，1500ms 后重试（确认 CarLife 停在「正在连接」）")
             }
@@ -777,18 +778,28 @@ object CarLifeHijack {
                 }
                 if (client === hu) {
                     if (prompt.takeReconnect(sourceIdentity)) {
-                        // 复用首次连接逻辑。引擎仍监听时直接接管，否则仅拉起一次。
-                        launchGate = CarLifeLaunchGate(::live)
+                        launchGate = gate.forManualReconnect()
                         logSink?.invoke("CARLIFE: 已修改媒体输出设置，仅重连本机 CarLife")
                     }
                     client = null
                     activeSourceIdentity = null
                 }
                 if (audioSink === sink) audioSink = null
-                hasVideo = false
-                hasDeliveredVideo = false
             }
             if (live()) sleep(1500)
+        }
+    }
+
+    private fun queueLaunch(app: Context, gate: CarLifeLaunchGate, screen: VideoSender?) {
+        app.mainExecutor.execute {
+            val presence = CarLifeLauncher.presence(app)
+            synchronized(this) {
+                if (screen !== sender) gate.withdrawQueued()
+                val attempt = gate.takeQueued(presence.foregroundUnlocked) ?: return@synchronized
+                val result = CarLifeLauncher.open(app, SessionController::appendLog)
+                if (result == CarLifeLauncher.Result.MISSING) gate.close()
+                logSink?.invoke("CARLIFE-DIAG: launch=$attempt result=$result refusals=${gate.refusals} $presence")
+            }
         }
     }
 
@@ -828,7 +839,8 @@ object CarLifeHijack {
                 try { Thread.sleep(STALL_POLL_MILLIS) } catch (_: InterruptedException) { return@start }
                 if (!running.get() || scope.isClosed) return@start
                 if (client == null) continue
-                if (sender == null || !hasVideo) continue
+                if (sender == null || !isStreaming) continue
+                val lastSourceFrameAt = activeSourceIdentity?.lastFrameAt ?: continue
                 val now = android.os.SystemClock.uptimeMillis()
                 val age = io.github.shaonialife.carptocar.video.StallJudge.frameAgeMs(lastSourceFrameAt, now)
                 if (age < STALL_LOG_MILLIS) continue
@@ -848,23 +860,18 @@ object CarLifeHijack {
         sourceIdentity: CarLifeSourceEvidence,
     ) {
         val keyFrame = kind == CarLifeHuClient.FrameKind.IDR
-        // 停摆检测的打卡点（来电时引擎会整段不出帧，只能靠这里判断「是源没画面」还是链路断）
-        val now = android.os.SystemClock.uptimeMillis()
-        lastSourceFrameAt = now
-        sourceIdentity.frame(data.size, now)
-        if (data.isNotEmpty() && activeSourceIdentity === sourceIdentity) frameSeq++
-        val stalledSince = stallSince
-        if (stalledSince > 0) {
-            stallSince = 0
-            logSink?.invoke("CARLIFE: 画面源恢复（停摆 ${(now - stalledSince) / 1000} 秒）")
-        }
-        if (!hasVideo && data.isNotEmpty()) {
-            hasVideo = true
-            logSink?.invoke("CARLIFE: ✓ 收到 CarLife 视频数据（${data.size}B，kind=$kind）")
-        }
-        if (kind == CarLifeHuClient.FrameKind.METADATA) return
         synchronized(gopLock) {
-            if (activeSourceIdentity !== sourceIdentity || !running.get()) return
+            if (activeSourceIdentity !== sourceIdentity || !running.get() || client?.isRunning != true) return
+            if (data.isNotEmpty()) frameSeq++
+            if (kind == CarLifeHuClient.FrameKind.METADATA) return
+            if (sourceIdentity.frame(data.size, kind)) {
+                logSink?.invoke("CARLIFE: ✓ 收到带 SPS/PPS 的首个 IDR（${data.size}B）")
+            }
+            val stalledSince = stallSince
+            if (kind.isPicture && stalledSince > 0) {
+                stallSince = 0
+                logSink?.invoke("CARLIFE: 画面源恢复（停摆 ${(sourceIdentity.lastFrameAt - stalledSince) / 1000} 秒）")
+            }
             receivedPictures.record(kind, data.size)
             val target = sender ?: run {
                 gop.add(data, kind, sourceIdentity, android.os.SystemClock.elapsedRealtime())
@@ -880,7 +887,7 @@ object CarLifeHijack {
             }
             if (keyFrame) waitingForPicture = null
             target.enqueueSourceH264(data, sourceTimestampMs, keyFrame) { size ->
-                if (sender === target && running.get()) noteDelivered(size)
+                if (sender === target && running.get() && activeSourceIdentity === sourceIdentity && sourceIdentity.hasPicture) noteDelivered(size)
             }
         }
     }

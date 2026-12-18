@@ -23,7 +23,12 @@
     <string name="widget_identity_hint">请设置蓝牙地址</string>
     <string name="carlife_status_title">CarLife</string>
     <string name="carlife_not_attached">未接管</string>
+    <string name="carlife_waiting">等待手机车联</string>
+    <string name="carlife_negotiating">协商中</string>
+    <string name="carlife_waiting_video">等待首帧</string>
     <string name="carlife_attached">已接管</string>
+    <string name="carlife_auto_open">自动打开手机车联</string>
+    <string name="carlife_auto_open_hint">关闭后，请在手机车联里打开 CarLife 无线连接，应用会自动接入。</string>
     <string name="carlife_video_output">视频　%1$s</string>
     <string name="carlife_resolution">%1$d × %2$d</string>
     <string name="carlife_media_output">媒体　%1$s</string>
