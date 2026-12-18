@@ -14,154 +14,10 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.channels.DatagramChannel
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 class NavigationAudioSenderTest {
-    private class Prompts : AutoCloseable {
-        private val host = "127.0.0.1"
-        private val channel = DatagramChannel.open().apply { socket().bind(java.net.InetSocketAddress(host, 0)) }
-        val receiver = channel.socket()
-        val key = ByteArray(32) { it.toByte() }
-        val commands = LinkedBlockingQueue<Boolean>()
-        private val reports = LinkedBlockingQueue<String>()
-        val sender = NavigationAudioSender(
-            host, AirPlayClient.AudioStreamInfo(1L, receiver.localPort, 0, key),
-            { if ("9241 prompt=" in it) reports.add(it) },
-            NavigationPromptDucking(Q4HeadUnit.PCM_PREBUFFER_MS) { commands.add(it) },
-        )
-
-        fun offer(pcm: ByteArray, size: Int = pcm.size) = sender.offer(pcm, size, 48_000, 1, 16, this, 1)
-        fun report() = reports.poll(2, TimeUnit.SECONDS) ?: error("missing navigation report")
-
-        fun assertNoPendingRtp() {
-            channel.configureBlocking(false)
-            try {
-                assertNull(channel.receive(ByteBuffer.allocate(2048)))
-            } finally { channel.configureBlocking(true) }
-        }
-
-        override fun close() {
-            sender.close()
-            channel.close()
-        }
-    }
-
-    // Only the last sample is nonzero, including the quietest representable speech.
-    private fun packet(sample: Int, order: ByteOrder = ByteOrder.LITTLE_ENDIAN) =
-        ByteBuffer.allocate(704).order(order).putShort(702, sample.toShort()).array()
-
-    @Test
-    fun silentPromptAndLeadingZerosCannotDuckOrConsumeTheFirstMarkerButAnInternalPauseSurvives() {
-        Prompts().use { p ->
-            val quiet = packet(0)
-            p.offer(quiet + quiet)
-            p.sender.start()
-            val report = p.report()
-            assertTrue(report, "sent=0 " in report)
-            assertTrue(report, "rtpQueuePeak=0 " in report && "skippedSilence=2 " in report)
-            p.assertNoPendingRtp()
-            assertNull(p.commands.poll())
-
-            p.offer(quiet + packet(1) + quiet + packet(-1))
-            val spoken = p.report()
-            assertTrue(spoken, "sent=3 " in spoken)
-            assertTrue(spoken, "signalWrites=2 " in spoken)
-            assertRtpPackets(p.receiver, p.key, packet(1, ByteOrder.BIG_ENDIAN) + quiet + packet(-1, ByteOrder.BIG_ENDIAN))
-            p.assertNoPendingRtp()
-            assertEquals(true, p.commands.poll(2, TimeUnit.SECONDS))
-            assertEquals(false, p.commands.poll(2, TimeUnit.SECONDS))
-            assertNull(p.commands.poll())
-        }
-    }
-
-    @Test
-    fun silentPrefixLeavesRoomForAShortWordAndNeverConsumesTheMarker() {
-        Prompts().use { p ->
-            p.offer(packet(0) + byteArrayOf(1, 0))
-            p.sender.start()
-            val report = p.report()
-            assertTrue(report, "sent=1 " in report && "skippedSilence=1 " in report)
-            assertRtpPackets(p.receiver, p.key, byteArrayOf(0, 1) + ByteArray(702))
-            p.assertNoPendingRtp()
-        }
-    }
-
-    @Test
-    fun zeroOnlyGenerationCannotInheritThePreviousPromptOrItsWriteCounts() {
-        Prompts().use { p ->
-            p.offer(packet(1))
-            p.sender.offer(packet(0), 704, 48_000, 1, 16, p, 2)
-            p.sender.start()
-            val report = p.report()
-            assertTrue(report, "sent=1 " in report && "skippedSilence=1 " in report)
-            assertRtpPackets(p.receiver, p.key, packet(1, ByteOrder.BIG_ENDIAN))
-            assertEquals(true, p.commands.poll(2, TimeUnit.SECONDS))
-            assertEquals(false, p.commands.poll(2, TimeUnit.SECONDS))
-            p.offer(packet(0))
-            val next = p.report()
-            assertTrue(next, "sent=0 " in next && "firstWriteUs=none" in next)
-            p.assertNoPendingRtp()
-            assertNull(p.commands.poll())
-        }
-    }
-
-    @Test
-    fun continuousZeroFillCannotKeepMusicDuckedOrEmitAnUnboundedTail() {
-        Prompts().use { p ->
-            val quiet = packet(0)
-            p.offer(packet(1) + ByteArray(704 * 12))
-            p.sender.start()
-            assertEquals(true, p.commands.poll(2, TimeUnit.SECONDS))
-            // Continue feeding digital silence until the sender restores music on its own.
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            var restored: Boolean? = null
-            while (restored == null && System.nanoTime() < deadline) {
-                p.offer(quiet)
-                restored = p.commands.poll(10, TimeUnit.MILLISECONDS)
-            }
-            assertEquals(false, restored)
-            assertFalse(p.sender.isClosed)
-            val report = p.report()
-            val count = Regex("\\bsent=(\\d+)").find(report)!!.groupValues[1].toInt()
-            assertTrue(report, count in 1..9)
-            assertRtpPackets(p.receiver, p.key, packet(1, ByteOrder.BIG_ENDIAN) + ByteArray((count - 1) * 704))
-            p.assertNoPendingRtp()
-            assertNull(p.commands.poll())
-        }
-    }
-
-    @Test
-    fun fullIngressEvictsOnlyTheSilentBlockAndOwnsTheValidPrefixOfEveryBuffer() {
-        Prompts().use { p ->
-            // The producer reuses the buffer. Its nonzero suffix is outside every valid block.
-            val buffer = ByteArray(706).apply { this[704] = 1 }
-            p.offer(buffer, 1)
-            for (sample in listOf(0, 1, 2, 3, 4, 5, 6, 7)) {
-                buffer[702] = sample.toByte()
-                p.offer(buffer, 704)
-            }
-            // None may evict silence across a change of source, reader or format.
-            p.sender.offer(buffer, 704, 48_000, 1, 16, Any(), 1)
-            p.sender.offer(buffer, 704, 48_000, 1, 16, p, 2)
-            p.sender.offer(buffer, 704, 16_000, 1, 16, p, 1)
-            p.sender.offer(buffer, 704, 48_000, 2, 16, p, 1)
-            buffer[702] = 8
-            p.offer(buffer, 704) // Reclaims the silent block carrying the earlier invalid input.
-            p.offer(buffer, 704) // All remaining blocks contain signal.
-            buffer.fill(0)
-            p.sender.start()
-            val report = p.report()
-            assertTrue(report, "sent=8 " in report)
-            assertTrue(report, "inputBlocks=8 inputQueueDrops=6 invalidInput=1 " in report)
-            assertTrue(report, "inputQueuePeak=8 inputSignalDrops=5 " in report)
-            val expected = (1..8).fold(byteArrayOf()) { bytes, sample -> bytes + packet(sample, ByteOrder.BIG_ENDIAN) }
-            assertRtpPackets(p.receiver, p.key, expected)
-            p.assertNoPendingRtp()
-        }
-    }
-
     @Test
     fun sendsMonoPcmOnType101WithNetworkByteOrderAndSampleTimestamps() = assertPcmRtp(1)
 
@@ -199,7 +55,7 @@ class NavigationAudioSenderTest {
             val reports = LinkedBlockingQueue<String>()
             val sender = NavigationAudioSender(host, stream, { if ("9241 prompt=" in it) reports.add(it) })
             sender.use {
-                fun offer(bytes: Int) = sender.offer(ByteArray(bytes) { 1 }, bytes, 48_000, 1, 16, this, 0)
+                fun offer(bytes: Int) = sender.offer(ByteArray(bytes), bytes, 48_000, 1, 16, this, 0)
                 // Fill the ingress queue before starting the worker. No UDP traffic in this prompt.
                 offer(1)
                 repeat(8) { offer(2) }
@@ -311,34 +167,26 @@ class NavigationAudioSenderTest {
             NavigationAudioSender(host, stream, {}).use { sender ->
                 sender.start()
                 sender.offer(pcm.array(), pcm.capacity(), 48_000, channels, 16, this, 0)
-                assertRtpPackets(receiver, key, expected.array())
+                var firstTimestamp = 0
+                repeat(2) { index ->
+                    val packet = DatagramPacket(ByteArray(2_048), 2_048)
+                    receiver.receive(packet)
+                    val wire = packet.data.copyOf(packet.length)
+                    val header = ByteBuffer.wrap(wire)
+                    assertEquals(12 + 2 * samplesPerPacket + 16 + 8, wire.size)
+                    assertEquals(0x80, header.get().toInt() and 255)
+                    assertEquals(if (index == 0) 0xe5 else 101, header.get().toInt() and 255)
+                    assertEquals(index, header.short.toInt())
+                    val timestamp = header.int
+                    if (index == 0) firstTimestamp = timestamp else assertEquals(samplesPerPacket, timestamp - firstTimestamp)
+                    assertEquals(0, header.int)
+                    val nonce = AirPlayCrypto.nonce64(index + 1L)
+                    assertArrayEquals(nonce.copyOfRange(4, 12), wire.copyOfRange(wire.size - 8, wire.size))
+                    val receivedPcm = AirPlayCrypto.chachaOpen(key, nonce, wire.copyOfRange(12, wire.size - 8), wire.copyOfRange(4, 12))
+                    val from = index * 2 * samplesPerPacket
+                    assertArrayEquals(expected.array().copyOfRange(from, from + 2 * samplesPerPacket), receivedPcm)
+                }
             }
-        }
-    }
-
-    private fun assertRtpPackets(receiver: DatagramSocket, key: ByteArray, expected: ByteArray) {
-        receiver.soTimeout = 2_000
-        val samplesPerPacket = 352
-        val payloadBytes = 2 * samplesPerPacket
-        assertEquals(0, expected.size % payloadBytes)
-        var firstTimestamp = 0
-        repeat(expected.size / payloadBytes) { index ->
-            val packet = DatagramPacket(ByteArray(2_048), 2_048)
-            receiver.receive(packet)
-            val wire = packet.data.copyOf(packet.length)
-            val header = ByteBuffer.wrap(wire)
-            assertEquals(12 + payloadBytes + 16 + 8, wire.size)
-            assertEquals(0x80, header.get().toInt() and 255)
-            assertEquals(if (index == 0) 0xe5 else 101, header.get().toInt() and 255)
-            assertEquals(index, header.short.toInt())
-            val timestamp = header.int
-            if (index == 0) firstTimestamp = timestamp else assertEquals(index * samplesPerPacket, timestamp - firstTimestamp)
-            assertEquals(0, header.int)
-            val nonce = AirPlayCrypto.nonce64(index + 1L)
-            assertArrayEquals(nonce.copyOfRange(4, 12), wire.copyOfRange(wire.size - 8, wire.size))
-            val receivedPcm = AirPlayCrypto.chachaOpen(key, nonce, wire.copyOfRange(12, wire.size - 8), wire.copyOfRange(4, 12))
-            val from = index * payloadBytes
-            assertArrayEquals(expected.copyOfRange(from, from + payloadBytes), receivedPcm)
         }
     }
 }

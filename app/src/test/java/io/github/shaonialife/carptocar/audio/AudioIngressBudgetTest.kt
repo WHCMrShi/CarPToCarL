@@ -59,7 +59,7 @@ class AudioIngressBudgetTest {
         val reference = Reference(maxBytes, maxDuration)
         val marker = Input(Int.MAX_VALUE, 4, 48000, 2, true, now)
         val queue = AudioIngressQueue(
-            consume = { (data), gap ->
+            consume = { data, _, _, gap ->
                 val id = ByteBuffer.wrap(data).int
                 if (id == 0) { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
                 else { delivered += id to gap; if (id == marker.id) done.countDown() }
@@ -124,7 +124,7 @@ class AudioIngressBudgetTest {
         val failure = AtomicReference<Exception>()
         val gaps = mutableListOf<Boolean>()
         val queue = AudioIngressQueue(
-            consume = { _, gap -> gaps += gap; queueDone.get().countDown() },
+            consume = { _, _, _, gap -> gaps += gap; queueDone.get().countDown() },
             failed = { failure.set(it); queueDone.get().countDown() }, clock = { 0L }, maxBytes = 4,
         )
         try {

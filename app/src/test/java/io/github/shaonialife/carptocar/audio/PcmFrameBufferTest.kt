@@ -46,21 +46,6 @@ class PcmFrameBufferTest {
     }
 
     @Test
-    fun paddedDrainUsesOnlyCompletedSamplesAndDoesNotContaminateTheNextSlice() {
-        val buffer = PcmFrameBuffer(8)
-        buffer.feed(ByteArray(16) { it.toByte() }, 2, 7) { _, _ -> error("incomplete frame") }
-        assertArrayEquals(byteArrayOf(2, 3, 4, 5, 0, 0, 0, 0), buffer.drainPadded(4))
-        assertEquals(0, buffer.pendingBytes)
-        val next = ByteArray(16) { 12 }
-        buffer.feed(next, 6, 8) { data, offset ->
-            assertSame(next, data)
-            assertEquals(6, offset)
-            true
-        }
-        assertEquals(0, buffer.pendingBytes)
-    }
-
-    @Test
     fun stopOrResetDiscardsTailAndStopsCurrentBatch() {
         val buffer = PcmFrameBuffer(4)
         var count = 0

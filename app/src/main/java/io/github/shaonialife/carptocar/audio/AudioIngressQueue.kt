@@ -2,19 +2,14 @@ package io.github.shaonialife.carptocar.audio
 
 /** 有界实时输入；生产者只复制有效字节，消费端慢发送不会阻塞 CarLife socket reader。 */
 internal class AudioIngressQueue(
-    private val consume: (Block, Boolean) -> Unit,
+    private val consume: (ByteArray, Int, Int, Boolean) -> Unit,
     private val log: (String) -> Unit = {},
     private val failed: (Exception) -> Unit = {},
     private val clock: () -> Long = System::nanoTime,
-    private val maxDurationNs: Long = MEDIA_MAX_AGE_NS,
+    private val maxDurationNs: Long = 200_000_000L,
     private val maxBytes: Int = 64 * 1024,
 ) : AutoCloseable {
-    companion object {
-        const val MEDIA_MAX_AGE_NS = 200_000_000L
-        const val SPEECH_MAX_AGE_NS = 10_000_000_000L
-    }
-
-    data class Block(val data: ByteArray, val rate: Int, val channels: Int, val at: Long, val duration: Long, val speech: Boolean)
+    private data class Block(val data: ByteArray, val rate: Int, val channels: Int, val at: Long, val duration: Long, val speech: Boolean)
     private data class Delivery(val block: Block, val gap: Boolean)
     private val lock = Object()
     private val queue = ArrayDeque<Block>()
@@ -28,8 +23,6 @@ internal class AudioIngressQueue(
     private val pendingDuration = LongArray(2)
     private var gap = false
     private var dropped = 0L
-    private var expired = 0L
-    private var peakDuration = 0L
     private var maxAge = 0L
     private var maxWork = 0L
     private var lastReport = clock()
@@ -37,10 +30,9 @@ internal class AudioIngressQueue(
 
     fun offer(data: ByteArray, size: Int, rate: Int, channels: Int, speech: Boolean = false): Boolean = synchronized(lock) {
         if (closed || size <= 0 || size > data.size || size > 256 * 1024 || rate <= 0 || channels !in 1..2) return false
-        val at = clock()
         val span = size.toLong() * 1_000_000_000L / (rate.toLong() * channels * 2)
         val byteBudget = if (speech) 512 * 1024 else maxBytes
-        val timeBudget = if (speech) SPEECH_MAX_AGE_NS else maxDurationNs
+        val timeBudget = if (speech) 10_000_000_000L else maxDurationNs
         val kind = if (speech) 1 else 0
         // 单次合法大包不等于排队积压。完整接纳一块；只在确有旧待处理块时丢弃旧块。
         while (pendingBlocks[kind] > 0 &&
@@ -52,9 +44,8 @@ internal class AudioIngressQueue(
             if (obsolete >= 0) drop(obsolete)
             else if (speech) drop(0) else return false
         }
-        queue += Block(data.copyOf(size), rate, channels, at, span, speech)
+        queue += Block(data.copyOf(size), rate, channels, clock(), span, speech)
         bytes += size; duration += span
-        peakDuration = maxOf(peakDuration, duration)
         pendingBlocks[kind]++; pendingBytes[kind] += size; pendingDuration[kind] += span
         lock.notifyAll()
         true
@@ -78,9 +69,7 @@ internal class AudioIngressQueue(
                 while (!closed && queue.isEmpty()) lock.wait()
                 if (closed) return null
                 val age = clock() - queue.first().at
-                if (age > if (queue.first().speech) SPEECH_MAX_AGE_NS else maxDurationNs) {
-                    expired++; drop(0); continue
-                }
+                if (age > if (queue.first().speech) 10_000_000_000L else maxDurationNs) { drop(0); continue }
                 val block = remove(0)
                 maxAge = maxOf(maxAge, age)
                 inFlight = true
@@ -95,15 +84,19 @@ internal class AudioIngressQueue(
                 val delivery = take() ?: return
                 val started = clock()
                 try {
-                    consume(delivery.block, delivery.gap)
+                    val b = delivery.block
+                    consume(b.data, b.rate, b.channels, delivery.gap)
                 } finally {
                     val now = clock()
                     val report = synchronized(lock) {
                         inFlight = false
                         maxWork = maxOf(maxWork, now - started)
-                        if (!closed && (now - lastReport >= 30_000_000_000L ||
-                            (now - lastReport >= 5_000_000_000L && (dropped > 0 || maxWork >= 50_000_000L)))) {
-                            summary(now)
+                        if (now - lastReport >= 30_000_000_000L ||
+                            (now - lastReport >= 5_000_000_000L && (dropped > 0 || maxWork >= 50_000_000L))) {
+                            lastReport = now
+                            "AUDIO-DIAG: ingress queuedBytes=$bytes queuedMs=${duration / 1_000_000} droppedBlocks=$dropped queueAgeMaxMs=${maxAge / 1_000_000} workerMaxUs=${maxWork / 1000}".also {
+                                dropped = 0; maxAge = 0; maxWork = 0
+                            }
                         } else null
                     }
                     report?.let(log)
@@ -118,28 +111,12 @@ internal class AudioIngressQueue(
 
     fun pending(): Boolean = synchronized(lock) { queue.isNotEmpty() || inFlight }
 
-    /** 消费当前大块期间，后续输入已经被挤掉。读到下一块时仍按原规则交付 gap。 */
-    fun evictedWhileBusy(): Boolean = synchronized(lock) { gap }
-
-    private fun summary(now: Long): String {
-        val report = "AUDIO-DIAG: ingress queuedBytes=$bytes queuedMs=${duration / 1_000_000} droppedBlocks=$dropped " +
-            "queueAgeMaxMs=${maxAge / 1_000_000} workerMaxUs=${maxWork / 1000} queuedPeakMs=${peakDuration / 1_000_000} " +
-            "expiredBlocks=$expired evictedBlocks=${dropped - expired}"
-        lastReport = now
-        dropped = 0; expired = 0; maxAge = 0; maxWork = 0; peakDuration = duration
-        return report
-    }
-
     override fun close() {
-        val report = synchronized(lock) {
-            if (closed) return
-            val final = if (dropped > 0 || peakDuration > 0) summary(clock()) else null
+        synchronized(lock) {
             closed = true; queue.clear(); bytes = 0; duration = 0
             pendingBlocks.fill(0); pendingBytes.fill(0); pendingDuration.fill(0)
             lock.notifyAll()
-            final
         }
         worker.interrupt()
-        report?.let { log("$it final=true") }
     }
 }

@@ -13,34 +13,23 @@ internal class PcmFrameBuffer(private val frameBytes: Int) {
 
     fun clear() { filled = 0 }
 
-    /** Borrow the padded tail for this fill only. Never play part of a stereo sample. */
-    fun drainPadded(validBytes: Int): ByteArray {
-        require(validBytes in 0..filled)
-        tail.fill(0, validBytes)
-        clear()
-        return tail
-    }
-
-    fun feed(source: ByteArray, size: Int, emit: PcmFrameConsumer) = feed(source, 0, size, emit)
-
-    fun feed(source: ByteArray, start: Int, size: Int, emit: PcmFrameConsumer) {
-        require(start in 0..source.size && size in 0..source.size - start)
-        var offset = start
-        val end = start + size
+    fun feed(source: ByteArray, size: Int, emit: PcmFrameConsumer) {
+        require(size in 0..source.size)
+        var offset = 0
         if (filled > 0) {
             val count = minOf(frameBytes - filled, size)
-            source.copyInto(tail, filled, offset, offset + count)
+            source.copyInto(tail, filled, 0, count)
             filled += count
             offset += count
             if (filled < frameBytes) return
             filled = 0
             if (!emit.emit(tail, 0)) { clear(); return }
         }
-        while (end - offset >= frameBytes) {
+        while (size - offset >= frameBytes) {
             if (!emit.emit(source, offset)) { clear(); return }
             offset += frameBytes
         }
-        filled = end - offset
-        if (filled > 0) source.copyInto(tail, 0, offset, end)
+        filled = size - offset
+        if (filled > 0) source.copyInto(tail, 0, offset, size)
     }
 }

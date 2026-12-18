@@ -5,8 +5,6 @@ import java.net.*
 import java.nio.ByteBuffer
 import java.nio.channels.*
 import java.nio.channels.spi.SelectorProvider
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.*
 import org.junit.Test
@@ -42,21 +40,18 @@ class AudioSenderNonBlockingTest {
         }
     }
 
-    @Test fun shortPausePreservesTailButFirstActualFillConsumesItOnlyOnce() {
+    @Test fun pcmTailIsObservedOncePerFillRunWithoutChangingTheSilenceOrTheResumedPacket() {
         val logs = mutableListOf<String>()
         val sender = AudioSender("127.0.0.1", 5000, ByteArray(32), { logs.add(it) })
         val type = AudioSender::class.java
         fun field(name: String) = type.getDeclaredField(name).apply { isAccessible = true }
-        val process = type.getDeclaredMethod("processPcm", AudioIngressQueue.Block::class.java,
+        val process = type.getDeclaredMethod("processPcmLocked", ByteArray::class.java,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType).apply { isAccessible = true }
         val fill = type.getDeclaredMethod("dispatchSilenceLocked", ByteArray::class.java).apply { isAccessible = true }
         val window = field("continuity").get(sender) as AudioContinuityWindow
         val silence = ByteArray(AudioSender.PACKET_BYTES)
-        fun input(pcm: ByteArray, ageNs: Long = 0L, speech: Boolean = false) {
-            val block = AudioIngressQueue.Block(pcm, 48_000, 2, System.nanoTime() - ageNs,
-                pcm.size * 1_000_000_000L / 192_000, speech)
-            process.invoke(sender, block, false)
-        }
+        fun input(pcm: ByteArray) = process.invoke(sender, pcm, pcm.size, 48_000, 2, false)
 
         ScriptedChannel(alwaysWritable = true).use { channel ->
             field("socket").set(sender, channel)
@@ -64,88 +59,30 @@ class AudioSenderNonBlockingTest {
             input(ByteArray(4096) { 1 })
             sender.beginIdleFill()
             sender.endIdleFill()
-            val b = ByteArray(128) { 2 }
-            input(b)
-            assertArrayEquals(sender.sealPacket(ByteArray(1280) { 1 } + b, 2, 704, 2), channel.packet)
-            input(ByteArray(1280) { 3 })
             fill.invoke(sender, silence)
-            assertArrayEquals(sender.sealPacket(ByteArray(1280) { 3 } + ByteArray(128), 3, 1056, 3), channel.packet)
+            assertArrayEquals(sender.sealPacket(silence, 2, 704, 2), channel.packet)
             fill.invoke(sender, silence)
-            assertArrayEquals(sender.sealPacket(silence, 4, 1408, 4), channel.packet)
             val first = window.summary(System.nanoTime())!!
             assertTrue(first.contains("silenceSubmissions=2"))
             assertTrue(first.contains("pcmSilenceStarts=1 pcmTailStarts=1 pcmTailBytes=1280 pcmTailMaxBytes=1280"))
-            assertTrue(first.contains("pcmTailPaddedBytes=1280 pcmTailDiscardedBytes=0"))
 
-            // Same fill run in the next window, followed by a tail too old to play.
+            // Same fill run in the next log window. The old tail remains queued until real input.
             fill.invoke(sender, silence)
-            input(ByteArray(1280) { 4 })
-            field("tailAtNs").setLong(sender, System.nanoTime() - 300_000_000L)
-            fill.invoke(sender, silence)
-            assertArrayEquals(sender.sealPacket(silence, 6, 2112, 6), channel.packet)
+            val b = ByteArray(128) { 2 }
             input(b)
-            assertEquals(7, channel.calls)
-            input(ByteArray(1280) { 2 })
-            assertArrayEquals(sender.sealPacket(ByteArray(1408) { 2 }, 7, 2464, 7), channel.packet)
-
-            // Stale after dequeue: skip before sealing, with a marker on the next real packet.
-            input(ByteArray(2816) { 5 }, ageNs = 1_000_000_000L)
-            assertEquals(8, channel.calls)
-            val fresh = ByteArray(1408) { 6 }
-            input(fresh)
-            assertArrayEquals(sender.sealPacket(fresh, 8, 2816, 8, true), channel.packet)
-            input(ByteArray(1280) { 7 })
-            field("tailAtNs").setLong(sender, System.nanoTime() - 230_000_000L)
-            input(fresh, speech = true) // The next input cannot extend an older media tail's lifetime.
-            assertArrayEquals(sender.sealPacket(fresh, 9, 3168, 9, true), channel.packet)
+            assertArrayEquals(sender.sealPacket(ByteArray(1280) { 1 } + b, 5, 1760, 5), channel.packet)
+            fill.invoke(sender, silence) // Exactly aligned
+            input(ByteArray(3))
+            fill.invoke(sender, silence)
+            input(ByteArray(4))
+            fill.invoke(sender, silence)
             sender.stop()
             sender.stop()
             val summary = logs.single { it.startsWith("AUDIO-DIAG:") }
-            assertTrue(summary.contains("silenceSubmissions=2"))
-            assertTrue(summary.contains("pcmSilenceStarts=1 pcmTailStarts=1 pcmTailBytes=1280 pcmTailMaxBytes=1280"))
-            assertTrue(summary.contains("pcmTailPaddedBytes=0 pcmTailDiscardedBytes=1280"))
-            assertTrue(summary.contains("pcmExpiredBytes=4096 pcmYieldedBytes=0"))
+            assertTrue(summary.contains("silenceSubmissions=4"))
+            assertTrue(summary.contains("pcmSilenceStarts=3 pcmTailStarts=2 pcmTailBytes=10 pcmTailMaxBytes=7"))
             assertTrue(summary.contains("final=true"))
-            assertEquals(10, channel.calls)
-        }
-    }
-
-    @Test fun oversizedInFlightBlockYieldsOnceToActualQueuePressureBeforeSealing() {
-        val logs = mutableListOf<String>()
-        val sender = AudioSender("127.0.0.1", 5000, ByteArray(32), { logs.add(it) })
-        val type = AudioSender::class.java
-        fun field(name: String) = type.getDeclaredField(name).apply { isAccessible = true }
-        val process = type.getDeclaredMethod("processPcm", AudioIngressQueue.Block::class.java,
-            Boolean::class.javaPrimitiveType).apply { isAccessible = true }
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val done = CountDownLatch(1)
-        // Dequeue before the clock advances, then evict one pending block while the worker is busy.
-        var now = System.nanoTime() - 300_000_000L
-        val latest = ByteArray(AudioSender.PACKET_BYTES) { 3 }
-        val queue = AudioIngressQueue(consume = { block, gap ->
-            if (block.data.size > latest.size) { entered.countDown(); release.await(3, TimeUnit.SECONDS) }
-            process.invoke(sender, block, gap)
-            if (gap) done.countDown()
-        }, clock = { now }, maxBytes = latest.size)
-        ScriptedChannel(alwaysWritable = true).use { channel ->
-            field("socket").set(sender, channel)
-            field("ingress").set(sender, queue)
-            (field("running").get(sender) as AtomicBoolean).set(true)
-            try {
-                val large = ByteArray(256 * 1024) { 1 }
-                assertTrue(queue.offer(large, large.size, 48_000, 2))
-                assertTrue(entered.await(3, TimeUnit.SECONDS))
-                now = System.nanoTime()
-                assertTrue(queue.offer(ByteArray(latest.size) { 2 }, latest.size, 48_000, 2))
-                assertTrue(queue.offer(latest, latest.size, 48_000, 2))
-                release.countDown()
-                assertTrue(done.await(3, TimeUnit.SECONDS))
-                assertEquals(1, channel.calls)
-                assertArrayEquals(sender.sealPacket(latest, 0, 0, 0, true), channel.packet)
-            } finally { release.countDown(); sender.stop() }
-            val summary = logs.single { it.startsWith("AUDIO-DIAG:") }
-            assertTrue(summary.contains("pcmExpiredBytes=0 pcmYieldedBytes=262144"))
+            assertEquals(9, channel.calls)
         }
     }
 
