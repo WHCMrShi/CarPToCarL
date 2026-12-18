@@ -2,6 +2,41 @@
 
 继续 EA 实验请先看 [Q4 Wi-Fi EA Ping 交接](q4-ea-ping-handover.md)：包含独立分支、手机包修订号和下轮取证步骤。
 
+## 2026-12-18 主音频调度与 CarLife 二阶段恢复
+
+独立分支 `codex/q4-carlife-lifecycle`。主音频源码 `ae9b3755e6b4`，本机 CarLife 恢复源码 `ffafb3334492`。本轮没有新车测日志。
+
+### 主路 PCM 的节拍和停顿
+
+[旧版回环](q4-architecture-transport-review-20261212.md)曾在补静音后的第一包读到旧片段 320 帧与新片段 32 帧。这个样本顺序问题可以在本机验证，车内爆音和卡顿的成因仍待确认。参考 [HyperCar 的发送节拍和积压恢复](https://github.com/fw867/hypercar/blob/1c5e5b460dd3bb68131460f73112dc3528dac169/rust-core/src/audio_pacing.rs#L609-L688)，在现有 Kotlin 消费线程中独立实现。
+
+- 每包仍为 352 帧。按协商采样率累计单调时钟期限，空闲或长停后最多立即尝试 3 包，容纳正常 4096 字节立体声 PCM16 的 2 至 3 包。按块内位置估算的当前样本落后超过 3 包时将间隔缩短 10%，48 kHz 下从约 7.33 ms 降到 6.60 ms。等待时释放发送锁，保活继续让位。只调提交节拍，保持正常样本、RTP 步长和同步方式。
+- 媒体入口保留 200 ms 和 64 KiB 预算，单个合法大块仍可接纳。排队时按整块淘汰，出队后按原始入队时间加块内样本位置判断过龄。未封包的过龄前缀按包跳过。大块在途时，只有后续排队数据已遭淘汰且大块原始年龄超预算，才因拥塞主动让出剩余部分。跳过的样本不消耗序号、时间戳和 nonce，下一包带标记。UDP 零写仍消耗游标且不重试。
+- 共享 STOP 只调整补静音门槛。首次实际补静音时，新鲜残尾按完整立体声样本补零，占用本次额度。过龄残尾丢弃。两种情况都重置 44.1 kHz 插值历史。若恢复早于首次补静音，仍检查 200 ms 时效，短停无缺口才继续拼接。
+- 先看 `pcmBurstMax`（成功写出间隔小于 1 ms 的连续真实 PCM 包）、`pcmSampleAgeMaxMs`、`pcmWaitMs` 和 `queuedPeakMs`。排队整块的 `droppedBlocks` 等于 `expiredBlocks` 加 `evictedBlocks`。在途和恢复时的 `pcmExpiredBytes`、拥塞让出的 `pcmYieldedBytes`、首次补静音的 `pcmTailPaddedBytes` 与 `pcmTailDiscardedBytes` 按对齐后字节分别统计。补零项只数保留的有效字节。入口 `workerMaxUs` 含节拍等待，`MEDIA-STAGE` 的处理时长已扣除该等待。
+
+### 本机 CarLife 的可见恢复
+
+保留[第一阶段](#2026-12-18-本机-carlife-启动首帧与断线恢复)的就绪条件、先拨 7240、首次请求和连续拒连 8 次后最多一次前台补拉。参考 [HyperCar 的入口管理](https://github.com/fw867/hypercar/blob/1c5e5b460dd3bb68131460f73112dc3528dac169/app/src/main/java/io/github/hypercar/session/CarWithEntryGate.kt#L87-L116)，沿用本机接管循环，没有新增轮询线程。
+
+- 关闭自动打开时提示选择原无线车辆。入口缺失或系统明确拒绝时提示手动打开。首次请求后，若因超时等原因未达到连续拒连条件，满 12 秒后再拨号失败只显示检查提示。连续拒连满足条件但仍在锁屏或后台时，提示解锁并返回应用。
+- 前台补拉调用已返回 `SUBMITTED`，且至少 1.5 秒后又有一次拨号失败，首页才提供「再次打开手机车联」。同轮最多提交一次手动请求。提交前仍检查直连结果、屏幕归属、设置、前台和解锁状态。回到后台或检测到锁屏撤销待执行的点击，7240 接通、换屏、取消或关闭开关也会撤回旧请求。已提交给系统的启动无法撤回。
+- 恢复通知用 [Android 直接 Activity PendingIntent](https://developer.android.com/about/versions/12/behavior-changes-12#notification-trampolines) 回首页，保留独立断开按钮。点通知不会直接打开厂商入口、解除手动断开或重启整车连接。回到前台后原本满足条件的自动补拉仍可执行。[系统后台启动限制](https://developer.android.com/guide/components/activities/secure-bal)可能影响实际结果。
+
+### 协议边界、P3873 与未确认项
+
+[Apple 主路与辅助音频说明](https://developer.apple.com/videos/play/wwdc2016/723/?time=354)区分音乐和独立导航。这里由手机控制主路 UDP 提交，车机负责缓冲、解码和输出。上述节拍和时效均为本机策略。[P3873 记录](q4-p3873-carplay-adaptation-review.md)与[独立导航缓冲](q4-p3873-navigation-mixer.md)支持分开观察。未改变 80 ms 请求、101 导航路由与 Oboe Best、AAC 编码、握手或蓝牙交接。没有加入混音回退。
+
+[12 月 18 日 OPPO 记录](vehicle-tests/2026-12-18-q4-morning/analysis.md)中两轮均为 CarPlay 先连接。旧版锁屏请求后约 150 秒未见 7240 接通。厂商日志中本应用触发的 11 次页面创建都伴随 USB_ADB 分类，无法确认原无线关联是否被覆盖。[HyperCar 的 OPPO 入口](https://github.com/fw867/hypercar/blob/1c5e5b460dd3bb68131460f73112dc3528dac169/app/src/main/java/io/github/hypercar/session/CarWithSourceProvider.kt)也使用 `com.oplus.ocar.CarlifeActivity`。没有可验证的专用无线入口，本轮保留入口及默认开启的设置。
+
+### 本机结果与停车复核
+
+- 集成工作树通过 1,189 项 JVM 测试，lint 为 0 个错误、99 个警告（按仓库基线过滤后），Debug 构建成功。11 个相关测试类另跑 5 轮共 295 次通过。干净提交打包后核对了 APK v2 签名、内嵌修订号 `ffafb3334492` 和重试按钮资源。TCP 回环覆盖无请求、首次、自动补拉、手动请求四种状态下的接通撤单。未安装、未播放、未验证手机通知与车机。
+- 用已编译的调度器和模拟时钟输入 1,100 个 4096 字节块，48 kHz 双声道，每 1,024 帧送入一块。第 111 块到达时暂停消费 120 ms，按相邻间隔小于 1 ms 统计，立即发送模型峰值 17 包，调度后 3 包。调度器保留全部 3,200 包，恢复后约 0.75 秒起样本落后量保持在 22 ms 以内。另用本机 UDP 回环，正常与持有发送锁约 120 ms 两组各 11 块，逐包对照原始输入独立切片后的密封结果，两组各 32 包全部一致。模拟结果不能换算成车机音质提升。
+- 暂不加淡入淡出。48 kHz、20 ms、峰值 26,214 的 1 kHz 合成余弦取 48 个起始相位，对首尾分别施加线性渐变。2 ms 与 5 ms 均消除交界处单步跳变，首毫秒累计能量相对无渐变分别降低 10.84 和 18.85 dB。这只衡量边界和能量，未做听感判断。
+- **CarLife 先启动**时，在手机车联选择原无线车辆，记录随后 CarPlay 就绪、7240 接通、8240 首个带参数 IDR 和车机首画面，检查未额外打开厂商页面。**CarPlay 先连接**时，检查锁屏、恢复前台、手动重试、退到后台再返回以及接通后旧通知行为。记录 `CARLIFE-DIAG` 的拨号、请求和结果，区分调用返回、端口接通、本地写出和实车显示。
+- 两条路径使用同一包，分别记录连续播放、短暂停、长停后切歌、音乐叠加导航及暂停期间单独播报。对齐用户听到的时间和 `AUDIO-DIAG`，重点查正常流是否误丢、旧尾是否串入下一段以及导航首尾字是否完整。
+
 ## 2026-12-18 独立导航拥塞与音乐恢复
 
 独立分支 `codex/q4-carlife-lifecycle`，源码 `b859d1f68b4c`、`372076a67db9`。9241 和 101 队列拥塞时优先保留非零 PCM，首个非零包本机写出后才请求压低，持续补零也会安排恢复。保留追加 RECORD 成功后启动 101 的顺序、80 ms 请求和 250 ms 过龄线。依据、限制及新增计数见[导航混音记录](q4-p3873-navigation-mixer.md#2026-12-18-独立导航优先保留非零-pcm)。

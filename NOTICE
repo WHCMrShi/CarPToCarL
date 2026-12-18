@@ -18,6 +18,8 @@ does not apply to them.
   service, cancelling pending launches, and limiting startup retries. Its
   navigation audio handling also informed how the Q4 branch prioritizes
   nonzero PCM when queues fill and restores music during extended silence.
+  The main PCM scheduler also draws on the pacing and backlog recovery
+  design in HyperCar's rust-core/src/audio_pacing.rs.
   The Q4 app implementation was written independently in Kotlin. The offline
   benchmark in scripts/nav-resample also uses an independently written C++
   version of the streaming linear interpolation described in HyperCar's
