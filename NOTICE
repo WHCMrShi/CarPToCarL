@@ -18,8 +18,10 @@ does not apply to them.
   service, cancelling pending launches, and limiting startup retries. Its
   navigation audio handling also informed how the Q4 branch prioritizes
   nonzero PCM when queues fill and restores music during extended silence.
-  The Q4 implementation was written independently in Kotlin. No HyperCar
-  source code or binary is included.
+  The Q4 app implementation was written independently in Kotlin. The offline
+  benchmark in scripts/nav-resample also uses an independently written C++
+  version of the streaming linear interpolation described in HyperCar's
+  rust-core/src/audio_resample.rs. No HyperCar source code or binary is included.
 
   CarDeck — https://github.com/shaonialife/cardeck
   Copyright (c) 2026 lizhihua, released under the MIT License.
