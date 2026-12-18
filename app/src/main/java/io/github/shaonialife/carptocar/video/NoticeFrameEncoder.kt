@@ -29,7 +29,7 @@ object NoticeFrameEncoder {
     fun encodeNotice(width: Int, height: Int, lines: List<String>): NoticeFrame? {
         val w = (width / 2) * 2
         val h = (height / 2) * 2
-        if (w < 16 || h < 16 || lines.isEmpty()) return null
+        if (w < 16 || h < 16) return null
 
         val codec = runCatching { MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC) }
             .getOrNull() ?: return null
@@ -173,6 +173,7 @@ object NoticeFrameEncoder {
             ?: throw IllegalStateException("Surface.lockCanvas 返回 null——编码器输入面不支持 CPU Canvas 绘制")
         try {
             canvas.drawColor(Color.BLACK)
+            if (lines.isEmpty()) return
             val textSize = (h * 0.055f).coerceAtMost(w * 0.085f)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE

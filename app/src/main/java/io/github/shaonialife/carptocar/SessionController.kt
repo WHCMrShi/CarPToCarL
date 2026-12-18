@@ -2578,15 +2578,15 @@ object SessionController {
             advertisedFeatures = late.advertisedFeatures ?: fallback.advertisedFeatures,
         )
 
-    /** 同屏提示图串行编码，主音频失败后不能被迟到的等待图覆盖。真实源接入后发送器拒绝提示图。 */
-    private fun startCarlifeWaitNotice(sender: VideoSender, message: String = ConnectionText.WAIT_VIDEO) {
+    /** 等待 CarLife 时车机只显示黑帧，不能覆盖主音频失败提示或真实画面。 */
+    private fun startCarlifeWaitNotice(sender: VideoSender, message: String? = null) {
         if (sender.onSourceIdrWritten == null) return
         Bg.run("carlife-wait-notice") {
-            if (message == ConnectionText.WAIT_VIDEO) sleepQuietly(NOTICE_FIRST_DELAY_MS)
+            if (message == null) sleepQuietly(NOTICE_FIRST_DELAY_MS)
             synchronized(sender) {
                 if (connectCancelled || videoSender !== sender || !sender.isRunning) return@run
-                if (message == ConnectionText.WAIT_VIDEO && phaseHint == ConnectionText.AUDIO_FAILED) return@run
-                sender.pushNotice(listOf(message))
+                if (message == null && phaseHint == ConnectionText.AUDIO_FAILED) return@run
+                sender.pushNotice(listOfNotNull(message))
             }
         }
     }
