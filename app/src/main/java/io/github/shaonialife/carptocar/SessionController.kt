@@ -1638,7 +1638,7 @@ object SessionController {
             ssidSink?.invoke(wifi.ssid)
             // 完整凭据留给「网络被动断开后自动重绑」用（见 onCarWifiLost）
             lastCarWifi = wifi
-            phaseHint = "正在准备连接热点"
+            phaseHint = "准备连接车机热点"
             appendLog(">>> 拿到车机热点凭据（0x5703）——立即绑定 WiFi + 广播 _carplay-ctrl")
             // ctrl 广播已在 startConnection 时发布（catplay：连接前保持发布能力在线）。
             // 这里登记 SSID 并让注册对齐一次（手机若已手动连在车机热点上、自动加入不可用
@@ -1669,7 +1669,7 @@ object SessionController {
                 connectRetry.cancelPending()
                 recovery = setupWork.replace()
                 clearSessionStarting()
-                phaseHint = "车机热点已断开"
+                phaseHint = ConnectionText.WIFI_LOST
             }
         }
         val ticket = recovery ?: return
@@ -1687,7 +1687,7 @@ object SessionController {
             }
             val remaining = delay ?: return@run
             if (target == null) {
-                uiHintSink?.invoke("车机热点已断开，请重新连接")
+                uiHintSink?.invoke("${ConnectionText.WIFI_LOST}，请重连")
                 return@run
             }
             if (remaining > 0) sleepQuietly(remaining)
@@ -1700,7 +1700,7 @@ object SessionController {
                     scheduleConnectRetry("车机网络已恢复，接续原会话重试")
                 } else if (wifiLinkLost && mayRetry(target.ssid)) {
                     lastWifiRebindAt = android.os.SystemClock.elapsedRealtime()
-                    uiHintSink?.invoke("正在重新加入车机热点")
+                    uiHintSink?.invoke("正在重连车机热点")
                     autoJoinCarWifi(target, work, recoverSession = true)
                 } else if (wifiLinkLost) {
                     showRetryStopped(work) { ticket.isCurrent && wifiLinkLost }
@@ -1746,7 +1746,7 @@ object SessionController {
         val cancelled = { connectCancelled || !work.isCurrent }
         if (cancelled() || hasActiveTransport()) return WifiCarPlayConnector.JoinResult.Unavailable
         val connector = wifiConnector ?: return WifiCarPlayConnector.JoinResult.Unavailable
-        phaseHint = if (retryNumber > 0) "重试 $retryNumber · 加入车机热点" else "正在加入车机热点"
+        phaseHint = if (retryNumber > 0) "重试 $retryNumber · 连接车机热点" else "正在连接车机热点"
         val result = joinCarWifiOnce(connector, wifi, force, work)
         if (cancelled() || compatSuppressed) {
             appendLog("CONNECT-DIAG: retired WiFi join completion after cancellation")
@@ -1760,7 +1760,7 @@ object SessionController {
                     wifiLinkLost = false
                     appendLog("WIFI: 车机热点已重新绑定——网络恢复，本轮会话需重建后才生效")
                 }
-                phaseHint = "等待车机响应"
+                phaseHint = ConnectionText.WAIT_RESPONSE
                 // 关键时机：bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播
                 ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = connector.currentNetwork)
                 appendLog(">>> WiFi 已就位（车机热点），ctrl 广播已重新注册，等待车机响应")
@@ -1862,7 +1862,7 @@ object SessionController {
                                     timeoutMillis = SPECIFIER_JOIN_TIMEOUT_MS,
                                     graceMillis = SPECIFIER_JOIN_GRACE_MS,
                                     isCancelled = { cancelled() },
-                                    onWifiDisabled = { if (!cancelled()) phaseHint = "请打开手机 Wi-Fi" },
+                                    onWifiDisabled = { if (!cancelled()) phaseHint = appContext?.getString(R.string.widget_wifi_hint) },
                                 )
                             }
                         } catch (error: Exception) {
@@ -1912,7 +1912,7 @@ object SessionController {
         work.runIfCurrent {
             if (!connectCancelled && !hasActiveTransport() && !carWifiReady(wifi.ssid) &&
                 retry == WifiCarPlayConnector.JoinResult.Unavailable && sessionStarting.get() == fromSetup && lastCarWifi === wifi) {
-                phaseHint = if (projectionEstablished) "车机热点连接失败" else "请在 WLAN 中加入车机热点"
+                phaseHint = if (projectionEstablished) "车机热点连接失败" else ConnectionText.JOIN_WIFI
             }
         }
         return retry
@@ -1957,15 +1957,15 @@ object SessionController {
             if (bound && !cancelled()) {
                 boundCarSsid = ssid
                 wifiLinkLost = false
-                phaseHint = "等待车机响应"
+                phaseHint = ConnectionText.WAIT_RESPONSE
                 // 关键时机：bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播
                 ctrlAdvertiser?.ensureForNetwork(ssid, force = true, network = wifiConnector?.currentNetwork)
                 appendLog(">>> WiFi 已绑定车机热点，ctrl 广播已重新注册，等待车机响应")
             } else if (!cancelled()) {
-                phaseHint = "请在 WLAN 中加入车机热点"
+                phaseHint = ConnectionText.JOIN_WIFI
                 appendLog(
                     ">>> 等待 ${WIFI_BIND_WAIT_S}s 仍未绑定到 \"$ssid\"——" +
-                        "请在 WLAN 中加入车机热点",
+                        ConnectionText.JOIN_WIFI,
                 )
             }
         }
@@ -2088,7 +2088,7 @@ object SessionController {
             }
             // 英雄卡副标题同步：否则界面一直显示默认的「蓝牙 iAP2 握手 → …」，
             // 用户看到的是「一直在握手」，实际早已连上、在等车机下发凭据。
-            phaseHint = "等待车机热点信息"
+            phaseHint = ConnectionText.WAIT_HOTSPOT
             appendLog(
                 ">>> [$source] 进入保活等待：车机声明会发 0x4301 但窗口内未到。" +
                     "蓝牙链路保持，主动探测最多 ${PENDING_START_SESSION_WAIT_MS / 60_000} 分钟，从点「启动连接」算起，" +
@@ -2151,7 +2151,7 @@ object SessionController {
                 val now = android.os.SystemClock.uptimeMillis()
                 if (probeCount >= PROBE_MAX_TIMES || now - lastProbeAt < PROBE_INTERVAL_MS) continue
                 probeCount++
-                phaseHint = if (probeCount > 1) "重试 ${probeCount - 1} · 查找 CarPlay" else "正在查找 CarPlay"
+                phaseHint = if (probeCount > 1) "重试 ${probeCount - 1} · 查找 CarPlay" else ConnectionText.FIND_CARPLAY
                 lastProbeAt = now
                 if (probeAirplayOnCurrentWifi(ssid, probeCount, setup)) {
                     if (cancelled() || sessionStarting.get() || hasActiveTransport()) return@run
@@ -2170,7 +2170,7 @@ object SessionController {
             }
             if (!cancelled() && !sessionStarting.get() && pendingWatchGeneration.get() == generation) {
                 pendingWaitGaveUp = true
-                phaseHint = "等待车机热点信息"
+                phaseHint = ConnectionText.WAIT_HOTSPOT
             }
         }
     }
@@ -2353,7 +2353,7 @@ object SessionController {
             val reason = if (sender != null) "导航发送器已停止" else client.navigationUnavailableReason
             if (reason != null && currentClient === client && loggedNavigationUnavailable.compareAndSet(false, true)) {
                 appendLog("ALT-AUDIO-PROBE: dropped 9241 PCM because 101 is not active, reason=$reason bytes=$size")
-                uiHintSink?.invoke("独立导航语音不可用，$reason")
+                uiHintSink?.invoke("独立导航语音不可用，详见运行日志")
             }
         }
     }
@@ -2380,7 +2380,7 @@ object SessionController {
         val needPort = !AirPlayEndpointPorts.valid(effective.airPlayPort)
         if (!needHost && !needPort) return effective
 
-        phaseHint = "正在查找 CarPlay"
+        phaseHint = ConnectionText.FIND_CARPLAY
         appendLog(">>> [$source] 0x4301 端点不完整（port=${effective.airPlayPort} ips=${effective.ipAddresses}），取 mDNS 车机 _airplay._tcp…")
         // 用常驻发现器的缓存（绑网时已开始后台发现，通常此时已命中）。
         // 此前现起一次发现并硬重试 3×6s：车机 mDNS 稳定时白等，不稳定时又拖满 18s。
@@ -2728,8 +2728,8 @@ object SessionController {
             }
             appendLog("CONNECT-DIAG: $flowScope network-bound result=$bound source=$source network=${wifiConnector?.currentNetwork}")
             if (!bound) {
-                phaseHint = "请在 WLAN 中加入车机热点"
-                appendLog(">>> [$source] 手机当前不在该热点，请在 WLAN 中加入「${endpoint.ssid}」")
+                phaseHint = ConnectionText.JOIN_WIFI
+                appendLog(">>> [$source] 手机当前不在该热点，请在 Wi-Fi 设置中连接「${endpoint.ssid}」")
                 // 这一轮到此为止（没有配对线程会接手），必须自己收尾，否则只有「本轮开始」。
                 connectBudget.end(
                     cause = "手机没加入车机热点 \"${endpoint.ssid}\"",
@@ -2950,7 +2950,7 @@ object SessionController {
                     // （典型：连着 DiPlay 测试台时不再噪音式探测 Audi）。会话结束/断开时解除。
                     mutate { BtSessionGate.sessionActive = true }
                     // 第一阶段：保持 BT 在位直接配对 + SETUP（协议上正确的形态）
-                    phaseHint = "正在连接 CarPlay 服务"
+                    phaseHint = "正在连接 CarPlay"
                     connectBudget.enter(ConnectStage.PAIRING)
                     val client = newClient()
                     if (attemptCancelled()) { client.dispose(); return@run }
@@ -3225,7 +3225,7 @@ object SessionController {
                                                         mutate {
                                                             if (projectionCurrent() && videoSender?.isRunning != true) {
                                                                 ScreenDimmer.setSessionActive(false)
-                                                                phaseHint = "画面连接已中断"
+                                                                phaseHint = "画面已中断"
                                                             }
                                                         }
                                                     }
@@ -3373,8 +3373,8 @@ object SessionController {
                                         (if (eventChannelOk) "已连上" else "不通") +
                                         "）",
                                 )
-                                phaseHint = "画面连接失败"
-                                uiHintSink?.invoke("画面连接失败")
+                                phaseHint = ConnectionText.VIDEO_FAILED
+                                uiHintSink?.invoke(ConnectionText.VIDEO_FAILED)
                                 runCatching { client.close() }
                             }
                         } else {
@@ -3382,9 +3382,9 @@ object SessionController {
                             // AirPlayClient.runSetup 的 deviceID 说明）。主动关闭控制通道：
                             // 否则接收端要等约 45s 视频超时才拆 BT 链路，用户只看到
                             // 「连上之后自动断开」，无从判断是会话建立失败。
-                            phaseHint = "CarPlay 会话建立失败"
+                            phaseHint = ConnectionText.SESSION_FAILED
                             appendLog("AIRPLAY: 会话建立失败——主动关闭控制通道，本轮结束")
-                            uiHintSink?.invoke("CarPlay 会话建立失败")
+                            uiHintSink?.invoke(ConnectionText.SESSION_FAILED)
                             runCatching { client.close() }
                         }
                     }
@@ -3522,7 +3522,7 @@ object SessionController {
         }
         if (cancelled()) return
         val deadline = android.os.SystemClock.uptimeMillis() + CAR_WIFI_BIND_WAIT_MS
-        phaseHint = "等待加入车机热点"
+        phaseHint = "等待连接车机热点"
         while (android.os.SystemClock.uptimeMillis() < deadline && !cancelled()) {
             if (carWifiReady(wifi.ssid) || currentWifiStatus().second == wifi.ssid) {
                 if (cancelled()) return

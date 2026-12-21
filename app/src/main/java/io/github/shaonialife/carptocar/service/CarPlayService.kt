@@ -377,13 +377,13 @@ class CarPlayService : Service() {
     private fun notificationState(): NotificationState {
         val streaming = SessionController.isStreaming()
         if (!streaming && checkingStart && !connectionActive()) {
-            return NotificationState(getString(R.string.connection_status_connecting), getString(R.string.widget_checking), false, null, "取消")
+            return NotificationState(getString(R.string.connection_status_connecting), getString(R.string.widget_checking), false, null, getString(R.string.widget_cancel))
         }
         val connecting = !streaming && connectionActive()
         val status = SessionController.connectionText(streaming, connecting)
         return NotificationState(
             getString(status.title), status.detail, streaming || connecting, status.compact,
-            if (connecting) "取消" else "断开", status.recovery,
+            getString(if (connecting) R.string.widget_cancel else R.string.widget_disconnect), status.recovery,
         )
     }
 
@@ -398,7 +398,7 @@ class CarPlayService : Service() {
                     // DEFAULT 常驻通知栏有图标，但通道里不给声音、不给震动。
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ).apply {
-                    description = "连接车机期间常驻，可在此直接断开"
+                    description = "显示连接状态，可随时断开"
                     setShowBadge(false)
                     setSound(null, null)
                     enableVibration(false)

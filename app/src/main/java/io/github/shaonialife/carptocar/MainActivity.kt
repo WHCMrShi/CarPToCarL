@@ -66,16 +66,7 @@ class MainActivity : AppCompatActivity() {
     private enum class HeroState { IDLE, CONNECTING, CONNECTED }
 
     private companion object {
-        /** 本机蓝牙地址未填写：英雄卡副标题与输入框下方提示共用同一句。 */
-        const val HINT_MAC_MISSING = "请先保存本机蓝牙地址"
-
-        /** 未填写时被拦下的 Snackbar 文案。 */
-        const val TIP_MAC_MISSING = "请在「连接准备」中保存本机蓝牙地址"
-
-        /** 地址就绪时的英雄卡副标题（与「未填写」提示互斥）。 */
-        const val HINT_IDLE_READY = "点击下方按钮发起连接"
-
-        /** 「启动连接」被门禁拦下时的视觉强度（不透明度）。 */
+        /** 「连接车机」被门禁拦下时的视觉强度（不透明度）。 */
         const val CTA_BLOCKED_ALPHA = 0.45f
         const val KEY_MUTE_MEDIA_QUALITY = "mute_media_quality_prompt"
     }
@@ -155,19 +146,19 @@ class MainActivity : AppCompatActivity() {
         }
         val candidate = prompt.candidate
         val message = when {
-            candidate != null -> "请确认「$candidate」是车机热点"
-            prompt.expected != null -> "请在 WLAN 中加入「${prompt.expected}」"
-            else -> "请在 WLAN 中加入车机热点，再返回确认"
+            candidate != null -> "「$candidate」是车机热点吗？"
+            prompt.expected != null -> "请在 Wi-Fi 设置中连接「${prompt.expected}」"
+            else -> "${ConnectionText.JOIN_WIFI}，再返回确认"
         }
         val actions = buildList {
             add(DarkMessageDialog.Action("继续等待") { decision.complete(null) })
-            add(DarkMessageDialog.Action("打开 WLAN 设置") {
+            add(DarkMessageDialog.Action("打开 Wi-Fi 设置") {
                 if (decision.complete(SessionController.WifiChoice.SETTINGS)) {
                     runCatching { startActivity(Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)) }
-                        .onFailure { snack("无法打开 WLAN 设置") }
+                        .onFailure { snack("无法打开 Wi-Fi 设置") }
                 }
             })
-            if (candidate != null) add(DarkMessageDialog.Action("确认车机热点", DarkMessageDialog.Emphasis.PRIMARY) {
+            if (candidate != null) add(DarkMessageDialog.Action("确认", DarkMessageDialog.Emphasis.PRIMARY) {
                 decision.complete(SessionController.WifiChoice.USE_CURRENT)
             })
         }
@@ -281,7 +272,7 @@ class MainActivity : AppCompatActivity() {
      * - 启动残留扫描进行中 / 有残留待确认 → 等 [detectResidualDisplays] 收尾续上
      * - 已在连接/已连接 → 不重复发起。
      *
-     * 走的是和手动点「启动连接」完全相同的链路（权限 → 蓝牙开关 → WLAN → 会话），
+     * 走的是和手动点「连接车机」完全相同的链路（权限 → 蓝牙开关 → WLAN → 会话），
      * [SessionController.startConnection] 本身幂等，不会双开。
      */
     private fun maybeAutoConnect() {
@@ -309,19 +300,19 @@ class MainActivity : AppCompatActivity() {
         if (permissionGuide.active) return
         val missing = ConnectionRequirement.missing(this)
         if (missing == ConnectionRequirement.PERMISSIONS) {
-            snack("请在设置中允许附近设备和精确位置", 3_600L)
+            snack(getString(R.string.widget_permissions_hint), 3_600L)
             return
         }
         if (missing == ConnectionRequirement.LOCATION) {
             DarkMessageDialog.show(
                 activity = this,
-                title = "需要开启位置服务",
+                title = getString(R.string.widget_location_hint),
                 message =
-                    "请开启位置服务以识别车机热点（不读取手机坐标）",
+                    "仅用于识别车机热点，不读取坐标。",
                 actions =
                     listOf(
-                        DarkMessageDialog.Action("取消") {},
-                        DarkMessageDialog.Action("去开启", DarkMessageDialog.Emphasis.PRIMARY) {
+                        DarkMessageDialog.Action(getString(R.string.cancel)) {},
+                        DarkMessageDialog.Action(getString(R.string.open_settings), DarkMessageDialog.Emphasis.PRIMARY) {
                             runCatching {
                                 startActivity(
                                     android.content.Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS),
@@ -336,12 +327,12 @@ class MainActivity : AppCompatActivity() {
         if (missing == ConnectionRequirement.BLUETOOTH) {
             DarkMessageDialog.show(
                 activity = this,
-                title = "蓝牙未开启",
-                message = "请开启手机蓝牙并与车机配对",
+                title = getString(R.string.widget_bluetooth_hint),
+                message = "开启后请与车机配对。",
                 actions =
                     listOf(
-                        DarkMessageDialog.Action("取消") {},
-                        DarkMessageDialog.Action("去开启蓝牙", DarkMessageDialog.Emphasis.PRIMARY) {
+                        DarkMessageDialog.Action(getString(R.string.cancel)) {},
+                        DarkMessageDialog.Action(getString(R.string.open_settings), DarkMessageDialog.Emphasis.PRIMARY) {
                             runCatching {
                                 startActivity(
                                     android.content.Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS),
@@ -363,7 +354,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 「启动连接」放行检查。
+     * 「连接车机」放行检查。
      *
      * 旧实现这里是 Shizuku 硬门禁（虚拟屏/注入都靠它）。2026-10-24 起 Shizuku 依赖
      * 整体移除，画面唯一来源是本机 CarLife 直通。
@@ -380,9 +371,9 @@ class MainActivity : AppCompatActivity() {
         if (!requireBluetoothMac()) return
         if (TargetDevicePrefs.get(this) == null) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                snack("请先授予附近设备权限，再选择目标车机", 3_600L)
+                snack(getString(R.string.nearby_permission), 3_600L)
             } else {
-                snack("请在「连接准备」中选择目标车机", 3_600L)
+                snack(getString(R.string.target_missing_hint), 3_600L)
             }
             return
         }
@@ -401,7 +392,7 @@ class MainActivity : AppCompatActivity() {
             ?: DeviceIdentity.cachedBluetoothMac()?.takeIf { it != DeviceIdentity.PLACEHOLDER_MAC }
 
     /**
-     * 本机蓝牙地址门禁：未填写就拦下「启动连接」并告知用户。
+     * 本机蓝牙地址门禁：未填写就拦下「连接车机」并告知用户。
      *
      * @return true = 地址已就绪，可以继续；false = 未填写，已提示并中止本次启动。
      */
@@ -411,8 +402,8 @@ class MainActivity : AppCompatActivity() {
         refreshConnectionGate()
         if (mac != null) return true
 
-        snack(TIP_MAC_MISSING, 3_600L)
-        log("MAC: 本机蓝牙地址未填写——已拦截本次「启动连接」")
+        snack(getString(R.string.widget_identity_hint), 3_600L)
+        log("MAC: 本机蓝牙地址未填写——已拦截本次「连接车机」")
         // 焦点落到输入框并滚到可视区，用户下一步该做什么一眼可见
         macInput.requestFocus()
         macInput.post {
@@ -435,17 +426,17 @@ class MainActivity : AppCompatActivity() {
         if (heroState == HeroState.IDLE) {
             val hint = missingConnectionHint()
             ctaButton.alpha = if (hint != null) CTA_BLOCKED_ALPHA else 1f
-            if (pendingResidualDisplays == null) heroSubline.text = hint ?: HINT_IDLE_READY
+            if (pendingResidualDisplays == null) heroSubline.text = hint ?: getString(R.string.connection_ready)
         }
     }
 
     private fun missingConnectionHint(): String? = when {
-        effectiveBluetoothMac() == null -> HINT_MAC_MISSING
+        effectiveBluetoothMac() == null -> getString(R.string.widget_identity_hint)
         TargetDevicePrefs.get(this) == null -> getString(R.string.target_missing_hint)
         else -> null
     }
 
-    /** 「启动连接」主体（权限已在 [ensureBluetoothReady] 里一次申请完；会话启动交给 [SessionController]，幂等不双开）。 */
+    /** 「连接车机」主体（权限已在 [ensureBluetoothReady] 里一次申请完；会话启动交给 [SessionController]，幂等不双开）。 */
     private fun startConnectionNow() {
         runOnUiThread { SessionController.startConnection(this) }
     }
@@ -674,7 +665,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 resolved == DeviceIdentity.PLACEHOLDER_MAC -> {
                     macInput.setText("")
-                    snack("已清除手填地址，改用自动识别")
+                    snack("已改用自动识别")
                     log("MAC: 已清除手填地址，当前自动解析=${DeviceIdentity.PLACEHOLDER_MAC}（接收端会拒绝）")
                 }
                 else -> {
@@ -684,13 +675,13 @@ class MainActivity : AppCompatActivity() {
                     log("MAC: 本机蓝牙地址已设为 $resolved（0x4300/SETUP/ctrl 广播都用它）")
                 }
             }
-            // 保存/清除都直接影响「启动连接」门禁，立刻同步连接提示与按钮状态
+            // 保存/清除都直接影响「连接车机」门禁，立刻同步连接提示与按钮状态
             refreshConnectionGate()
         }
 
         findViewById<TextView>(R.id.btnClearWifiMemory).setOnClickListener {
             if (SessionController.clearRememberedWifi(this)) snack("已清除车机热点记忆")
-            else snack("请先断开连接再清除车机热点记忆")
+            else snack("请先断开连接再清除记忆")
         }
         // 启动连接前必须选定目标车机
         btnPickTarget.setOnClickListener { showTargetPicker() }
@@ -738,8 +729,8 @@ class MainActivity : AppCompatActivity() {
         // 版本号走运行时读取：BuildConfig.VERSION_NAME 会被 Kotlin 折叠成字面量，
         // 改版本号后增量编译不重编本类时，日志会印上一版的号（1.2.13 踩过一次）。
         log("CarPToCarL ${AppVersion.nameWithTag(this)}（画面=本地劫持 CarLife · 音频=PCM 直通）就绪")
-        log("真车：蓝牙配对后选择车机，点「启动连接」")
-        log("测试台：两台手机蓝牙配对 -> 备用机跑 xcertplay 无线模式 -> 点「启动连接」等待回连")
+        log("真车：蓝牙配对后选择车机，点「连接车机」")
+        log("测试台：两台手机蓝牙配对 -> 备用机跑 xcertplay 无线模式 -> 点「连接车机」等待回连")
         // 接收端（WinPlay 等）按真实蓝牙地址过滤设备：解析不到就等于注定 SETUP 403，
         // 必须在启动时就明确告知，而不是让用户对着「接收端拒绝了会话」无从上手。
         val identityMac = DeviceIdentity.bluetoothMac(this)
@@ -794,7 +785,7 @@ class MainActivity : AppCompatActivity() {
         // 启动残留屏检查进行中：状态与副标题临时切换为检查提示
         if (s == HeroState.IDLE && startupCheckRunning) {
             heroStateText.text = "检查中"
-            heroSubline.text = "正在检查残留屏"
+            heroSubline.text = "检查残留屏"
         }
         updateCarLifeCard(status)
         updateMediaQualityPrompt()
@@ -871,20 +862,20 @@ class MainActivity : AppCompatActivity() {
                 heroStateText.setText(R.string.connection_status_idle)
                 val pending = pendingResidualDisplays
                 val hint = missingConnectionHint()
-                heroSubline.text = if (pending != null) "待清理 ${pending.size} 个残留屏" else hint ?: HINT_IDLE_READY
+                heroSubline.text = if (pending != null) "待清理 ${pending.size} 个残留屏" else hint ?: getString(R.string.connection_ready)
                 styleCta(
                     R.drawable.bg_cta_fill,
                     R.color.m3_on_primary,
                     R.drawable.ic_play,
-                    "启动连接",
+                    getString(R.string.widget_connect),
                     blocked = hint != null,
                 )
             }
             HeroState.CONNECTING -> {
-                styleCta(R.drawable.bg_cta_fill, R.color.m3_on_primary, R.drawable.ic_close, "长按取消")
+                styleCta(R.drawable.bg_cta_fill, R.color.m3_on_primary, R.drawable.ic_close, getString(R.string.hold_action, getString(R.string.widget_cancel)))
             }
             HeroState.CONNECTED -> {
-                styleCta(R.drawable.bg_cta_disconnect, android.R.color.white, R.drawable.ic_power, "长按断开")
+                styleCta(R.drawable.bg_cta_disconnect, android.R.color.white, R.drawable.ic_power, getString(R.string.hold_action, getString(R.string.widget_disconnect)))
             }
         }
 
@@ -947,7 +938,7 @@ class MainActivity : AppCompatActivity() {
         val btGranted =
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
                 PackageManager.PERMISSION_GRANTED
-        btDesc.text = TargetDevicePrefs.get(this)?.name ?: "未指定车机"
+        btDesc.text = TargetDevicePrefs.get(this)?.name ?: getString(R.string.no_target)
         btnPickTarget.visibility = if (btGranted) View.VISIBLE else View.GONE
     }
 
@@ -983,8 +974,7 @@ class MainActivity : AppCompatActivity() {
             } else if (!granted) {
                 pendingTargetScan = false
                 targetPicker?.let { _ ->
-                    updatePickerStatus("请在设置中允许「附近的设备」权限后重试", warn = true)
-                    pickerToast("请允许「附近的设备」权限后重试")
+                    pickerNotice(getString(R.string.nearby_permission))
                 }
             }
         }
@@ -1007,7 +997,7 @@ class MainActivity : AppCompatActivity() {
                 null
             }
         if (adapter == null || !adapter.isEnabled) {
-            snack("请先开启蓝牙")
+            snack(getString(R.string.widget_bluetooth_hint))
             return
         }
         val view = layoutInflater.inflate(R.layout.dialog_target_picker, null)
@@ -1116,12 +1106,12 @@ class MainActivity : AppCompatActivity() {
                 PackageManager.PERMISSION_GRANTED
         if (!granted) {
             if (permissionGuide.attempted(Manifest.permission.BLUETOOTH_SCAN)) {
-                updatePickerStatus("扫描权限未开启，请在系统设置中补充", warn = true)
+                updatePickerStatus(getString(R.string.nearby_permission), warn = true)
                 return
             }
             permissionGuide.markAttempted(listOf(Manifest.permission.BLUETOOTH_SCAN))
             pendingTargetScan = true
-            updatePickerStatus("需要「附近的设备」权限才能扫描", warn = true)
+            updatePickerStatus(getString(R.string.nearby_permission), warn = true)
             targetScanPermissionLauncher.launch(Manifest.permission.BLUETOOTH_SCAN)
             return
         }
@@ -1133,7 +1123,7 @@ class MainActivity : AppCompatActivity() {
                 .toSet()
         scannedTargets.clear()
         scannedList.removeAllViews()
-        updatePickerStatus("正在扫描附近的蓝牙设备")
+        updatePickerStatus(getString(R.string.scanning))
         stopTargetScan()
         val receiver =
             object : BroadcastReceiver() {
@@ -1176,7 +1166,7 @@ class MainActivity : AppCompatActivity() {
                 false
             }
         if (!started) {
-            updatePickerStatus("请开启蓝牙后重新扫描", warn = true)
+            updatePickerStatus(getString(R.string.widget_bluetooth_hint), warn = true)
         } else {
             log("BT-SCAN: 开始扫描附近蓝牙设备")
         }
@@ -1202,7 +1192,7 @@ class MainActivity : AppCompatActivity() {
         // 扫描仍在继续：状态行保留并计数，用户知道还可以继续等其它设备。
         // 发现新设备只更新计数，保持当前列表位置。
         dialog.findViewById<TextView>(R.id.scanStatus)?.apply {
-            text = "继续扫描中，已发现 ${scannedTargets.size} 台未配对设备"
+            text = "扫描中，发现 ${scannedTargets.size} 台未配对设备"
             setTextColor(getColor(R.color.m3_mono_dim))
             visibility = View.VISIBLE
         }
@@ -1240,11 +1230,11 @@ class MainActivity : AppCompatActivity() {
             }
         if (ok) {
             log("BT-PAIR: 已发起与「$name」($address) 的配对——请在系统弹窗确认")
-            pickerNotice("请在系统弹窗确认配对「$name」")
+            pickerNotice("请确认配对「$name」")
         } else {
             pendingBondAddress = null
             log("BT-PAIR: 配对「$name」($address) 发起失败（设备可能已配对或蓝牙忙）")
-            pickerNotice("请到系统蓝牙设置中手动配对")
+            pickerNotice("请在蓝牙设置中手动配对")
         }
     }
 
@@ -1341,7 +1331,7 @@ class MainActivity : AppCompatActivity() {
         )
         refreshConnectionGate()
         WideConnectionWidget.clearSetupHint(this)
-        snack("目标已设为「$name」")
+        snack("已选择车机「$name」")
         updateReadyRow()
     }
 
@@ -1409,7 +1399,7 @@ class MainActivity : AppCompatActivity() {
      * 导出日志到「下载/CarPToCarL/」并弹窗告知位置。
      */
     private fun exportLogFile(scope: LogExporter.Scope = LogExporter.Scope.CURRENT_SESSION) {
-        snack(if (scope == LogExporter.Scope.ALL) "正在导出全部日志" else "正在导出本次启动的日志")
+        snack(if (scope == LogExporter.Scope.ALL) "正在导出全部日志" else "正在导出本次日志")
         val fallback = SessionController.logText()
         Bg.run("export-log") {
             val result = LogExporter.export(applicationContext, fallback, scope)
@@ -1422,16 +1412,16 @@ class MainActivity : AppCompatActivity() {
                 log("日志已导出（${scope.label}）: ${result.displayPath}（${result.bytes} 字节）")
                 val scopeNote =
                     if (scope == LogExporter.Scope.CURRENT_SESSION) {
-                        "本次启动日志 · 长按导出留存历史"
+                        "本次启动 · 长按导出全部日志"
                     } else {
-                        "全部留存日志 · 无固定天数"
+                        "全部留存日志"
                     }
                 DarkMessageDialog.show(
                     this,
                     title = "日志已导出",
                     message =
-                        "${result.displayPath}\n\n" +
-                            "文件大小：${formatBytes(result.bytes)}\n$scopeNote",
+                        "${result.displayPath}\n" +
+                            "${formatBytes(result.bytes)} · $scopeNote",
                     actions =
                         listOf(
                             DarkMessageDialog.Action("打开文件") {
@@ -1440,7 +1430,7 @@ class MainActivity : AppCompatActivity() {
                             DarkMessageDialog.Action("打开文件夹") {
                                 openExportFolder(result.displayPath)
                             },
-                            DarkMessageDialog.Action("分享文件") {
+                            DarkMessageDialog.Action(getString(R.string.share_log)) {
                                 shareExportedFile(result.uri)
                             },
                             DarkMessageDialog.Action("关闭", onClick = {}),
@@ -1503,7 +1493,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
-        snack("请到「文件管理 → 下载 → CarPToCarL」查看", 5_000L)
+        snack("请打开「下载 → CarPToCarL」", 5_000L)
     }
 
     /** 用系统默认应用打开（多数 ROM 会落到文件管理器 / 文本查看器预览）。 */
@@ -1530,10 +1520,10 @@ class MainActivity : AppCompatActivity() {
             snack("请按路径打开：$displayPath", 5_000L)
             return
         }
-        snack("请用文件管理器打开已导出的日志", 5_000L)
+        snack("请用文件管理器打开日志", 5_000L)
     }
 
-    /** 分享日志文件（微信/QQ/邮件等），内容 URI 带临时读权限。 */
+    /** 分享日志（微信/QQ/邮件等），内容 URI 带临时读权限。 */
     private fun shareExportedFile(uri: Uri) {
         val send =
             Intent(Intent.ACTION_SEND).apply {
@@ -1541,7 +1531,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-        runCatching { startActivity(Intent.createChooser(send, "分享日志文件")) }
+        runCatching { startActivity(Intent.createChooser(send, getString(R.string.share_log))) }
             .onFailure { snack("没有可分享的应用") }
     }
 
@@ -1571,7 +1561,7 @@ class MainActivity : AppCompatActivity() {
         // 改文本前已在底部（或用户上翻阅读中）：决定本次是否自动跟底
         val follow = consoleAtBottom()
         logText.text =
-            if (SessionController.logEnabled) text else "实时显示已关闭，文件日志仍在记录"
+            if (SessionController.logEnabled) text else "已隐藏日志，仍在记录"
         logText.post {
             if (!SessionController.logEnabled) {
                 logText.scrollTo(0, 0)
@@ -1721,9 +1711,9 @@ class MainActivity : AppCompatActivity() {
         if (isFinishing || isDestroyed) return
         DarkMessageDialog.show(
             activity = this,
-            title = "检测到残留虚拟屏",
+            title = getString(R.string.cleanup_displays),
             message =
-                "是否清理 ${residual.size} 个残留虚拟屏以释放显示资源？",
+                "清理 ${residual.size} 个残留屏，释放显示资源？",
             actions =
                 listOf(
                     DarkMessageDialog.Action("暂不") {},
@@ -1735,7 +1725,7 @@ class MainActivity : AppCompatActivity() {
                             val released = releaseDisplays(residual.map { it.first })
                             log("SHELL: 残留虚拟屏清理完成（释放 $released/${residual.size}）")
                             runOnUiThread {
-                                snack("已释放 $released/${residual.size} 个残留屏")
+                                snack("已清理 $released/${residual.size} 个残留屏")
                                 if (heroState == HeroState.IDLE) applyHeroState(HeroState.IDLE)
                             }
                         }

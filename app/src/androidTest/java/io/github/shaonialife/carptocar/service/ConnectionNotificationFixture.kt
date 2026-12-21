@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
+import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.SessionController
 
 /** Exercises both foreground notification variants without opening a vehicle connection. */
@@ -20,7 +21,7 @@ internal class ConnectionNotificationFixture(private val instrumentation: Instru
             val initial = awaitNotification(manager, "等待车机靠近")
             check(!initial.requestsLiveUpdate())
             check(initial.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == "未连接")
-            check(initial.notification.actions.map { it.title.toString() } == listOf("断开"))
+            check(initial.notification.actions.map { it.title.toString() } == listOf(targetContext.getString(R.string.widget_disconnect)))
 
             SessionController.phaseHint = "等待车机邀请"
             val ordinary = awaitNotification(manager, "等待车机邀请")
@@ -33,6 +34,7 @@ internal class ConnectionNotificationFixture(private val instrumentation: Instru
             }
             val live = awaitNotification(manager, "正在连接车机")
             check(live.requestsLiveUpdate())
+            check(live.notification.actions.map { it.title.toString() } == listOf(targetContext.getString(R.string.widget_cancel)))
             check(live.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == "连接中")
             checkStable(manager, live)
         } finally {

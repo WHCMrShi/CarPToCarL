@@ -219,11 +219,11 @@ class GridActivity : AppCompatActivity() {
         val missingDueToPermission =
             now != null && title == null && !MediaSessionsState.accessGranted
         panel.findViewById<TextView>(R.id.dashMediaTitle).text =
-            title ?: if (missingDueToPermission) "无法读取播放信息" else "未在播放"
+            title ?: if (missingDueToPermission) "无法读取播放信息" else getString(R.string.media_idle)
         panel.findViewById<TextView>(R.id.dashMediaArtist).text =
             artist
                 ?: when {
-                    missingDueToPermission -> "未授予「通知使用权」——请在系统设置中开启"
+                    missingDueToPermission -> "请在设置中开启通知使用权"
                     now?.playing == true -> "正在播放"
                     else -> ""
                 }

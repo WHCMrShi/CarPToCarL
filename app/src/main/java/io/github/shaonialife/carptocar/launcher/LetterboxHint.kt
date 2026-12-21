@@ -294,9 +294,9 @@ internal object LetterboxCardPainter {
         if (width < minWidthPx(density)) return null
         val (titleText, bodyText, buttonText) =
             when (state) {
-                LetterboxCardState.NORMAL -> Triple("横屏未生效", "仍是竖屏窗口", "强制重启")
+                LetterboxCardState.NORMAL -> Triple("横屏未生效", "重启应用重试", "强制重启")
                 LetterboxCardState.BUSY -> Triple("正在重启", "将以横屏打开", "请稍候")
-                LetterboxCardState.FAILED -> Triple("仍然竖屏", "可能不支持", "关闭")
+                LetterboxCardState.FAILED -> Triple("仍为竖屏", "或不支持横屏", "关闭")
             }
         val titlePaint = textPaint(TITLE_SP * density, TITLE_COLOR, bold = true)
         val bodyPaint = textPaint(BODY_SP * density, BODY_COLOR, bold = false)

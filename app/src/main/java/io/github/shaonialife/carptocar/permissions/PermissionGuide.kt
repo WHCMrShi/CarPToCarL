@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.media.MediaListenerService
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
 
@@ -75,7 +76,7 @@ internal class PermissionGuide(
                     finish()
                     return
                 }
-                show("连接权限", "请允许附近设备和精确位置。位置仅用于识别车机热点，不读取坐标。\n\n" +
+                show("连接权限", activity.getString(R.string.widget_permissions_hint) + "。位置仅用于识别车机热点，不读取坐标。\n" +
                     "通知和电话权限可选。电话用于显示信号和控制通话，不读取通讯录或通话记录。",
                     "开始设置", { moveNext(step); advance() }, { finish() })
             }
@@ -101,7 +102,7 @@ internal class PermissionGuide(
                 val switches = if (java.util.Locale.getDefault().language == "en") {
                     "Auto launch、Display pop-ups while in background"
                 } else "自启动、后台弹出界面"
-                show("自动启动设置", "${reminder}请开启以下选项（如有）\n$switches", "去设置", {
+                show("自动启动设置", "${reminder}如有以下选项，请开启\n$switches", activity.getString(R.string.open_settings), {
                     moveNext(step)
                     launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()),
                         Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS))
@@ -115,11 +116,11 @@ internal class PermissionGuide(
                 }
                 val (title, text) = when (step) {
                     PermissionGuidePlan.OVERLAY -> "悬浮窗（可选）" to "允许显示在其他应用上层，用于暗幕和后台打开车联。"
-                    PermissionGuidePlan.BATTERY -> "后台运行（可选）" to "忽略电池优化，减少自动连接受限。"
+                    PermissionGuidePlan.BATTERY -> "后台运行（可选）" to "忽略电池优化，便于自动连接。"
                     else -> "通知使用权（可选）" to
-                        "读取歌名和播放状态。另有电话权限时，车机可显示来电姓名和号码，并用方向盘接听、拒接或挂断。"
+                        "读取歌名和播放状态。另有电话权限时，可显示来电姓名和号码，用方向盘接听、拒接或挂断。"
                 }
-                show(title, text, "去授权", {
+                show(title, text, activity.getString(R.string.open_settings), {
                     moveNext(step)
                     val intent = when (step) {
                         PermissionGuidePlan.OVERLAY -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri())

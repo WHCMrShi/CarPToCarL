@@ -11,6 +11,13 @@ internal data class ConnectionText(
 ) {
     companion object {
         const val WAIT_CAR = "等待车机"
+        const val WAIT_RESPONSE = "等待车机响应"
+        const val WAIT_HOTSPOT = "等待车机热点信息"
+        const val FIND_CARPLAY = "正在查找 CarPlay"
+        const val JOIN_WIFI = "请在 Wi-Fi 设置中连接车机热点"
+        const val WIFI_LOST = "车机热点已断开"
+        const val VIDEO_FAILED = "画面连接失败"
+        const val SESSION_FAILED = "CarPlay 会话建立失败"
         const val WAIT_VIDEO = "等待 CarLife 画面"
         const val AUDIO_FAILED = "主音频未就绪，请断开重连"
         const val RETRY_STOPPED = "请取消后重连"
