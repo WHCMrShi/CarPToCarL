@@ -33,6 +33,33 @@ class CarApproachPolicyTest {
     )
 
     @Test
+    fun onlyCurrentAttemptMayContinueAfterBackgroundChecks() {
+        fun current(
+            trigger: Long = 123L,
+            latest: Long = 123L,
+            enabled: Boolean = true,
+            connected: Boolean = true,
+            suppressed: Boolean = false,
+        ) = CarApproachPolicy.isCurrent(trigger, latest, enabled, connected, suppressed)
+
+        assertTrue(current())
+        assertFalse(current(trigger = 0L, latest = 0L))
+        assertFalse(current(latest = 124L))
+        assertFalse(current(connected = false))
+        assertFalse(current(enabled = false))
+        assertFalse(current(suppressed = true))
+    }
+
+    @Test
+    fun explicitWidgetClickTakesPriorityAndDuplicateTriggersCoalesce() {
+        assertFalse(CarApproachPolicy.mayReplacePending(null, null))
+        assertFalse(CarApproachPolicy.mayReplacePending(null, 123L))
+        assertFalse(CarApproachPolicy.mayReplacePending(123L, 123L))
+        assertTrue(CarApproachPolicy.mayReplacePending(123L, null))
+        assertTrue(CarApproachPolicy.mayReplacePending(123L, 124L))
+    }
+
+    @Test
     fun `目标车机靠近且空闲时触发`() {
         assertEquals(CarApproachPolicy.Decision.TRIGGER, decide())
     }

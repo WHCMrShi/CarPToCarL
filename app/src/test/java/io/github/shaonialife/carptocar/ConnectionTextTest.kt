@@ -22,9 +22,9 @@ class ConnectionTextTest {
 
     @Test fun manualWirelessAndRetryUseDifferentGuidance() {
         fun message(hint: RecoveryHint) = ConnectionText.resolve(true, false, true, null, hint).detail
-        assertEquals("请在手机车联中选择原无线车辆", message(RecoveryHint.AUTO_OPEN_OFF))
-        assertEquals("请解锁手机并返回应用继续连接", message(RecoveryHint.RETURN_TO_APP))
-        assertEquals("手机车联未接入，可在应用内重试", message(RecoveryHint.RETRY_AVAILABLE))
+        assertEquals("请在车联中选原无线车辆", message(RecoveryHint.AUTO_OPEN_OFF))
+        assertEquals("请解锁并返回应用", message(RecoveryHint.RETURN_TO_APP))
+        assertEquals("车联未接入，可在应用内重试", message(RecoveryHint.RETRY_AVAILABLE))
     }
 
     @Test fun idleAndPreparingHaveDifferentDefaults() {

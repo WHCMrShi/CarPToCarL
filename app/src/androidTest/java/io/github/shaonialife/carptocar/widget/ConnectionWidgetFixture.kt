@@ -83,7 +83,7 @@ internal class ConnectionWidgetFixture(private val instrumentation: Instrumentat
             main {
                 if (CarPlayService.connectionActive()) {
                     CarIdleGuard.shutdown(context, "结束桌面组件连接测试", killProcess = false, suppressAutoStart = false)
-                } else if (CarPlayService.checkingWidgetStart) {
+                } else if (CarPlayService.checkingStart) {
                     CarPlayService.stop(context)
                 }
             }
@@ -117,7 +117,7 @@ internal class ConnectionWidgetFixture(private val instrumentation: Instrumentat
         widget.findViewById<TextView>(R.id.widget_action)?.text == context.getString(label)
 
     private fun awaitIdle(widget: AppWidgetHostView) = await("widget returns to idle") {
-        !CarPlayService.connectionActive() && !CarPlayService.checkingWidgetStart && hasAction(widget, R.string.widget_connect)
+        !CarPlayService.connectionActive() && !CarPlayService.checkingStart && hasAction(widget, R.string.widget_connect)
     }
 
     private fun capture(widget: AppWidgetHostView, size: String) {

@@ -11,47 +11,57 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import io.github.shaonialife.carptocar.EXTRA_CAR_APPROACH
 import io.github.shaonialife.carptocar.MainActivity
+import io.github.shaonialife.carptocar.carlife.CarLifeLauncher
 import io.github.shaonialife.carptocar.service.CarPlayService
-import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
+import io.github.shaonialife.carptocar.widget.WideConnectionWidget
 
-/**
- * 靠近车机自动启动（2026-10-30）——**静默检测**的实现方式。
- *
- * 为什么用系统 ACL 广播而不是扫描：
- * - 车机（尤其自带热点的车机）在进入范围后会**自己回连手机蓝牙**，系统随即发出
- *   `ACTION_ACL_CONNECTED`；这是「靠近」最准、最省电、且完全无声的信号。
- * - 主动 `startDiscovery()` 会持续占用射频、弹系统扫描提示、耗电，且 Android 12+
- *   还要 BLUETOOTH_SCAN 权限——与「静默」相悖，故本项目不用。
- * - 本接收器是**清单静态注册**：App 没打开、进程没起来也能收（系统投递时拉起进程），
- *   所以不需要常驻前台服务，也就没有常驻通知。
- *
- * ## 命中后做什么：只把 App 叫到前台，连接由前台发起
- *
- * 2026-10-30 实车反馈：本接收器原先还会「不等界面，直接在后台起一轮连接」。
- * 那样确实把链路建了起来，但**会话是残缺的**——车机端收不到任何数据。
- * 原因是整条管线并不只是 iAP2 拨号：CarLife 劫持、虚拟屏/编码器、以及
- * 界面侧的启动自检（残留虚拟屏清理、权限门禁）都挂在 Activity 这一路上，
- * 绕开界面直接连，握手能过，出流的那一段却起不来。
- *
- * 所以现在这里只做一件事：**把 App 带到前台**，并在 Intent 里带
- * [EXTRA_CAR_APPROACH]，前台据此重新武装「启动后自动连接」、走完整的
- * `ensureBluetoothReady → startConnection` 流程（含权限、自检、换流）。
- * 界面已经在后台时走 `onNewIntent`，只重新武装一次，不重建界面。
- *
- * 拉起失败（Android 10+ 的后台启动限制 / ROM 禁止自启动）时**不一定能立刻知道**：
- * 系统是静默拒绝的——不报错、界面就是不出现。所以拉起后会隔 3.5 秒核对
- * [AppUiPresence]：没盖到章就发一条「车机已靠近，但系统没让 App 到前台」的通知，
- * 告诉用户去开「显示在其他应用上层」。这一条是兜底，不是常态：权限给到位时它不会出现。
- *
- * 通知只在**失败**时发；成功时通知栏里那条是保活服务（CarPlayService）的，不会重复。
- */
+/** 只监听目标车机的系统蓝牙事件。后台优先用连接服务，不扫描、不轮询。 */
 class CarApproachReceiver : BroadcastReceiver() {
     companion object {
         private const val BLOCKED_CHANNEL_ID = "carplay_approach"
-
-        /** 「被系统拦下」提示的通知 id（[MainActivity] 起来后会主动撤掉它）。 */
         const val BLOCKED_NOTIFICATION_ID = 2
+
+        /** 服务启动受限时交给界面。系统可能静默拦截，提示由真正收到请求的界面撤销。 */
+        internal fun fallback(context: Context, trigger: Long, hint: Int? = null) {
+            if (!CarApproachPrefs.isCurrent(context, trigger) || CarPlayService.connectionActive()) return
+            val presence = CarLifeLauncher.presence(context)
+            if (presence.unlocked && (hint == null || presence.visible)) {
+                val launch = Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(EXTRA_CAR_APPROACH, trigger)
+                val submitted = runCatching { context.startActivity(launch) }
+                    .onFailure { DebugFileLog.append(context, "APPROACH: 界面启动失败 ${it.javaClass.simpleName}") }
+                if (presence.visible && submitted.isSuccess) return
+            }
+            runCatching { notifySetup(context, hint) }
+                .onFailure { DebugFileLog.append(context, "APPROACH: 通知失败 ${it.javaClass.simpleName}") }
+        }
+
+        private fun notifySetup(context: Context, hint: Int?) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(BLOCKED_CHANNEL_ID, "靠近车机提示", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    setShowBadge(false)
+                    setSound(null, null)
+                },
+            )
+            val open = PendingIntent.getActivity(
+                context, BLOCKED_NOTIFICATION_ID,
+                Intent(context, MainActivity::class.java).setAction(WideConnectionWidget.ACTION_SETUP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            manager.notify(
+                BLOCKED_NOTIFICATION_ID,
+                NotificationCompat.Builder(context, BLOCKED_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                    .setContentTitle("已检测到车机，等待连接")
+                    .setContentText(hint?.let { context.getString(it) } ?: "后台启动受限，点此连接")
+                    .setContentIntent(open)
+                    .setAutoCancel(true)
+                    .build(),
+            )
+        }
     }
 
     override fun onReceive(
@@ -73,6 +83,7 @@ class CarApproachReceiver : BroadcastReceiver() {
         val address = addressOf(context, intent) ?: return
         if (!address.equals(target.address, ignoreCase = true)) return
         CarApproachPrefs.setAclConnected(context, false)
+        context.getSystemService(NotificationManager::class.java).cancel(BLOCKED_NOTIFICATION_ID)
         CarIdleGuard.check(context)
         if (CarApproachPrefs.suppressed(context) || CarApproachPrefs.lastTriggerAt(context) > 0L) {
             CarApproachPrefs.setSuppressed(context, false)
@@ -118,115 +129,21 @@ class CarApproachReceiver : BroadcastReceiver() {
             return
         }
 
-        // ---- 只做一件事：把界面叫到前台，连接交给前台 ----
-        // 顺序仍按「先动作、后写日志」：磁盘 IO 不挡在拉起界面前面。
-        CarApproachPrefs.markTriggered(context)
-        val launched = launchApp(context)
-        DebugFileLog.append(
-            context,
-            "APPROACH: 检测到目标车机「${target.name}」靠近——" +
-                if (launched) "已拉起 App，交给前台自动发起连接" else "拉起 App 被系统拒绝（需允许本应用「自启动/后台弹界面」）",
-        )
-    }
-
-    /**
-     * 把 App 带到前台。带 [EXTRA_CAR_APPROACH]，界面侧据此重新武装自动连接；
-     * Activity 已在后台时走 `onNewIntent`，不重建界面。
-     *
-     * @return true = 已成功把启动请求交给系统；false = 被后台启动限制拦下
-     */
-    private fun launchApp(context: Context): Boolean {
-        // 后台启动界面的豁免之一就是「持有显示在其他应用上层」——没有它，MagicOS 会
-        // 静默拦掉这次启动（不抛异常、界面不出现）。这里先留一条线索，事后看日志能一眼定因。
-        if (!android.provider.Settings.canDrawOverlays(context)) {
-            DebugFileLog.append(
-                context,
-                "APPROACH: 未授予「显示在其他应用上层」——系统可能拒绝后台打开界面（静默，不报错）",
-            )
+        val trigger = System.currentTimeMillis()
+        CarApproachPrefs.markTriggered(context, trigger)
+        if (CarLifeLauncher.presence(context).foregroundUnlocked) {
+            // 前台沿用启动自检和权限弹窗。
+            fallback(context, trigger)
+            return
         }
-        val launchedAt = System.currentTimeMillis()
-        val launch =
-            Intent(context, MainActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP,
-                )
-                putExtra(EXTRA_CAR_APPROACH, true)
-            }
-        val ok =
-            runCatching { context.startActivity(launch) }
-                .onFailure {
-                    // 后台启动 Activity 被系统拦截（Android 10+ 限制）：不弹通知、不刷日志，
-                    // App 下次被打开时仍会按「启动后自动连接」走一遍，功能不会丢。
-                    DebugFileLog.append(
-                        context,
-                        "APPROACH: 后台拉起 App 被系统拒绝（${it.javaClass.simpleName}）——请允许本应用「自启动/后台弹界面」",
-                    )
-                }.isSuccess
-        if (ok) verifyBroughtUp(context, launchedAt)
-        return ok
-    }
-
-    /**
-     * 核对「拉起是否真的生效」（2026-10-30）。
-     *
-     * 系统拦后台启动是**静默**的：不抛异常，界面就是不出现。用户看到的是
-     * 「车机连上了、手机什么都没有」。这里 3.5 秒后比对 [AppUiPresence] 的盖章，
-     * 没盖就发一条通知——至少让这次失败看得见、点得开，并说清要去开哪条权限。
-     */
-    private fun verifyBroughtUp(
-        context: Context,
-        launchedAt: Long,
-    ) {
-        Bg.run("approach-verify") {
-            Thread.sleep(3_500L)
-            if (AppUiPresence.lastBringUpAt >= launchedAt) return@run
-            DebugFileLog.append(
-                context,
-                "APPROACH: 系统没有让 App 到前台（后台启动被拦）——已发通知提示授权",
-            )
-            runCatching { notifyLaunchBlocked(context) }
+        try {
+            val service = Intent(context, CarPlayService::class.java).putExtra(EXTRA_CAR_APPROACH, trigger)
+            checkNotNull(context.startForegroundService(service))
+            DebugFileLog.append(context, "APPROACH: 目标车机已靠近，已请求后台连接")
+        } catch (error: RuntimeException) {
+            DebugFileLog.append(context, "APPROACH: 服务启动失败 ${error.javaClass.simpleName}，尝试前台连接")
+            fallback(context, trigger)
         }
-    }
-
-    private fun notifyLaunchBlocked(context: Context) {
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel(
-                    BLOCKED_CHANNEL_ID,
-                    "靠近车机提示",
-                    NotificationManager.IMPORTANCE_DEFAULT,
-                ).apply {
-                    description = "系统拦下后台打开界面时的提示"
-                    setShowBadge(false)
-                    setSound(null, null)
-                },
-            )
-        }
-        val open =
-            PendingIntent.getActivity(
-                context,
-                0,
-                Intent(context, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        val hint = "点此连接，或检查自启动和后台弹窗权限。"
-        manager.notify(
-            BLOCKED_NOTIFICATION_ID,
-            NotificationCompat
-                .Builder(context, BLOCKED_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                .setContentTitle("已检测到车机，等待连接")
-                .setContentText(hint)
-                .setContentIntent(open)
-                .setCategory(NotificationCompat.CATEGORY_ERROR)
-                .setAutoCancel(true)
-                .build(),
-        )
     }
 
     /** 读事件里的设备地址；缺 BLUETOOTH_CONNECT（Android 12+）时只留一行线索，不打扰。 */

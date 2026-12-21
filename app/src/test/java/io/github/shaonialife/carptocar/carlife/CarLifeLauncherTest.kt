@@ -192,6 +192,15 @@ class CarLifeLauncherTest {
     }
 
     @Test
+    fun backgroundUiRecoveryNeedsAnInteractiveUnlockedScreen() {
+        val background = CarLifeLauncher.Presence(visible = false, locked = false, interactive = true)
+        assertTrue(background.unlocked)
+        assertFalse(background.foregroundUnlocked)
+        assertFalse(background.copy(locked = true).unlocked)
+        assertFalse(background.copy(interactive = false).unlocked)
+    }
+
+    @Test
     fun retryRequiresVisibleInteractiveAndUnlockedTogetherInEitherOrder() {
         for (resumeFirst in listOf(false, true)) {
             val auto = CarLifeLaunchGate { true }

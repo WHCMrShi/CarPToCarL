@@ -137,7 +137,8 @@ internal object CarLifeLauncher {
 
     /** 每轮拨号和主线程提交前都重新采样，兼容 onResume 先于解锁。 */
     data class Presence(val visible: Boolean, val locked: Boolean, val interactive: Boolean) {
-        val foregroundUnlocked get() = visible && !locked && interactive
+        val unlocked get() = !locked && interactive
+        val foregroundUnlocked get() = visible && unlocked
     }
 
     fun presence(context: Context): Presence {

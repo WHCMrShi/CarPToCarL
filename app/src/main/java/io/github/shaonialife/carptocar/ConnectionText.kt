@@ -24,11 +24,11 @@ internal data class ConnectionText(
             streaming && recovery != null -> {
                 // 桌面组件在已连接时点击会断开，不能在共享文案里提示“点此继续”。
                 val (detail, compact) = when (recovery) {
-                    RecoveryHint.AUTO_OPEN_OFF -> "请在手机车联中选择原无线车辆" to "等待无线接入"
-                    RecoveryHint.RETURN_TO_APP -> "请解锁手机并返回应用继续连接" to "等待回到前台"
-                    RecoveryHint.STILL_WAITING -> "暂未接入，请检查手机车联" to "等待车联"
-                    RecoveryHint.OPEN_MANUALLY -> "请手动打开手机车联并连接" to "需手动连接"
-                    RecoveryHint.RETRY_AVAILABLE -> "手机车联未接入，可在应用内重试" to "可手动重试"
+                    RecoveryHint.AUTO_OPEN_OFF -> "请在车联中选原无线车辆" to "等待无线接入"
+                    RecoveryHint.RETURN_TO_APP -> "请解锁并返回应用" to "等待回到前台"
+                    RecoveryHint.STILL_WAITING -> "请检查手机车联" to "等待车联"
+                    RecoveryHint.OPEN_MANUALLY -> "请手动连接手机车联" to "需手动连接"
+                    RecoveryHint.RETRY_AVAILABLE -> "车联未接入，可在应用内重试" to "可手动重试"
                 }
                 ConnectionText(R.string.connection_status_connected, detail, compact, recovery)
             }

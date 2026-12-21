@@ -12,14 +12,18 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import io.github.shaonialife.carptocar.EXTRA_CAR_APPROACH
 import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.bt.AppUiPresence
+import io.github.shaonialife.carptocar.bt.CarApproachPolicy
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
+import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack.RecoveryHint
+import io.github.shaonialife.carptocar.carlife.CarLifeLauncher
 import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
@@ -30,11 +34,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * 前台保活服务：连接建立期间以 connectedDevice 类型常驻，
  * 防止 app 退到后台后被系统/MagicOS 省电策略杀死导致断连。
- * 连接由进程级 SessionController 持有。桌面小组件可直接从本服务启动同一轮连接流程。
+ * 连接由进程级 SessionController 持有。桌面小组件与靠近车机共用连接检查。
  *
  * ## 通知栏是这个服务的第二个职责：唯一「看得见、关得掉」的界面（2026-10-30）
  *
- * 靠近车机自动启动把界面拉成**后台运行**时（系统限制后台弹界面 / 屏幕锁着），
+ * 靠近车机从后台自动连接时，
  * 用户面前没有任何窗口，最近任务里也找不到——连接在跑，人却看不见，更没法停。
  * 所以常驻通知不能只是一行「运行中」：它必须能回答两个问题——
  *
@@ -48,6 +52,7 @@ class CarPlayService : Service() {
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var publishedNotificationState: NotificationState? = null
+    private var recoveryTrigger: Long? = null
 
     private data class NotificationState(
         val title: String, val text: String?, val promote: Boolean, val compact: String?, val action: String,
@@ -148,14 +153,24 @@ class CarPlayService : Service() {
         flags: Int,
         startId: Int,
     ): Int {
-        if (publishedNotificationState == null) enterForeground()
-        if (intent?.action == ACTION_WIDGET_CONNECT) {
-            connectFromWidget()
+        val trigger = intent?.getLongExtra(EXTRA_CAR_APPROACH, 0L)?.takeIf { it > 0L }
+        try {
+            if (publishedNotificationState == null) enterForeground()
+        } catch (error: RuntimeException) {
+            if (trigger == null) throw error
+            fileLog("APPROACH: 前台服务受限 ${error.javaClass.simpleName}，尝试前台连接")
+            stopSelf(startId)
+            CarApproachReceiver.fallback(this, trigger)
+            return START_NOT_STICKY
+        }
+        if (trigger != null || intent?.action == ACTION_WIDGET_CONNECT) {
+            connectAfterChecks(trigger)
         } else if (intent == null && !connectionActive()) {
             // A sticky restart restores neither the CarPlay sockets nor the user's click.
             stopSelf(startId)
             return START_NOT_STICKY
         } else {
+            recoveryTrigger = null
             startMonitoring()
         }
         return START_STICKY
@@ -185,38 +200,54 @@ class CarPlayService : Service() {
         uiHandler.postDelayed(freezeTick, FreezeWatch.DEFAULT_TICK_MS)
     }
 
-    private fun connectFromWidget() {
+    private fun connectAfterChecks(trigger: Long?) {
         if (connectionActive()) {
             startMonitoring()
             return
         }
-        if (pendingWidgetStart != null) return
-        val request = Any()
-        pendingWidgetStart = request
+        if (trigger != null && !CarApproachPrefs.isCurrent(this, trigger)) {
+            if (pendingStart == null) stopSelf()
+            return
+        }
+        pendingStart?.let { if (!CarApproachPolicy.mayReplacePending(it.trigger, trigger)) return }
+        val request = StartRequest(trigger)
+        pendingStart = request
         refreshNotification()
         WideConnectionWidget.refresh(this)
         // Automatic identity discovery can block on some phones. Never do it in a launcher update or on the main thread.
-        Bg.run("widget-connect") {
+        Bg.run("connection-check") {
             val hint = try {
-                widgetSetupHint()
+                setupHint()
             } catch (_: SecurityException) {
                 R.string.widget_permissions_hint
             } catch (_: RuntimeException) {
-                R.string.widget_checking
+                R.string.widget_setup
             }
             uiHandler.post {
-                if (pendingWidgetStart !== request) return@post
-                pendingWidgetStart = null
+                if (pendingStart !== request) return@post
+                pendingStart = null
                 if (connectionActive()) {
                     startMonitoring()
                     return@post
                 }
-                if (hint != null) {
-                    WideConnectionWidget.requireSetup(this, hint)
+                if (trigger != null && !CarApproachPrefs.isCurrent(this, trigger)) {
+                    fileLog("APPROACH: 靠近请求已失效")
                     stopSelf()
                     return@post
                 }
-                if (CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
+                if (hint != null) {
+                    WideConnectionWidget.requireSetup(this, hint)
+                    if (trigger != null) {
+                        fileLog("APPROACH: ${getString(hint)}")
+                        CarApproachReceiver.fallback(this, trigger, hint)
+                    }
+                    stopSelf()
+                    return@post
+                }
+                if (trigger == null && CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
+                recoveryTrigger = trigger
+                getSystemService(NotificationManager::class.java).cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
+                if (trigger != null) fileLog("APPROACH: 检查通过，后台发起连接")
                 SessionController.ensure(applicationContext)
                 SessionController.startConnection(applicationContext, foregroundServiceRunning = true)
                 WideConnectionWidget.clearSetupHint(this)
@@ -225,7 +256,7 @@ class CarPlayService : Service() {
         }
     }
 
-    private fun widgetSetupHint(): Int? = when (ConnectionRequirement.missing(this)) {
+    private fun setupHint(): Int? = when (ConnectionRequirement.missing(this)) {
         ConnectionRequirement.PERMISSIONS -> R.string.widget_permissions_hint
         ConnectionRequirement.LOCATION -> R.string.widget_location_hint
         ConnectionRequirement.BLUETOOTH -> R.string.widget_bluetooth_hint
@@ -257,7 +288,7 @@ class CarPlayService : Service() {
     }
 
     override fun onDestroy() {
-        pendingWidgetStart = null
+        pendingStart = null
         SessionController.onNotificationStateChanged = null
         publishedNotificationState = null
         uiHandler.removeCallbacks(notificationUpdate)
@@ -278,8 +309,9 @@ class CarPlayService : Service() {
 
     companion object {
         internal const val ACTION_WIDGET_CONNECT = "io.github.shaonialife.carptocar.widget.CONNECT"
-        @Volatile private var pendingWidgetStart: Any? = null
-        internal val checkingWidgetStart: Boolean get() = pendingWidgetStart != null
+        private class StartRequest(val trigger: Long?)
+        @Volatile private var pendingStart: StartRequest? = null
+        internal val checkingStart: Boolean get() = pendingStart != null
 
         internal fun connectionActive() = SessionController.connectionRequested ||
             SessionController.sessionStarting.get() || SessionController.isSessionRunning()
@@ -302,12 +334,12 @@ class CarPlayService : Service() {
         internal const val ACTION_VIEW_CARLIFE = "io.github.shaonialife.carptocar.action.VIEW_CARLIFE"
 
         fun start(context: Context) {
-            pendingWidgetStart = null
+            pendingStart = null
             context.startForegroundService(Intent(context, CarPlayService::class.java))
         }
 
         fun stop(context: Context) {
-            pendingWidgetStart = null
+            pendingStart = null
             context.stopService(Intent(context, CarPlayService::class.java))
         }
     }
@@ -317,6 +349,7 @@ class CarPlayService : Service() {
         val published = publishedNotificationState ?: return
         val state = notificationState()
         if (state == published) return
+        if (state.recovery == RecoveryHint.RETURN_TO_APP) recoverApproach()
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         runCatching {
             manager.notify(NOTIFICATION_ID, buildNotification(state))
@@ -324,9 +357,26 @@ class CarPlayService : Service() {
         }
     }
 
+    /** 只接手本轮已有会话。锁屏时保留通知，解锁后由用户点回应用。 */
+    private fun recoverApproach() {
+        val trigger = recoveryTrigger ?: return
+        recoveryTrigger = null
+        if (!SessionController.connectionRequested || !CarApproachPrefs.isCurrent(this, trigger)) return
+        val presence = CarLifeLauncher.presence(this)
+        if (presence.visible || !presence.unlocked) return
+        fileLog("APPROACH: 车联等待前台，尝试返回应用")
+        runCatching {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .setAction(ACTION_VIEW_CARLIFE)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.onFailure { fileLog("APPROACH: 返回应用失败 ${it.javaClass.simpleName}") }
+    }
+
     private fun notificationState(): NotificationState {
         val streaming = SessionController.isStreaming()
-        if (!streaming && checkingWidgetStart && !connectionActive()) {
+        if (!streaming && checkingStart && !connectionActive()) {
             return NotificationState(getString(R.string.connection_status_connecting), getString(R.string.widget_checking), false, null, "取消")
         }
         val connecting = !streaming && connectionActive()

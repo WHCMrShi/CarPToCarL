@@ -5,7 +5,7 @@ import android.content.Context
 /**
  * 「靠近车机自动启动」的偏好与运行时状态（2026-10-30）。
  *
- * 此开关控制后台收到目标车机蓝牙连接事件时是否拉起应用。
+ * 此开关控制收到目标车机蓝牙连接事件时是否自动连接。
  */
 object CarApproachPrefs {
     /**
@@ -46,8 +46,13 @@ object CarApproachPrefs {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENABLED, enabled)
+            .apply { if (!enabled) remove(KEY_LAST_TRIGGER) }
             .apply()
     }
+
+    internal fun isCurrent(context: Context, trigger: Long) = CarApproachPolicy.isCurrent(
+        trigger, lastTriggerAt(context), enabled(context), aclConnected(context), suppressed(context),
+    )
 
     /** 上次触发时刻（墙钟毫秒，0 = 从未触发）。 */
     fun lastTriggerAt(context: Context): Long =

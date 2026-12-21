@@ -52,9 +52,7 @@ import io.github.shaonialife.carptocar.util.SysShell
 import java.util.Locale
 
 /**
- * 「靠近车机」自动启动标记（2026-10-30）：由 [io.github.shaonialife.carptocar.bt.CarApproachReceiver]
- * 在检测到目标车机蓝牙靠近时放进 Intent。带这个标记进来 = 冷启动自动连接，
- * 也可以在 App 已在后台时重新武装一次自动连接（onNewIntent）。
+ * 目标车机靠近的触发时间。服务和前台接手时用它排除过期请求。
  */
 const val EXTRA_CAR_APPROACH = "io.github.shaonialife.carptocar.extra.CAR_APPROACH"
 
@@ -124,6 +122,7 @@ class MainActivity : AppCompatActivity() {
      * 英雄卡空闲）才真正发起。旋转/重建不会置位——[maybeAutoConnect] 全程幂等。
      */
     private var autoConnectRequested = false
+    private var approachTrigger: Long? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val heroTick: Runnable =
@@ -287,11 +286,20 @@ class MainActivity : AppCompatActivity() {
      */
     private fun maybeAutoConnect() {
         if (!autoConnectRequested || isFinishing || isDestroyed || permissionGuide.active) return
+        approachTrigger?.let {
+            if (!CarApproachPrefs.isCurrent(this, it) || CarPlayService.connectionActive()) {
+                autoConnectRequested = false
+                approachTrigger = null
+                return
+            }
+            if (!AppUiPresence.isVisible) return
+        }
         if (startupCheckRunning || pendingResidualDisplays != null) return
         if (CarPlayService.connectionActive()) return
         if (heroState != HeroState.IDLE) return
 
         autoConnectRequested = false
+        approachTrigger = null
         log("AUTOCONNECT: 启动后自动发起连接")
         proceedToConnect { ensureBluetoothReady { startConnectionNow() } }
     }
@@ -447,13 +455,6 @@ class MainActivity : AppCompatActivity() {
         permissionGuide.restore(savedInstanceState)
         setContentView(R.layout.activity_main)
         configureSystemBars()
-        // 告诉「靠近车机」那边：界面确实起来了（它据此判断后台启动有没有被系统拦下）
-        AppUiPresence.markBroughtUp()
-        // 起来就把「系统没让 App 到前台」那条提示撤掉——它已经没有意义了
-        runCatching {
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                .cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
-        }
 
         heroStateText = findViewById(R.id.heroStateText)
         btnResidualCleanup = findViewById(R.id.btnResidualCleanup)
@@ -556,7 +557,7 @@ class MainActivity : AppCompatActivity() {
         // maybeAutoConnect，所以真正的发起时机以自检完成为准，这里只是起步。
         // 恢复通知仅查看本机车联进度。旧通知不能解除手动断开或发起新投屏。
         if (intent?.action == CarPlayService.ACTION_VIEW_CARLIFE) return
-        val launchedByApproach = intent?.getBooleanExtra(EXTRA_CAR_APPROACH, false) == true
+        val launchedByApproach = intent?.hasExtra(EXTRA_CAR_APPROACH) == true
         // 用户**自己**点开了 App = 明确想用：立刻解除「刚断开过」的抑制。
         // 否则在车上（蓝牙一直连着，不会再收到 ACL_DISCONNECTED）关掉 App 之后，
         // 抑制会一直挂着，之后的抖动/车机重启都唤不醒它（2026-10-30 用户要求：
@@ -568,10 +569,8 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null || launchedByApproach) {
             autoConnectRequested = true
             if (launchedByApproach) {
-                log(
-                    "APPROACH: 检测到目标车机蓝牙靠近，App 已被自动拉起——" +
-                        "由前台发起连接",
-                )
+                approachTrigger = intent.getLongExtra(EXTRA_CAR_APPROACH, 0L)
+                log("APPROACH: 前台接手连接")
                 // 消费掉标记：旋转/重建时不再当作一次新的靠近
                 intent?.removeExtra(EXTRA_CAR_APPROACH)
             }
@@ -1790,24 +1789,19 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // 已在运行被拉到前台：也算「界面到位」，同样撤掉被拦提示
-        AppUiPresence.markBroughtUp()
-        runCatching {
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                .cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
-        }
         if (intent.action == CarPlayService.ACTION_VIEW_CARLIFE) {
             autoConnectRequested = false
             return
         }
         val fromWidget = intent.action == WideConnectionWidget.ACTION_SETUP
-        if (!fromWidget && !intent.getBooleanExtra(EXTRA_CAR_APPROACH, false)) return
+        if (!fromWidget && !intent.hasExtra(EXTRA_CAR_APPROACH)) return
+        approachTrigger = if (fromWidget) null else intent.getLongExtra(EXTRA_CAR_APPROACH, 0L)
         intent.removeExtra(EXTRA_CAR_APPROACH)
         if (isFinishing || isDestroyed) return
         if (fromWidget) {
             if (CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
         } else {
-            log("APPROACH: 检测到目标车机蓝牙靠近（App 已在运行）——由前台重新发起连接")
+            log("APPROACH: 前台接手连接")
         }
         autoConnectRequested = true
         // App 已在后台运行过：启动自检那一轮早就跑完，不必再为它让路。
@@ -1821,10 +1815,14 @@ class MainActivity : AppCompatActivity() {
         WideConnectionWidget.clearSetupHint(this)
         if (::ctaTexture.isInitialized) ctaTexture.resume()
         AppUiPresence.markResumed()
+        runCatching { getSystemService(NotificationManager::class.java).cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID) }
         mainHandler.post(heroTick)
         // 从系统设置/别的界面回来：门禁提示与按钮状态重新对一次（地址可能已补填）
         refreshConnectionGate()
-        mainHandler.post { if (!startupCheckRunning) permissionGuide.advance() }
+        mainHandler.post {
+            if (!startupCheckRunning) permissionGuide.advance()
+            if (approachTrigger != null) maybeAutoConnect()
+        }
 
     }
 

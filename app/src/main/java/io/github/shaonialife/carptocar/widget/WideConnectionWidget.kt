@@ -37,7 +37,7 @@ class WideConnectionWidget : AppWidgetProvider() {
                 context, "用户从桌面小组件停止连接", killProcess = false, suppressAutoStart = true,
             )
             // Invalidate the pending check before its result can start a session.
-            CarPlayService.checkingWidgetStart -> CarPlayService.stop(context)
+            CarPlayService.checkingStart -> CarPlayService.stop(context)
         }
         refresh(context)
     }
@@ -96,7 +96,7 @@ class WideConnectionWidget : AppWidgetProvider() {
                 val action = if (streaming) Action.DISCONNECT else Action.CANCEL
                 return State(action, status.detail ?: context.getString(R.string.widget_sending), status.title)
             }
-            if (CarPlayService.checkingWidgetStart) {
+            if (CarPlayService.checkingStart) {
                 return State(Action.CANCEL, context.getString(R.string.widget_checking))
             }
             setupHint?.let { return State(Action.SETUP, context.getString(it)) }

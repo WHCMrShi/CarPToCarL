@@ -16,6 +16,13 @@ object CarApproachPolicy {
     /** 用户手动断开/取消后，同一段停车期间不再自动拉起（下车断链时自动解除）。 */
     const val SUPPRESS_AFTER_MANUAL_STOP_MILLIS = 10 * 60_000L
 
+    /** 异步检查完成时只接受本轮目标车机的请求，原有节流只在收到广播时判断。 */
+    internal fun isCurrent(trigger: Long, latest: Long, enabled: Boolean, connected: Boolean, suppressed: Boolean) =
+        trigger > 0L && trigger == latest && enabled && connected && !suppressed
+
+    /** null 代表用户点击小组件。自动请求既不能覆盖点击，也不能重复检查同一轮。 */
+    internal fun mayReplacePending(pending: Long?, incoming: Long?) = pending != null && pending != incoming
+
     enum class Decision {
         /** 命中：该拉起 App 并开始连接。 */
         TRIGGER,
