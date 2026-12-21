@@ -2,4 +2,5 @@
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
     <solid android:color="@color/m3_surface_high" />
     <corners android:radius="@dimen/q4_corner_field" />
+    <stroke android:width="@dimen/q4_stroke" android:color="@color/m3_outline_var" />
 </shape>

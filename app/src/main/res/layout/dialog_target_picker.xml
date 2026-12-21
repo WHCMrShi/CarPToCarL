@@ -9,10 +9,10 @@
     android:focusableInTouchMode="true"
     android:background="@drawable/bg_dialog_panel"
     android:orientation="vertical"
-    android:paddingStart="18dp"
-    android:paddingTop="18dp"
-    android:paddingEnd="18dp"
-    android:paddingBottom="14dp">
+    android:paddingStart="@dimen/q4_panel_spacing"
+    android:paddingTop="@dimen/q4_panel_spacing"
+    android:paddingEnd="@dimen/q4_panel_spacing"
+    android:paddingBottom="@dimen/q4_panel_spacing">
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -25,7 +25,7 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="@dimen/q4_control_gap"
         android:scrollbars="none">
         <LinearLayout
             android:layout_width="match_parent"
@@ -39,7 +39,7 @@
                 android:paddingStart="4dp"
                 android:paddingTop="4dp"
                 android:paddingEnd="4dp"
-                android:paddingBottom="7dp"
+                android:paddingBottom="@dimen/q4_control_gap"
                 android:text="已配对"
                 android:textColor="@color/m3_mono_key"
                 android:textSize="14sp"
@@ -56,7 +56,7 @@
                 android:paddingStart="4dp"
                 android:paddingTop="2dp"
                 android:paddingEnd="4dp"
-                android:paddingBottom="8dp"
+                android:paddingBottom="@dimen/q4_control_gap"
                 android:text="暂无已配对设备，请在下方配对"
                 android:textColor="@color/m3_mono_dim"
                 android:textSize="14sp"
@@ -65,7 +65,7 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="@dimen/q4_control_gap"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
                 <TextView
@@ -83,15 +83,15 @@
                     android:layout_height="wrap_content"
                     android:background="@drawable/bg_tbtn"
                     android:gravity="center"
-                    android:paddingStart="10dp"
-                    android:paddingTop="3dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="3dp"
+                    android:paddingStart="@dimen/q4_control_inset"
+                    android:paddingTop="@dimen/q4_control_gap"
+                    android:paddingEnd="@dimen/q4_control_inset"
+                    android:paddingBottom="@dimen/q4_control_gap"
                     android:text="重新扫描"
                     android:textColor="@color/m3_primary"
                     android:textSize="14sp"
                     android:textStyle="bold"
-                    android:minHeight="48dp"
+                    android:minHeight="@dimen/q4_touch_min"
                     android:focusable="true" />
             </LinearLayout>
             <TextView
@@ -116,13 +116,13 @@
         android:id="@+id/btnCancelPicker"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="@dimen/q4_control_gap"
         android:background="@drawable/bg_tbtn"
         android:gravity="center"
         android:text="@string/cancel"
         android:textColor="@color/m3_on_var"
         android:textSize="14sp"
         android:textStyle="bold"
-        android:minHeight="48dp"
+        android:minHeight="@dimen/q4_touch_min"
         android:focusable="true" />
 </LinearLayout>

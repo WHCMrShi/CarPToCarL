@@ -4,5 +4,10 @@
     <dimen name="q4_corner_action">16dp</dimen>
     <dimen name="q4_corner_field">12dp</dimen>
     <dimen name="q4_corner_dialog">28dp</dimen>
-    <dimen name="q4_device_gap">8dp</dimen>
+    <dimen name="q4_panel_spacing">16dp</dimen>
+    <dimen name="q4_control_inset">12dp</dimen>
+    <dimen name="q4_control_gap">8dp</dimen>
+    <dimen name="q4_row_height">60dp</dimen>
+    <dimen name="q4_touch_min">48dp</dimen>
+    <dimen name="q4_stroke">1dp</dimen>
 </resources>

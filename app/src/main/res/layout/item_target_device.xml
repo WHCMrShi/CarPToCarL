@@ -5,14 +5,14 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginBottom="@dimen/q4_device_gap"
+    android:layout_marginBottom="@dimen/q4_control_gap"
     android:background="@drawable/bg_bt_device_row"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="10dp"
-    android:paddingTop="9dp"
-    android:paddingEnd="12dp"
-    android:paddingBottom="9dp">
+    android:paddingStart="@dimen/q4_control_inset"
+    android:paddingTop="@dimen/q4_control_gap"
+    android:paddingEnd="@dimen/q4_control_inset"
+    android:paddingBottom="@dimen/q4_control_gap">
     <FrameLayout
         android:layout_width="34dp"
         android:layout_height="34dp"
@@ -29,7 +29,7 @@
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginStart="12dp"
+        android:layout_marginStart="@dimen/q4_control_inset"
         android:layout_weight="1"
         android:orientation="vertical">
         <TextView
@@ -55,17 +55,17 @@
         android:id="@+id/devAction"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginStart="8dp"
+        android:layout_marginStart="@dimen/q4_control_gap"
         android:background="@drawable/bg_tbtn"
         android:gravity="center"
-        android:paddingStart="11dp"
-        android:paddingTop="4dp"
-        android:paddingEnd="11dp"
-        android:paddingBottom="4dp"
+        android:paddingStart="@dimen/q4_control_inset"
+        android:paddingTop="@dimen/q4_control_gap"
+        android:paddingEnd="@dimen/q4_control_inset"
+        android:paddingBottom="@dimen/q4_control_gap"
         android:text="选择"
         android:textColor="@color/m3_primary"
         android:textSize="14sp"
         android:textStyle="bold"
-        android:minHeight="48dp"
+        android:minHeight="@dimen/q4_touch_min"
         android:focusable="true" />
 </LinearLayout>

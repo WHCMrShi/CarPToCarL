@@ -1871,10 +1871,9 @@ class MainActivity : AppCompatActivity() {
         val scroll = findViewById<android.widget.ScrollView>(R.id.mainScroll)
         val row = findViewById<android.widget.LinearLayout>(R.id.contentRow)
         val statusColumn = findViewById<android.widget.LinearLayout>(R.id.statusColumn)
-        val hero = findViewById<android.widget.LinearLayout>(R.id.heroCard)
         val detail = findViewById<android.widget.LinearLayout>(R.id.detailColumn)
         val density = resources.displayMetrics.density
-        val gap = (16 * density).toInt()
+        val gap = resources.getDimensionPixelSize(R.dimen.q4_panel_spacing)
         val root = findViewById<View>(R.id.mainRoot)
         val windowWidth = resources.configuration.screenWidthDp -
             ((root.paddingLeft + root.paddingRight) / density).toInt()
@@ -1885,9 +1884,6 @@ class MainActivity : AppCompatActivity() {
             width = (windowWidth.coerceAtMost(1200) * density).toInt()
             gravity = android.view.Gravity.CENTER_HORIZONTAL
         }
-        val padTop = ((if (landscape) 12 else 24) * density).toInt()
-        val padBottom = (20 * density).toInt()
-        hero.setPadding(hero.paddingStart, padTop, hero.paddingEnd, padBottom)
         if (landscape) {
             if (statusColumn.parent === row) {
                 row.removeView(statusColumn)
@@ -1896,8 +1892,7 @@ class MainActivity : AppCompatActivity() {
             // 宽度用**屏幕宽减页面内边距**推算，不读 contentArea.width：
             // 旋转瞬间后者还是旧方向的测量值（竖屏 1168 → 英雄卡只有 537px，
             // 副标题被挤成三行，真机截图暴露）。
-            val pagePadding =
-                (16 * resources.displayMetrics.density * 2).toInt()
+            val pagePadding = page.paddingStart + page.paddingEnd
             val available =
                 (windowWidth.coerceAtMost(1200) * density - pagePadding).toInt().coerceAtLeast(1)
             val heroWidth = (available * 0.46f).toInt().coerceAtLeast(1)
