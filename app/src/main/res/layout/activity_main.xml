@@ -234,12 +234,6 @@
                                     app:switchMinWidth="48dp"
                                     app:switchPadding="16dp"
                                     app:track="@drawable/sw_track" />
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:text="@string/carlife_auto_open_hint"
-                                    android:textColor="@color/m3_on_var"
-                                    android:textSize="13sp" />
                             </LinearLayout>
                         </LinearLayout>
                         <LinearLayout
