@@ -40,6 +40,22 @@ class PermissionGuidePlanTest {
         assertEquals(PermissionGuidePlan.DONE, PermissionGuidePlan.next(PermissionGuidePlan.MEDIA))
     }
 
+    @Test fun approachChecksConnectionPermissionsWithoutPhoneOrDiscovery() {
+        val missing = PermissionGuidePlan.missingRuntime(approach = true) { false }
+        assertTrue(missing.containsAll(listOf(nearby, coarse, fine)))
+        assertFalse("android.permission.BLUETOOTH_SCAN" in missing)
+        assertFalse("android.permission.READ_PHONE_STATE" in missing)
+        assertFalse("android.permission.ANSWER_PHONE_CALLS" in missing)
+    }
+
+    @Test fun onlyApproachChecksVendorSettingsEvenWhenStandardPermissionsAreGranted() {
+        with(PermissionGuidePlan) {
+            assertEquals(MEDIA, next(BATTERY))
+            assertEquals(APP_START, next(BATTERY, approach = true))
+            assertEquals(DONE, next(APP_START, approach = true))
+        }
+    }
+
     @Test fun upgradingACompletedGuideDoesNotPromptForPhoneAccess() {
         assertEquals(5, PermissionGuidePlan.DONE)
         assertEquals(PermissionGuidePlan.DONE, PermissionGuidePlan.next(5))

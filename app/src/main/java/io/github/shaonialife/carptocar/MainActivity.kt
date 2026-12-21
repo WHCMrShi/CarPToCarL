@@ -301,7 +301,7 @@ class MainActivity : AppCompatActivity() {
         if (permissionGuide.active) return
         val missing = ConnectionRequirement.missing(this)
         if (missing == ConnectionRequirement.PERMISSIONS) {
-            snack("连接需要附近设备和精确位置权限，请在系统设置中补充", 3_600L)
+            snack("请在设置中允许附近设备和精确位置", 3_600L)
             return
         }
         if (missing == ConnectionRequirement.LOCATION) {
@@ -628,12 +628,7 @@ class MainActivity : AppCompatActivity() {
                 "APPROACH: 靠近车机自动启动已${if (checked) "开启" else "关闭"}" +
                     (if (checked && TargetDevicePrefs.get(this) == null) "（尚未指定目标车机，暂不会触发）" else ""),
             )
-            // 手机端能不能「先于别人动手」取决于系统愿不愿意把广播投递过来：
-            // 电池优化一开，后台进程被冻结/限流，ACL 广播就送不到，功能表现为时好时坏。
-            // 用户刚拨开开关 = 明确要用这个功能，此时不受 7 天节流限制。
-            if (checked) {
-                permissionGuide.open()
-            }
+            if (checked) permissionGuide.openForApproach()
         }
 
         // 本机蓝牙地址：Honor/MagicOS 等机型把 MAC 全面脱敏（连 adb shell 都读不到），

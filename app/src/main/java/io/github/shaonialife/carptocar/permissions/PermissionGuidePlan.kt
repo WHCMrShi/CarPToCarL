@@ -12,10 +12,12 @@ internal object PermissionGuidePlan {
     const val MEDIA = 4
     // 已完成引导的安装保存了 5，升级时仍然跳过引导。
     const val DONE = 5
+    // 6 曾用于电话权限。只在主动开启靠近连接时核对厂商开关。
+    const val APP_START = 7
 
-    fun missingRuntime(granted: (String) -> Boolean): List<String> = buildList {
+    fun missingRuntime(approach: Boolean = false, granted: (String) -> Boolean): List<String> = buildList {
         add(permission.BLUETOOTH_CONNECT)
-        add(permission.BLUETOOTH_SCAN)
+        if (!approach) add(permission.BLUETOOTH_SCAN)
         if (Build.VERSION.SDK_INT >= 33) {
             add(permission.NEARBY_WIFI_DEVICES)
             add(permission.POST_NOTIFICATIONS)
@@ -24,8 +26,10 @@ internal object PermissionGuidePlan {
             add(permission.ACCESS_COARSE_LOCATION)
             add(permission.ACCESS_FINE_LOCATION)
         }
-        add(permission.READ_PHONE_STATE)
-        add(permission.ANSWER_PHONE_CALLS)
+        if (!approach) {
+            add(permission.READ_PHONE_STATE)
+            add(permission.ANSWER_PHONE_CALLS)
+        }
     }.filterNot(granted)
 
     fun runtimeRequest(missing: List<String>, attempted: Set<String>): List<String> {
@@ -35,5 +39,6 @@ internal object PermissionGuidePlan {
         } else request
     }
 
-    fun next(step: Int): Int = (step + 1).coerceAtMost(DONE)
+    fun next(step: Int, approach: Boolean = false): Int =
+        if (approach && step == BATTERY) APP_START else (step + 1).coerceAtMost(DONE)
 }

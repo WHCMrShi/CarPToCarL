@@ -214,19 +214,15 @@ class CarApproachReceiver : BroadcastReceiver() {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-        val hint =
-            "系统拒绝了「后台打开界面」，本次没能自动连上。请到 设置 → 应用 → 特殊访问权限 → " +
-                "显示在其他应用上层，允许本应用；或点这里手动打开。"
+        val hint = "点此连接，或检查自启动和后台弹窗权限。"
         manager.notify(
             BLOCKED_NOTIFICATION_ID,
             NotificationCompat
                 .Builder(context, BLOCKED_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                .setContentTitle("车机已靠近，但系统没让 App 到前台")
+                .setContentTitle("已检测到车机，等待连接")
                 .setContentText(hint)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(hint))
                 .setContentIntent(open)
-                .addAction(0, "打开界面", open)
                 .setCategory(NotificationCompat.CATEGORY_ERROR)
                 .setAutoCancel(true)
                 .build(),
