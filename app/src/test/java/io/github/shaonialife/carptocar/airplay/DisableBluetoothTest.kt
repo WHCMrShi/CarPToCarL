@@ -82,6 +82,7 @@ class DisableBluetoothTest {
                 source = { source?.let { captured -> { source === captured } } },
                 workCurrent = { current },
                 beforeSend = { registrations.incrementAndGet() },
+                enabled = true,
                 iap2Ready = { controlReady },
             )
         }
@@ -107,6 +108,30 @@ class DisableBluetoothTest {
             calls.shutdownNow()
             peer.close()
             server.close()
+        }
+    }
+
+    @Test fun defaultKeepsFeedbackWithoutBluetoothHandoffForBothStartupOrders() {
+        for (carPlayFirst in listOf(false, true)) Fixture().use { f ->
+            val setup = f.setup()
+            if (carPlayFirst) f.source = null
+            f.client.disableBluetoothAfterActivation(
+                setup, recordSucceeded = true,
+                source = { f.source?.let { captured -> { f.source === captured } } },
+                workCurrent = { true },
+                beforeSend = { f.registrations.incrementAndGet() },
+                iap2Ready = { true },
+            )
+            f.assertSilent()
+            f.client.startFeedbackLoop(100)
+            repeat(4) { index ->
+                val request = f.read()
+                assertTrue(request.head.startsWith("POST /feedback "))
+                f.reply(request)
+                if (index == 0 && carPlayFirst) f.source = Any()
+            }
+            assertEquals(0, f.registrations.get())
+            assertFalse(f.client.bluetoothDisableAccepted(setup))
         }
     }
 

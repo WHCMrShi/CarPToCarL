@@ -1986,16 +1986,24 @@ class AirPlayClient(
             RecordResult.UNCONFIRMED
         }
 
-    /** 仅激活成功后登记。CarPlay 先启动时，由已有反馈循环等候当前 CarLife 真源和 Wi-Fi iAP2。 */
+    /**
+     * Q4 后台连接实验暂停请求车机断开蓝牙。激活时不登记 readiness，
+     * 因此真实源或 Wi-Fi iAP2 晚到时，反馈循环也不会补发。仅回环测试显式启用旧路径。
+     */
     internal fun disableBluetoothAfterActivation(
         setup: SetupInfo,
         recordSucceeded: Boolean,
         source: () -> (() -> Boolean)?,
         workCurrent: () -> Boolean,
         beforeSend: () -> Unit = {},
+        enabled: Boolean = false,
         iap2Ready: () -> Boolean = { controlSessionReady },
     ) {
         if (!recordSucceeded || !workCurrent()) return
+        if (!enabled) {
+            log("BT-DISABLE: paused，未请求车机断开蓝牙")
+            return
+        }
         val session = synchronized(connectionLock) {
             val current = bluetoothDisableSession ?: return
             if (current.setup !== setup || current.attempted.get()) return
