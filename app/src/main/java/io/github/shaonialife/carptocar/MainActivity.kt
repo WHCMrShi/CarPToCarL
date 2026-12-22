@@ -52,7 +52,7 @@ import io.github.shaonialife.carptocar.util.SysShell
 import java.util.Locale
 
 /**
- * 目标车机靠近的触发时间。服务和前台接手时用它排除过期请求。
+ * 目标车机靠近的触发时间。连接服务用它排除过期请求。
  */
 const val EXTRA_CAR_APPROACH = "io.github.shaonialife.carptocar.extra.CAR_APPROACH"
 
@@ -113,7 +113,6 @@ class MainActivity : AppCompatActivity() {
      * 英雄卡空闲）才真正发起。旋转/重建不会置位——[maybeAutoConnect] 全程幂等。
      */
     private var autoConnectRequested = false
-    private var approachTrigger: Long? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val heroTick: Runnable =
@@ -277,20 +276,11 @@ class MainActivity : AppCompatActivity() {
      */
     private fun maybeAutoConnect() {
         if (!autoConnectRequested || isFinishing || isDestroyed || permissionGuide.active) return
-        approachTrigger?.let {
-            if (!CarApproachPrefs.isCurrent(this, it) || CarPlayService.connectionActive()) {
-                autoConnectRequested = false
-                approachTrigger = null
-                return
-            }
-            if (!AppUiPresence.isVisible) return
-        }
         if (startupCheckRunning || pendingResidualDisplays != null) return
         if (CarPlayService.connectionActive()) return
         if (heroState != HeroState.IDLE) return
 
         autoConnectRequested = false
-        approachTrigger = null
         log("AUTOCONNECT: 启动后自动发起连接")
         proceedToConnect { ensureBluetoothReady { startConnectionNow() } }
     }
@@ -540,7 +530,6 @@ class MainActivity : AppCompatActivity() {
 
         // 启动后自动连接：只在**冷启动**发起（旋转/重建不重复）。
         // 真正发起由 maybeAutoConnect 判定——前置条件不齐时它会等下一次时机。
-        // 「靠近车机」拉起的这一轮即使 Activity 正在后台重建，也要重新武装一次。
         //
         // 这里刻意留 700ms 再判定：`detectResidualDisplays()` 在 onCreate 更靠后执行，
         // 它会把 startupCheckRunning 置真。延后判定是为了让残留虚拟屏扫描先开跑——
@@ -548,23 +537,13 @@ class MainActivity : AppCompatActivity() {
         // maybeAutoConnect，所以真正的发起时机以自检完成为准，这里只是起步。
         // 恢复通知仅查看本机车联进度。旧通知不能解除手动断开或发起新投屏。
         if (intent?.action == CarPlayService.ACTION_VIEW_CARLIFE) return
-        val launchedByApproach = intent?.hasExtra(EXTRA_CAR_APPROACH) == true
-        // 用户**自己**点开了 App = 明确想用：立刻解除「刚断开过」的抑制。
-        // 否则在车上（蓝牙一直连着，不会再收到 ACL_DISCONNECTED）关掉 App 之后，
-        // 抑制会一直挂着，之后的抖动/车机重启都唤不醒它（2026-10-30 用户要求：
-        // 还在车上时必须能重新拉起）。自动拉起那一轮不清，避免自己解除自己的防抖。
-        if (!launchedByApproach && CarApproachPrefs.suppressed(this)) {
+        // 靠近事件只启动服务。用户打开首页时才解除手动断开的抑制。
+        if (CarApproachPrefs.suppressed(this)) {
             CarApproachPrefs.setSuppressed(this, false)
             log("APPROACH: 用户主动打开 App——已解除「刚断开过」的抑制，本次仍可自动触发")
         }
-        if (savedInstanceState == null || launchedByApproach) {
+        if (savedInstanceState == null) {
             autoConnectRequested = true
-            if (launchedByApproach) {
-                approachTrigger = intent.getLongExtra(EXTRA_CAR_APPROACH, 0L)
-                log("APPROACH: 前台接手连接")
-                // 消费掉标记：旋转/重建时不再当作一次新的靠近
-                intent?.removeExtra(EXTRA_CAR_APPROACH)
-            }
             mainHandler.postDelayed({ maybeAutoConnect() }, 700L)
         }
     }
@@ -1772,10 +1751,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * App 已在后台/前台时又被「靠近车机」拉起（singleTask + SINGLE_TOP）：
-     * 不重建界面，只重新武装一次自动连接。已在连接或已连上时 [maybeAutoConnect] 自己会跳过。
-     */
+    /** 用户点击小组件或连接提示时可接手，车联进度通知只查看现有会话。 */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -1783,16 +1759,8 @@ class MainActivity : AppCompatActivity() {
             autoConnectRequested = false
             return
         }
-        val fromWidget = intent.action == WideConnectionWidget.ACTION_SETUP
-        if (!fromWidget && !intent.hasExtra(EXTRA_CAR_APPROACH)) return
-        approachTrigger = if (fromWidget) null else intent.getLongExtra(EXTRA_CAR_APPROACH, 0L)
-        intent.removeExtra(EXTRA_CAR_APPROACH)
-        if (isFinishing || isDestroyed) return
-        if (fromWidget) {
-            if (CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
-        } else {
-            log("APPROACH: 前台接手连接")
-        }
+        if (intent.action != WideConnectionWidget.ACTION_SETUP || isFinishing || isDestroyed) return
+        if (CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
         autoConnectRequested = true
         // App 已在后台运行过：启动自检那一轮早就跑完，不必再为它让路。
         // 只留一个极短延迟，让 onResume 先把窗口恢复到前台（权限弹窗需要已恢复的 Activity）。
@@ -1811,7 +1779,6 @@ class MainActivity : AppCompatActivity() {
         refreshConnectionGate()
         mainHandler.post {
             if (!startupCheckRunning) permissionGuide.advance()
-            if (approachTrigger != null) maybeAutoConnect()
         }
 
     }

@@ -23,7 +23,6 @@ import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack.RecoveryHint
-import io.github.shaonialife.carptocar.carlife.CarLifeLauncher
 import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
@@ -52,7 +51,6 @@ class CarPlayService : Service() {
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var publishedNotificationState: NotificationState? = null
-    private var recoveryTrigger: Long? = null
 
     private data class NotificationState(
         val title: String, val text: String?, val promote: Boolean, val compact: String?, val action: String,
@@ -158,9 +156,9 @@ class CarPlayService : Service() {
             if (publishedNotificationState == null) enterForeground()
         } catch (error: RuntimeException) {
             if (trigger == null) throw error
-            fileLog("APPROACH: 前台服务受限 ${error.javaClass.simpleName}，尝试前台连接")
+            fileLog("APPROACH: 前台服务受限 ${error.javaClass.simpleName}，提示用户点击通知")
             stopSelf(startId)
-            CarApproachReceiver.fallback(this, trigger)
+            CarApproachReceiver.notifyBlocked(this, trigger)
             return START_NOT_STICKY
         }
         if (trigger != null || intent?.action == ACTION_WIDGET_CONNECT) {
@@ -170,7 +168,6 @@ class CarPlayService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         } else {
-            recoveryTrigger = null
             startMonitoring()
         }
         return START_STICKY
@@ -239,13 +236,12 @@ class CarPlayService : Service() {
                     WideConnectionWidget.requireSetup(this, hint)
                     if (trigger != null) {
                         fileLog("APPROACH: ${getString(hint)}")
-                        CarApproachReceiver.fallback(this, trigger, hint)
+                        CarApproachReceiver.notifyBlocked(this, trigger, hint)
                     }
                     stopSelf()
                     return@post
                 }
                 if (trigger == null && CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
-                recoveryTrigger = trigger
                 getSystemService(NotificationManager::class.java).cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
                 if (trigger != null) fileLog("APPROACH: 检查通过，后台发起连接")
                 SessionController.ensure(applicationContext)
@@ -349,29 +345,11 @@ class CarPlayService : Service() {
         val published = publishedNotificationState ?: return
         val state = notificationState()
         if (state == published) return
-        if (state.recovery == RecoveryHint.RETURN_TO_APP) recoverApproach()
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         runCatching {
             manager.notify(NOTIFICATION_ID, buildNotification(state))
             publishedNotificationState = state
         }
-    }
-
-    /** 只接手本轮已有会话。锁屏时保留通知，解锁后由用户点回应用。 */
-    private fun recoverApproach() {
-        val trigger = recoveryTrigger ?: return
-        recoveryTrigger = null
-        if (!SessionController.connectionRequested || !CarApproachPrefs.isCurrent(this, trigger)) return
-        val presence = CarLifeLauncher.presence(this)
-        if (presence.visible || !presence.unlocked) return
-        fileLog("APPROACH: 车联等待前台，尝试返回应用")
-        runCatching {
-            startActivity(
-                Intent(this, MainActivity::class.java)
-                    .setAction(ACTION_VIEW_CARLIFE)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-        }.onFailure { fileLog("APPROACH: 返回应用失败 ${it.javaClass.simpleName}") }
     }
 
     private fun notificationState(): NotificationState {

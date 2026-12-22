@@ -11,7 +11,6 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import io.github.shaonialife.carptocar.EXTRA_CAR_APPROACH
 import io.github.shaonialife.carptocar.MainActivity
-import io.github.shaonialife.carptocar.carlife.CarLifeLauncher
 import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.util.DebugFileLog
 import io.github.shaonialife.carptocar.widget.WideConnectionWidget
@@ -22,18 +21,9 @@ class CarApproachReceiver : BroadcastReceiver() {
         private const val BLOCKED_CHANNEL_ID = "carplay_approach"
         const val BLOCKED_NOTIFICATION_ID = 2
 
-        /** 服务启动受限时交给界面。系统可能静默拦截，提示由真正收到请求的界面撤销。 */
-        internal fun fallback(context: Context, trigger: Long, hint: Int? = null) {
+        /** 靠近事件不主动打开首页，仅允许用户点击通知接手。 */
+        internal fun notifyBlocked(context: Context, trigger: Long, hint: Int? = null) {
             if (!CarApproachPrefs.isCurrent(context, trigger) || CarPlayService.connectionActive()) return
-            val presence = CarLifeLauncher.presence(context)
-            if (presence.unlocked && (hint == null || presence.visible)) {
-                val launch = Intent(context, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    .putExtra(EXTRA_CAR_APPROACH, trigger)
-                val submitted = runCatching { context.startActivity(launch) }
-                    .onFailure { DebugFileLog.append(context, "APPROACH: 界面启动失败 ${it.javaClass.simpleName}") }
-                if (presence.visible && submitted.isSuccess) return
-            }
             runCatching { notifySetup(context, hint) }
                 .onFailure { DebugFileLog.append(context, "APPROACH: 通知失败 ${it.javaClass.simpleName}") }
         }
@@ -131,18 +121,13 @@ class CarApproachReceiver : BroadcastReceiver() {
 
         val trigger = System.currentTimeMillis()
         CarApproachPrefs.markTriggered(context, trigger)
-        if (CarLifeLauncher.presence(context).foregroundUnlocked) {
-            // 前台沿用启动自检和权限弹窗。
-            fallback(context, trigger)
-            return
-        }
         try {
             val service = Intent(context, CarPlayService::class.java).putExtra(EXTRA_CAR_APPROACH, trigger)
             checkNotNull(context.startForegroundService(service))
             DebugFileLog.append(context, "APPROACH: 目标车机已靠近，已请求后台连接")
         } catch (error: RuntimeException) {
-            DebugFileLog.append(context, "APPROACH: 服务启动失败 ${error.javaClass.simpleName}，尝试前台连接")
-            fallback(context, trigger)
+            DebugFileLog.append(context, "APPROACH: 服务启动失败 ${error.javaClass.simpleName}，提示用户点击通知")
+            notifyBlocked(context, trigger)
         }
     }
 
