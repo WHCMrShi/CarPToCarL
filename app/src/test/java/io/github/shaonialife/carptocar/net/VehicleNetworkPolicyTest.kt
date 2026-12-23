@@ -4,12 +4,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VehicleNetworkPolicyTest {
-    @Test fun passwordAndUnrelatedPeerCannotAdmitRequest() {
-        assertFalse(VehicleNetworkPolicy.present("car", false, "headset", false))
-        assertFalse(VehicleNetworkPolicy.present("car", false, null, false))
-        assertTrue(VehicleNetworkPolicy.present("car", false, "CAR", false))
-        assertTrue(VehicleNetworkPolicy.present("car", true, null, false))
-        assertTrue(VehicleNetworkPolicy.present("car", false, null, true))
+    @Test fun cacheMissWaitsPassivelyUntilFreshCredentialsTakeOver() {
+        var now = 0L
+        var probes = 0
+        assertFalse(VehicleNetworkPolicy.awaitReuse(
+            { now < 4_000 }, { false }, { false }, { probes++; false }, { now }, { now += it },
+        ))
+        assertEquals(1, probes)
+        assertEquals(4_000L, now)
+    }
+
+    @Test fun existingNetworkCanBeVerifiedEvenWhenSynchronousSsidIsRedacted() {
+        assertTrue(VehicleNetworkPolicy.awaitReuse(
+            { true }, { false }, { false }, { true }, { 0L }, { fail() },
+        ))
+    }
+
+    @Test fun lateAssociationOrVerifiedInvitationStillRequiresSuccessfulAdoption() {
+        for (viaInvite in listOf(false, true)) {
+            var now = 0L
+            assertTrue(VehicleNetworkPolicy.awaitReuse(
+                { now < 5_000 }, { !viaInvite && now >= 1_000 }, { viaInvite && now >= 1_000 },
+                { now >= 2_000 }, { now }, { now += it },
+            ))
+            assertEquals(2_000L, now)
+        }
+    }
+
+    @Test fun freshCredentialsDuringProbeRetireCachedResult() {
+        var valid = true
+        assertFalse(VehicleNetworkPolicy.awaitReuse(
+            { valid }, { true }, { false }, { valid = false; true }, { 0L }, { fail() },
+        ))
     }
 
     @Test fun deadlineDoesNotExtendAndCancellationDuringObservationWins() {

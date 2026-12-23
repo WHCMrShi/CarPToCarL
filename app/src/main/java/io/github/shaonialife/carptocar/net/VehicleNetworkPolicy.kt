@@ -1,9 +1,23 @@
 package io.github.shaonialife.carptocar.net
 
-/** Credentials identify a destination, not its current presence. Admission is not a lease on BT. */
+/** Before fresh hotspot credentials arrive, only an existing network may be adopted. */
 internal object VehicleNetworkPolicy {
-    fun present(target: String, acl: Boolean, readyPeer: String?, associated: Boolean): Boolean =
-        acl || associated || target.equals(readyPeer, ignoreCase = true)
+    fun awaitReuse(
+        valid: () -> Boolean,
+        associated: () -> Boolean,
+        invited: () -> Boolean,
+        adopt: () -> Boolean,
+        now: () -> Long,
+        sleep: (Long) -> Unit,
+    ): Boolean {
+        // The first passive probe can verify a redacted SSID via the network callback.
+        var first = true
+        return awaitPresence(valid, {
+            val probe = first || associated() || invited()
+            first = false
+            probe && valid() && adopt()
+        }, now, sleep)
+    }
 
     fun awaitPresence(
         valid: () -> Boolean,

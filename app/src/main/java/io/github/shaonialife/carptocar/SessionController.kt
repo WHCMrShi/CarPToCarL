@@ -1210,7 +1210,7 @@ object SessionController {
     private fun startRememberedWifi(context: Context, work: WorkEpoch.Ticket) {
         if (rememberedWifi != null || hasActiveTransport()) return
         val cacheWork = rememberedWifiWork.replace()
-        Bg.run("wifi-memory-preconnect") {
+        Bg.run("wifi-memory-reuse") {
             val target = TargetDevicePrefs.get(context)?.address ?: return@run
             val saved = synchronized(wifiMemoryLock) {
                 if (!work.isCurrent || !cacheWork.isCurrent || !sessionWanted || freshWifiThisStart != null) return@run
@@ -1223,29 +1223,26 @@ object SessionController {
                     freshWifiThisStart == null && !hasActiveTransport() &&
                     TargetDevicePrefs.get(context)?.address?.equals(target, true) == true
             }
-            appendLog("WIFI-MEMORY: waiting for current target presence before cached hotspot request")
-            if (!io.github.shaonialife.carptocar.net.VehicleNetworkPolicy.awaitPresence(
+            val connector = wifiConnector ?: return@run
+            appendLog("WIFI-MEMORY: reuse only; waiting for existing target network or fresh hotspot credentials")
+            if (!io.github.shaonialife.carptocar.net.VehicleNetworkPolicy.awaitReuse(
                 valid = valid,
-                present = {
-                    io.github.shaonialife.carptocar.net.VehicleNetworkPolicy.present(
-                        target, io.github.shaonialife.carptocar.bt.CarApproachPrefs.aclConnected(context),
-                        if (BtSessionGate.iap2Ready) BtSessionGate.activePeerAddress else null,
-                        wifiConnector?.isAssociatedTo(saved.wifi.ssid) == true,
-                    )
+                associated = { connector.isAssociatedTo(saved.wifi.ssid) },
+                invited = { pendingCtrlInvite.currentGeneration()?.let(pendingCtrlInvite::recentAge) != null },
+                adopt = {
+                    // Never enter the shared join gate or fall back to requestNetwork on a cache miss.
+                    connector.adoptIfAlreadyConnected(saved.wifi.ssid, WIFI_REUSE_BIND_WAIT_MS) { !valid() } != null
                 },
                 now = { android.os.SystemClock.elapsedRealtime() }, sleep = { Thread.sleep(it) },
             ) || !valid()) return@run
-            appendLog("WIFI-MEMORY: current target present; admitting cached hotspot request")
-            cacheWork.runIfCurrent { lastCarWifi = saved.wifi; ssidSink?.invoke(saved.wifi.ssid) }
-            appendLog("WIFI-MEMORY: bounded preconnect using verified credentials; BT continues independently")
-            val result = joinCarWifiSpecifier(saved.wifi, work = cacheWork)
-            if (result !is WifiCarPlayConnector.JoinResult.Joined) return@run
-            if (!work.isCurrent || !cacheWork.isCurrent || !sessionWanted ||
-                TargetDevicePrefs.get(context)?.address?.equals(target, true) != true) return@run
             val endpoint = cachedEndpoint(saved.wifi)
             synchronized(wifiMemoryLock) {
                 cacheWork.runIfCurrent {
-                    if (sessionStarting.get() || videoSender?.isRunning == true) return@runIfCurrent
+                    if (!valid() || sessionStarting.get() || connector.usableNetwork() == null) return@runIfCurrent
+                    appendLog("WIFI-MEMORY: reused existing target network")
+                    lastCarWifi = saved.wifi
+                    ssidSink?.invoke(saved.wifi.ssid)
+                    publishBoundWifi(saved.wifi, connector)
                     // 只是候选。匹配本轮邀请并受理后，才允许普通重试复用。
                     rememberedEndpoint = endpoint
                     endpointBrowser?.start()
@@ -1753,18 +1750,7 @@ object SessionController {
             return WifiCarPlayConnector.JoinResult.Unavailable
         }
         if (result is WifiCarPlayConnector.JoinResult.Joined) {
-            work.runIfCurrent {
-                boundCarSsid = wifi.ssid
-                if (wifiLinkLost) {
-                    // 会话已经死过一次，重绑成功也不代表它能自己活过来——只把状态摆正
-                    wifiLinkLost = false
-                    appendLog("WIFI: 车机热点已重新绑定——网络恢复，本轮会话需重建后才生效")
-                }
-                phaseHint = ConnectionText.WAIT_RESPONSE
-                // 关键时机：bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播
-                ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = connector.currentNetwork)
-                appendLog(">>> WiFi 已就位（车机热点），ctrl 广播已重新注册，等待车机响应")
-            }
+            work.runIfCurrent { publishBoundWifi(wifi, connector) }
         } else {
             // 取消态也必须留痕：旧实现用 `if (!cancelled())` 把失败日志挡掉，
             // 于是「车机 27s 超时掐断 BT → 本轮加入被静默取消」在日志里完全消失，
@@ -1775,6 +1761,18 @@ object SessionController {
             )
         }
         return result
+    }
+
+    private fun publishBoundWifi(wifi: Iap2SenderSession.WifiConfiguration, connector: WifiCarPlayConnector) {
+        boundCarSsid = wifi.ssid
+        if (wifiLinkLost) {
+            wifiLinkLost = false
+            appendLog("WIFI: 车机热点已重新绑定——网络恢复，本轮会话需重建后才生效")
+        }
+        phaseHint = ConnectionText.WAIT_RESPONSE
+        // bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播。
+        ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = connector.currentNetwork)
+        appendLog(">>> WiFi 已就位（车机热点），ctrl 广播已重新注册，等待车机响应")
     }
 
     /**
