@@ -8,16 +8,28 @@ object AppUiPresence {
      * 布尔值在那一瞬间会被旧实例的 onPause 误写成「不可见」）。
      */
     private val resumedCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val resumes = java.util.concurrent.atomic.AtomicLong()
+    internal val resumeSequence: Long get() = resumes.get()
 
     /** 界面此刻是否在前台可见（用户正看着手机）。 */
     val isVisible: Boolean
         get() = resumedCount.get() > 0
 
     fun markResumed() {
+        resumes.incrementAndGet()
         resumedCount.incrementAndGet()
     }
 
     fun markPaused() {
         if (resumedCount.decrementAndGet() < 0) resumedCount.set(0)
+    }
+}
+
+/** One opportunity per automatic connection, shared by retries and replacement video senders. */
+internal class ApproachHome(private val initialResume: Long) {
+    private val consumed = java.util.concurrent.atomic.AtomicBoolean()
+
+    fun claim(enabled: Boolean, resume: Long, visible: Boolean, unlocked: Boolean): Boolean {
+        return consumed.compareAndSet(false, true) && enabled && resume == initialResume && !visible && unlocked
     }
 }

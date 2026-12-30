@@ -208,6 +208,7 @@ class CarPlayService : Service() {
         }
         pendingStart?.let { if (!CarApproachPolicy.mayReplacePending(it.trigger, trigger)) return }
         val request = StartRequest(trigger)
+        val approachResume = if (trigger != null && !AppUiPresence.isVisible) AppUiPresence.resumeSequence else null
         pendingStart = request
         refreshNotification()
         WideConnectionWidget.refresh(this)
@@ -245,7 +246,7 @@ class CarPlayService : Service() {
                 getSystemService(NotificationManager::class.java).cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
                 if (trigger != null) fileLog("APPROACH: 检查通过，后台发起连接")
                 SessionController.ensure(applicationContext)
-                SessionController.startConnection(applicationContext, foregroundServiceRunning = true)
+                SessionController.startConnection(applicationContext, foregroundServiceRunning = true, approachResume = approachResume)
                 WideConnectionWidget.clearSetupHint(this)
                 startMonitoring()
             }

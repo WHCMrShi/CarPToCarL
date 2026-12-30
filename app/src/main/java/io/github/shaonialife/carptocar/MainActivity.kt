@@ -535,7 +535,7 @@ class MainActivity : AppCompatActivity() {
         // 它会把 startupCheckRunning 置真。延后判定是为了让残留虚拟屏扫描先开跑——
         // 一边扫描一边起新会话会互相踩（旧屏未清就建新屏）。扫描结束时它也会再调一次
         // maybeAutoConnect，所以真正的发起时机以自检完成为准，这里只是起步。
-        // 恢复通知仅查看本机车联进度。旧通知不能解除手动断开或发起新投屏。
+        // 首帧后显示首页和恢复通知均只查看当前会话，不解除手动断开或发起新投屏。
         if (intent?.action == CarPlayService.ACTION_VIEW_CARLIFE) return
         // 靠近事件只启动服务。用户打开首页时才解除手动断开的抑制。
         if (CarApproachPrefs.suppressed(this)) {
@@ -1773,6 +1773,7 @@ class MainActivity : AppCompatActivity() {
         WideConnectionWidget.clearSetupHint(this)
         if (::ctaTexture.isInitialized) ctaTexture.resume()
         AppUiPresence.markResumed()
+        if (intent.action == CarPlayService.ACTION_VIEW_CARLIFE) log("APPROACH: 会话首页已进入前台 onResume")
         runCatching { getSystemService(NotificationManager::class.java).cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID) }
         mainHandler.post(heroTick)
         // 从系统设置/别的界面回来：门禁提示与按钮状态重新对一次（地址可能已补填）

@@ -45,6 +45,10 @@ import io.github.shaonialife.carptocar.net.WifiLinkWatchdog
 import io.github.shaonialife.carptocar.net.WifiSavedNetworks
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
 import io.github.shaonialife.carptocar.protocol.ProtocolGeneration
+import io.github.shaonialife.carptocar.bt.AppUiPresence
+import io.github.shaonialife.carptocar.bt.ApproachHome
+import io.github.shaonialife.carptocar.bt.CarApproachPrefs
+import io.github.shaonialife.carptocar.carlife.CarLifeLauncher
 import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.ui.ScreenDimmer
 import io.github.shaonialife.carptocar.util.WorkEpoch
@@ -1430,11 +1434,35 @@ object SessionController {
         { android.os.SystemClock.uptimeMillis() }, ::appendLog,
     )
 
+    @Volatile private var approachHome: ApproachHome? = null
+
+    private fun showApproachHome(home: ApproachHome, current: () -> Boolean) {
+        val context = appContext ?: return
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if (approachHome !== home || !current() || !sessionWanted || connectCancelled) return@post
+            val presence = CarLifeLauncher.presence(context)
+            val enabled = CarApproachPrefs.enabled(context) && !CarApproachPrefs.suppressed(context)
+            if (!home.claim(enabled, AppUiPresence.resumeSequence, presence.visible, presence.unlocked)) {
+                appendLog("APPROACH: 首帧后跳过首页，保留通知 $presence")
+                return@post
+            }
+            try {
+                context.startActivity(android.content.Intent(context, MainActivity::class.java).apply {
+                    action = CarPlayService.ACTION_VIEW_CARLIFE
+                    flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                })
+                appendLog("APPROACH: 首帧后已请求显示首页，等待 onResume")
+            } catch (error: RuntimeException) {
+                appendLog("APPROACH: 首页启动受限 ${error.javaClass.simpleName}，保留通知")
+            }
+        }
+    }
+
     /**
-     * 界面或桌面组件完成前置检查后，启动前台服务及双向蓝牙。
+     * 界面、桌面组件或靠近连接完成前置检查后，启动前台服务及双向蓝牙。
      * 自动恢复期间也属于同一轮，重复启动不能作废在途工作或重置等待时间。
      */
-    fun startConnection(context: Context, foregroundServiceRunning: Boolean = false) {
+    fun startConnection(context: Context, foregroundServiceRunning: Boolean = false, approachResume: Long? = null) {
         if (sessionWanted) return
         if (TargetDevicePrefs.get(context) == null) {
             appendLog("TARGET: 未选择目标车机，跳过启动连接")
@@ -1442,6 +1470,7 @@ object SessionController {
         }
         connectionTimeline.begin()
         connectionWork.begin()
+        approachHome = approachResume?.let(::ApproachHome)
         wifiConnector?.clearReceiverEvidence()
         appendLog("CONNECT-DIAG: start requested running=${isSessionRunning()} phase=$phaseHint; default media=48k PCM")
         pendingCtrlInvite.begin()
@@ -1507,6 +1536,7 @@ object SessionController {
         CarIdleGuard.cancel(context)
         BtOutbound.invalidatePendingOperations()
         connectionWork.end()
+        approachHome = null
         rememberedWifiWork.end()
         rememberedWifi = null
         rememberedEndpoint = null
@@ -3147,6 +3177,7 @@ object SessionController {
                                     return@run
                                 }
                                 val transport = client
+                                val home = approachHome
                                 val displayUuid = setup.displayUuid
                                 val projectionCurrent = {
                                     !attemptCancelled() && currentClient === transport && projection.failure == null
@@ -3263,7 +3294,12 @@ object SessionController {
                                         if (projectionCurrent() && videoSender === target && target.isRunning) {
                                             target.onSourceIdrWritten = null
                                             projection.sourceWritten()
-                                            if (transport.markRealSourceStarted()) connectBudget.markStreaming()
+                                            if (transport.markRealSourceStarted()) {
+                                                connectBudget.markStreaming()
+                                                if (home != null) showApproachHome(home) {
+                                                    projectionCurrent() && videoSender === target && target.isRunning
+                                                }
+                                            }
                                         }
                                     }
                                     target.onSourceHandover = { ticket ->
