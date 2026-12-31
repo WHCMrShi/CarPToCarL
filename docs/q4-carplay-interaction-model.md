@@ -836,3 +836,9 @@ USB 核对安装标识为 `1.2.31-q4-debug`，安装时间 11 月 19 日 16:27:0
 用户观察到未充电以及充电播放音乐时容易中断，充电且不播放音乐时稳定。尚无 Hans 冻结或进程被杀的直接证据。开发分支 codex/q4-carlife-lifecycle 的 a130575c37c6 保留 47132d9 入网顺序。仅靠近自动连接在首个真实源关键帧本地写出后尝试一次显示首页，由用户决定退出时机。已显示过首页、熄屏或锁屏时跳过，保留通知。手动连接、小组件和同轮重试不重复拉起。系统接受启动请求与实际 onResume 分别记日志。
 
 1,180 项单测、lint 和 Debug 构建通过，覆盖安装到 PGU110，APK 哈希一致。CarLife 先启动和 CarPlay 先连接共用真实关键帧回调。两种顺序均待实车对照充电、音乐播放、首页可见时间、心跳和实际音视频表现。首页能否获准显示及其对后台存活的影响尚未验证。
+
+### 12 月 31 日投屏期间的本地静音播放实验
+
+用户反馈 a130575 的首页显示未解决中断。codex/q4-carlife-lifecycle 的 f816acdca52c 保留首页策略和建联顺序，参考 [HyperCar 本地音轨](https://github.com/fw867/hypercar/blob/26b76945ff9e08f4b31b05ee424d9966a63c2be8/app/src/main/java/io/github/hypercar/autowake/ProjectionPlayback.kt#L158-L205) 和 [服务生命周期](https://github.com/fw867/hypercar/blob/26b76945ff9e08f4b31b05ee424d9966a63c2be8/app/src/main/java/io/github/hypercar/autowake/HyperCarService.kt#L308-L347)。CarLife 先启动和 CarPlay 先连接共用真实关键帧写出回调。首次写出后尝试在手机循环播放 100 ms 的全零 PCM，音量为零，不申请焦点，禁止播放捕获。前台服务从 connectedDevice 增加 mediaPlayback，系统拒绝时释放音轨。停止投屏或销毁服务时释放资源。不改变车机音频包和协议。
+
+本机 1,185 项单测、lint、Debug APK 和设备测试包构建通过。PGU110 已覆盖安装，APK 哈希一致，媒体播放前台服务权限已授予。手机独立音轨测试在约 1.25 秒内推进 61,440 帧，释放后状态为未初始化。临时测试包已移除。 两种启动顺序均待实车验证。对照 KEEPER 启停、心跳、充电和音乐状态，检查是否干扰音乐、导航和通话，以及额外耗电。没有证据证明静音播放可阻止 Hans 冻结。
