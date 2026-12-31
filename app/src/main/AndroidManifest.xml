@@ -20,6 +20,7 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 车机订阅的蜂窝与通话状态、方向盘电话键，用户可跳过。 -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
@@ -82,7 +83,7 @@
         <service
             android:name=".service.CarPlayService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
+            android:foregroundServiceType="connectedDevice|mediaPlayback" />
 
         <receiver android:name=".widget.WideConnectionWidget" android:label="@string/widget_connect" android:exported="false">
             <intent-filter>

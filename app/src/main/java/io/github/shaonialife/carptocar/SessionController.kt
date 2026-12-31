@@ -602,6 +602,9 @@ object SessionController {
         }
     internal val connectionRequested: Boolean get() = sessionWanted
 
+    internal val playbackOwner: AirPlayClient?
+        get() = currentClient?.takeIf { sessionWanted && !connectCancelled && it.realSourceStarted && isStreaming() }
+
     internal fun hasActiveTransport(): Boolean = hasActiveTransport(videoSender, currentClient)
 
     @Volatile
@@ -3193,6 +3196,7 @@ object SessionController {
                                     val published = projection.terminate(reason)
                                     // Closing the data socket also unblocks a cached GOP replay during attach.
                                     if (!attemptCancelled() && currentClient === transport) sender?.stop()
+                                    notifyConnectionStatusChanged()
                                     // 端点可能已取得下一张 SETUP 票据。按投屏身份释放，不依赖异步重试的票据。
                                     if (published) CarLifeHijack.stop(projection)
                                     if (published) Bg.run("projection-ended") {
@@ -3241,6 +3245,7 @@ object SessionController {
                                         viewAreaSize = if (VideoCanvasMode.writeViewport) ({ carCanvas }) else null,
                                         liveSize = if (hijackMode) ({ CarLifeHijack.videoSize }) else null,
                                         onEnded = { ended ->
+                                            notifyConnectionStatusChanged()
                                             projection.screenFailed { renew ->
                                                 Bg.run("screen-recovery") {
                                                     if (!projectionCurrent() || videoSender !== ended) return@run
@@ -3294,7 +3299,9 @@ object SessionController {
                                         if (projectionCurrent() && videoSender === target && target.isRunning) {
                                             target.onSourceIdrWritten = null
                                             projection.sourceWritten()
-                                            if (transport.markRealSourceStarted()) {
+                                            val firstFrame = transport.markRealSourceStarted()
+                                            notifyConnectionStatusChanged()
+                                            if (firstFrame) {
                                                 connectBudget.markStreaming()
                                                 if (home != null) showApproachHome(home) {
                                                     projectionCurrent() && videoSender === target && target.isRunning

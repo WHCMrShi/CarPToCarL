@@ -8,6 +8,7 @@ import android.os.Bundle
 import io.github.shaonialife.carptocar.ConnectionReviewFixture
 import io.github.shaonialife.carptocar.audio.NavigationAudioFixture
 import io.github.shaonialife.carptocar.service.ConnectionNotificationFixture
+import io.github.shaonialife.carptocar.service.openSilentTrack
 import io.github.shaonialife.carptocar.widget.ConnectionWidgetFixture
 import java.io.ByteArrayOutputStream
 
@@ -26,6 +27,22 @@ class ArtworkEncodingInstrumentation : Instrumentation() {
     override fun onStart() {
         val results = Bundle()
         try {
+            if (fixture == "projection-playback") {
+                val track = openSilentTrack()
+                try {
+                    val start = track.playbackHeadPosition
+                    android.os.SystemClock.sleep(1_250)
+                    val frames = track.playbackHeadPosition - start
+                    check(frames > 4_800) { "loop did not advance: $frames frames" }
+                    results.putInt("frames", frames)
+                } finally {
+                    track.release()
+                }
+                check(track.state == android.media.AudioTrack.STATE_UNINITIALIZED)
+                results.putString("result", "silent playback loop and release passed")
+                finish(Activity.RESULT_OK, results)
+                return
+            }
             if (fixture == "navigation-audio") {
                 NavigationAudioFixture().run()
                 results.putString("result", "Oboe 16 to 48 kHz, 3 encrypted type 101 loopback packets and simulated duck/unduck passed")

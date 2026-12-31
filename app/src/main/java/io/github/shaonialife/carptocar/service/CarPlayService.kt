@@ -58,9 +58,19 @@ class CarPlayService : Service() {
     )
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val playback = ProjectionPlayback(
+        playbackWorker, main = { uiHandler.post(it) },
+        open = {
+            val audio = openSilentTrack()
+            AutoCloseable { audio.release() }
+        },
+        foreground = ::setPlaybackForeground, log = { fileLog("KEEPER: $it") },
+    )
     private val notificationUpdateQueued = AtomicBoolean(false)
     private val notificationUpdate = Runnable {
         notificationUpdateQueued.set(false)
+        if (publishedNotificationState == null) return@Runnable
+        playback.update(SessionController.playbackOwner)
         refreshNotification()
         WideConnectionWidget.refresh(this)
     }
@@ -183,7 +193,15 @@ class CarPlayService : Service() {
             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
         publishedNotificationState = state
+        playback.update(SessionController.playbackOwner)
         WideConnectionWidget.refresh(this)
+    }
+
+    private fun setPlaybackForeground(enabled: Boolean) {
+        val state = publishedNotificationState ?: return // Service destruction already removes foreground state.
+        val device = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        val types = if (enabled) device or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else device
+        androidx.core.app.ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(state), types)
     }
 
     private fun startMonitoring() {
@@ -288,6 +306,7 @@ class CarPlayService : Service() {
         pendingStart = null
         SessionController.onNotificationStateChanged = null
         publishedNotificationState = null
+        playback.update(null)
         uiHandler.removeCallbacks(notificationUpdate)
         uiHandler.removeCallbacks(idleTick)
         uiHandler.removeCallbacks(freezeTick)
@@ -305,6 +324,9 @@ class CarPlayService : Service() {
     }
 
     companion object {
+        private val playbackWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "projection-playback")
+        }
         internal const val ACTION_WIDGET_CONNECT = "io.github.shaonialife.carptocar.widget.CONNECT"
         private class StartRequest(val trigger: Long?)
         @Volatile private var pendingStart: StartRequest? = null

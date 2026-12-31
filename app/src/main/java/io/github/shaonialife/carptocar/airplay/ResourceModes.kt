@@ -14,7 +14,8 @@ internal class ResourceModes {
     private var version = 0L
     private var carLifeNavigating = false
     private var phoneActive = false
-    private var sourceStarted = false
+    @Volatile var sourceStarted = false
+        private set
     private var startupNativeTake = false
     data class Snapshot(val version: Long, val params: Map<String, Any>)
     @Synchronized fun snapshot(): Snapshot = Snapshot(version, mapOf(

@@ -787,6 +787,7 @@ class AirPlayClient(
     @Volatile private var modeAttemptedVersion = -1L
     @Volatile internal var onResourceModesChanged: (() -> Unit)? = null
     internal fun markRealSourceStarted(): Boolean = resourceModes.markSourceStarted()
+    internal val realSourceStarted: Boolean get() = resourceModes.sourceStarted
     internal fun screenRecoveryAllowed(): Boolean = resourceModes.canRecoverScreen()
 
     internal fun onNavigationChanged() {
