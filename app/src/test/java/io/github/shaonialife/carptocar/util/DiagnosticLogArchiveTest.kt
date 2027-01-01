@@ -8,6 +8,13 @@ import org.junit.rules.TemporaryFolder
 class DiagnosticLogArchiveTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun exportHidesNetworkFieldsWithSpacesAndKeepsNextEvent() {
+        val raw = "BT: 02:00:00:aa:bb:cc\nWIFI: SSID=Test Car 123；密码=已获取\npassword=two words\nRECORD 200"
+        val safe = "BT: [REDACTED]\nWIFI: SSID=[REDACTED]\npassword=[REDACTED]\nRECORD 200"
+        assertEquals(safe, DiagnosticLogArchive.redact(raw))
+        assertEquals(safe, DiagnosticLogArchive.redact(safe))
+    }
+
     @Test fun batchRotationKeepsTheSameUnicodeLinesAsSingleLineWrites() {
         val batched = temp.newFile()
         val individual = temp.newFile()

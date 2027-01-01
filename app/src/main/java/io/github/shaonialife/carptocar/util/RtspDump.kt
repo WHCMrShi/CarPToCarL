@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar.util
 
 import android.util.Log
+import io.github.shaonialife.carptocar.BuildConfig
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -16,7 +17,7 @@ import java.util.Locale
  *
  * 文件：`filesDir/rtsp-YYYYMMDD.log`，单文件上限 8MB，超出转 `.1.log`。
  * 每条包含：时间、方向（TX/RX）、首行（方法+路径 或 状态行）、头部全文、body 十六进制（最多 4KB）。
- * 默认开启；`enabled=false` 可整体关闭。
+ * 仅调试包默认开启。
  */
 object RtspDump {
     private const val MAX_FILE_BYTES = 8L * 1024 * 1024
@@ -27,7 +28,7 @@ object RtspDump {
     private var dir: File? = null
 
     @Volatile
-    var enabled: Boolean = true
+    var enabled: Boolean = BuildConfig.DEBUG
 
     private val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     private val lock = Any()

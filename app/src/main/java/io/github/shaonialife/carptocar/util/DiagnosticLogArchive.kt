@@ -66,7 +66,13 @@ internal class DiagnosticLogArchive(private val main: File, private val limit: L
                 (line.contains("IAPLINK:") && listOf("清单", "链路", "MFi", "订阅").any(line::contains))
         }
         private val secret = Regex("(?i)(writeKey|readKey|sharedSecret|psk)=\\S+")
-        internal fun redact(line: String): String = line.replace(secret, "$1=[REDACTED]")
+        private val networkField = Regex("""(?i)\b(ssid|passphrase|password)=[^\r\n]*""")
+        private val hardwareAddress = Regex("""(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b""")
+
+        internal fun redact(line: String): String = line
+            .replace(secret, "$1=[REDACTED]")
+            .replace(networkField, "$1=[REDACTED]")
+            .replace(hardwareAddress, "[REDACTED]")
 
         fun read(main: File): String = buildString {
             for ((suffix, title) in listOf(

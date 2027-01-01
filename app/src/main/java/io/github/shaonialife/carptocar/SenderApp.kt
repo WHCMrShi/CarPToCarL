@@ -27,7 +27,7 @@ class SenderApp : Application() {
         FirstFramePolicy.load(this)
         // 完整会话报文录制（files/session_trace.log）：与上面的过程日志分开两份文件，
         // 原因见 SessionTrace 注释（报文量大会挤掉过程日志）。必须在业务起来之前 attach。
-        SessionTrace.attach(this)
+        if (BuildConfig.DEBUG) SessionTrace.attach(this)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         val store = io.github.shaonialife.carptocar.util.FatalErrorStore(filesDir)
         Thread.setDefaultUncaughtExceptionHandler(io.github.shaonialife.carptocar.util.FatalErrorHandler(

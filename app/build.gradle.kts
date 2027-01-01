@@ -13,7 +13,7 @@ plugins {
  * 0.x 为实验阶段；**1.0.0 起为正式版**（1.0.0 → versionCode 10000，仍大于 0.2.19 的 219）。
  * 发布前只需改这一行。
  */
-val appVersionName = "1.2.31"
+val appVersionName = "2.0.0"
 val appVersionCode =
     appVersionName
         .split(".")
@@ -21,8 +21,7 @@ val appVersionCode =
 
 /**
  * 发布签名配置：从仓库外的 `keystore.properties` 读取（已在 .gitignore 排除）。
- * 文件缺失时 release 退回 **debug 签名**——这样 fork 者与 CI 无需私钥也能
- * `assembleRelease` 出可安装的包；正式发布务必配置真实签名。
+ * 未配置时仅生成未签名 APK，供独立签名步骤使用。
  *
  * 密钥泄露 = 任何人可签发你的更新，因此 keystore 与密码**绝不入库**。
  */
@@ -75,7 +74,7 @@ android {
             // 自定义 AIDL，R8 需要额外 keep 规则；首版先保证可运行，混淆留待后续。
             isMinifyEnabled = false
             isShrinkResources = false
-            signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
+            signingConfig = signingConfigs.findByName("release")
         }
         debug {
             // **不要加 applicationIdSuffix**：本项目 debug 包就是日常使用的包——
@@ -104,6 +103,13 @@ android {
         //  ./gradlew :app:updateLintBaseline —— 修复问题后重建基线（有意豁免时）
         abortOnError = true
         baseline = file("lint-baseline.xml")
+    }
+}
+
+// 保留旧调试包的应用 ID 和 JNI 命名空间，正式版独立安装和升级。
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.applicationId.set("io.github.whcmrshi.carptocar.q4")
     }
 }
 

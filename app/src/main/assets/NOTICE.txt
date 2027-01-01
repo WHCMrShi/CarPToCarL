@@ -11,6 +11,14 @@ does not apply to them.
 --------------------------------------------------------------------------------
 0. Provenance — reference works
 --------------------------------------------------------------------------------
+  HyperCar — https://github.com/fw867/hypercar
+  Design reference, revision 1c5e5b460dd3bb68131460f73112dc3528dac169 (GPLv3).
+
+  HyperCar informed the Q4 branch's design for waiting for the system CarLife
+  service, cancelling pending launches, and limiting startup retries. The Q4
+  implementation was written independently in Kotlin. No HyperCar source code
+  or binary is included.
+
   CarDeck — https://github.com/shaonialife/cardeck
   Copyright (c) 2026 lizhihua, released under the MIT License.
 
@@ -21,11 +29,12 @@ does not apply to them.
   copyright notice and permission notice be retained, and both are reproduced
   above; no other condition applies.
 
-  Older builds carried the reference project's name in user-visible strings (the
-  "Download/CarDeck" log directory, the "CarDeck" process-start line). Current
-  builds use "CarPToCarL" throughout; the old paths may still exist on devices
-  upgraded from those builds. That naming is inherited from the reference
-  project and does not indicate a runtime dependency on the CarDeck application.
+  Legacy log names are inherited from the reference project and do not
+  indicate a runtime dependency on the CarDeck application.
+
+  Oboe 1.11.0 resampler — https://github.com/google/oboe
+  Copyright The Android Open Source Project. Apache License 2.0.
+  See assets/licenses/oboe.txt in the APK and the individual source headers.
 
 --------------------------------------------------------------------------------
 1. AndroidX / Jetpack  (Apache License 2.0)

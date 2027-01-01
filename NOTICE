@@ -29,9 +29,12 @@ does not apply to them.
   copyright notice and permission notice be retained, and both are reproduced
   above; no other condition applies.
 
-  Historical naming that remains visible at runtime (log directory
-  "Download/CarDeck", the "CarDeck" process-start line) is inherited from the
-  reference project; it does not indicate a runtime dependency on CarDeck.
+  Legacy log names are inherited from the reference project and do not
+  indicate a runtime dependency on the CarDeck application.
+
+  Oboe 1.11.0 resampler — https://github.com/google/oboe
+  Copyright The Android Open Source Project. Apache License 2.0.
+  See assets/licenses/oboe.txt in the APK and the individual source headers.
 
 --------------------------------------------------------------------------------
 1. AndroidX / Jetpack  (Apache License 2.0)
