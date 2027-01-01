@@ -1,61 +1,37 @@
-# CarPToCarL — 让 Android 手机充当 CarPlay 发送端，把原生 CarLife 投到车机
+# CarPToCarL Q4 2.0.0
 
-> **Q4 CarLife · 2026-12-18**　「自动打开手机车联」默认开启，自动补拉后仍未接入时可在首页再试一次。关闭后请在原厂车联中选择原无线车辆。启动和恢复策略借鉴了 [HyperCar](https://github.com/fw867/hypercar)，由本项目独立实现。详见[两种启动顺序与本机验证](docs/q4-carplay-interaction-model.md#2026-12-18-carlife-二阶段恢复)。
+将 Android 手机的原生 CarLife 画面和音频转发到支持无线 CarPlay 的奥迪 Q4 e-tron。本版本针对 P3873 车机优化。
 
-> **当前 RAW 实车实验（2026-11-09）**：默认只声明实际码流解码尺寸，不写显示视口；此前 SPLIT 保留为 `stream` 选项。已有显式 `raw/stream/car` 偏好不被覆盖，实验异常可单独回退此提交。详见 [Q4 实验记录](docs/q4-carplay-interaction-model.md#2026-11-09-raw-默认声明实验)。下方“保留 SPLIT”的合并记录描述的是切换前基线。
+**[下载 2.0.0 APK](https://github.com/WHCMrShi/CarPToCarL/releases/download/q4-v2.0.0/CarPToCarL-Q4-2.0.0.apk)** · [发布说明与 SHA-256 校验文件](https://github.com/WHCMrShi/CarPToCarL/releases/tag/q4-v2.0.0) · [车测记录](docs/vehicle-tests/)
 
-> **Q4 分支适配（2026-11-09）**：以下版本说明包含上游功能介绍。本分支保留 SPLIT 视频视口默认及 Q4 首帧接管；停摆恢复默认关闭，开启也不强制重建 CarLife；麦克风上行模块暂未接入连接流程，不会自动声明输入端口或录制 WAV。详见 [合并与连接复核](docs/upstream-main-20261109-q4-merge.md)。
+## 首次使用
 
-> **Q4 开发分支说明（2026-11-08）**：已整合上游 1.2.30，媒体默认仍优先已声明的 48kHz PCM，
-> 保留本分支封面传输、媒体异步调度、触摸及资源清理优化；EA 控制功能随上游删除。
-> 下文上游发布下载链接及其签名/测试记录不代表本分支构建。
-> 整合范围与验证见 [整合记录](docs/upstream-main-20261108-1.2.30.md)。
+1. 准备 Android 12 及以上手机、可用的原生 CarLife 和支持无线 CarPlay 的车机。在停车状态下完成手机与车机的蓝牙配对。
+2. 安装 **CarPToCarL Q4**，按引导选择所需权限和目标车机，确认本机蓝牙地址。通知使用权用于媒体联动，电话相关权限可跳过。
+3. 默认会尝试打开手机车联。若系统限制后台拉起，请解锁并返回应用，按提示重试。也可关闭「自动打开手机车联」，在原厂车联选择原无线车辆。
 
-一台普通 Android 手机（未 root）扮演 **CarPlay 发送端（iPhone 角色）**，  
-连到支持 CarPlay 的车机；画面内容取自**手机原生 CarLife+ 引擎的 H.264 码流**，  
-经本 App 劫持后**直通转发**给车机（不重编码）。
+正式版采用独立包名 `io.github.whcmrshi.carptocar.q4` 和独立签名。1.x 和 Debug 用户需要重新配置，设置不会自动迁移。请先停用旧版自动连接，避免两个应用争用车机。卸载旧版会清除其私有数据。
 
-> **非官方项目**：个人实验性作品，与 Apple Inc.、百度及任何汽车制造商均无关联，  
-> 未获授权或认证，**不是 MFi 产品**。CarPlay / AirPlay / CarLife 均为其各自权利人的商标，  
-> 文中出现仅用于说明兼容目标。
->
-> **驾驶安全**：仅限停车时配置与操作；行驶中依赖本方案可能导致导航中断，  
-> 请以原厂导航作为安全冗余。
->
-> 完整条款见 [DISCLAIMER.md](DISCLAIMER.md)（与应用内首次启动的免责声明同源）。
+## 本版范围
 
----
+- 按投屏会话管理车联拉起、首帧等待和断线恢复，支持前台指引与单次手动重试。
+- 保留 Q4 独立导航、媒体和方向盘控制适配。投屏时使用前台服务及本地静音音轨，后台连接仍可能受手机系统影响。
+- 正式版停用完整 RTSP 报文记录与失败会话报文快照。普通诊断日志保留在应用内，导出后请检查个人信息再分享。
+- [12 月 31 日实车记录](docs/vehicle-tests/2026-12-31-q4-background/analysis.md)来自同一连接逻辑的开发版。中途有过一次自动重连，离车后资源释放可能延迟。不同手机和车机固件的表现可能不同。
 
-## 立即下载
+本项目由社区独立维护，基于 [CarPToCarL](https://github.com/jjuugk/CarPToCarL) 开发，未经汽车厂商、Apple 或百度认证。请停车后配置，行车时保留其他可用的导航方式。详见[免责声明](DISCLAIMER.md)、[许可证](LICENSE)和[第三方声明](NOTICE)。
 
-**最新正式版**（免编译，直接装）：
+## 技术资料
 
-> **[`CarPToCarL-1.2.31.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.2.31/CarPToCarL-1.2.31.apk)**
-> —— 主线固定直链（当前 1.2.31，13.7 MB）。**刻意不用 `releases/latest`**：那个指针
-> 按发布时间算，`-switchpool` 分支包一发布就会把它抢走，主线的 `latest` 直链随之 404
-
-| 项        | 值                                                                              |
-| -------- | ------------------------------------------------------------------------------ |
-| 全部版本     | [Releases 页面](https://github.com/jjuugk/CarPToCarL/releases)（含更新日志与历史版本）        |
-| 本版固定包    | [`CarPToCarL-1.2.31.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.2.31/CarPToCarL-1.2.31.apk) |
-| 系统要求     | Android 12 及以上（minSdk 31）                                                      |
-| 签名       | 作者个人调试证书（仓库不含发布密钥）→ 可直接**覆盖安装** 1.0.0 ~ 1.2.31，但不要与其它来源的包混装                    |
-| 安装       | 系统安装器直接装，或 `adb install -r CarPToCarL-1.2.31.apk`                              |
-| 前置       | 手机需装 **CarLife+**（荣耀机型为 `com.baidu.carlife.honor`）                             |
-
-首次启动会弹出免责声明，需手动同意。装好后怎么配、常见故障怎么查，见
-[第三节 使用说明](#三使用说明)与[第五节 故障排查](#五故障排查)。
-
----
+以下保留上游说明和历次开发记录。调试命令、实验选项和早期测试结果仅适用于相应版本。Q4 构建以 [Windows 本地构建指南](docs/local-build-windows.md) 为准，连接变化见[交接记录](docs/q4-carplay-interaction-model.md)。
 
 ## 一、项目简介
 
 | 项    | 值                                                                             |
 | ---- | ----------------------------------------------------------------------------- |
-| 当前版本 | `1.2.31`（正式版；**WiFi 入网改「静默自动连」**：① 入网顺序与 1.0.7 一致——复用系统已关联的热点（只 `bindProcessToNetwork`，零交互）→ 直接发 `WifiNetworkSpecifier`（系统对既有授权/关联记录的热点会**静默满足、不弹框**，实测整车链路 6 秒完成）→ 只有它真进不来才登记 `WifiNetworkSuggestion` 让系统自己关联兜底；② 入网超时后不再立刻 `release()` 断掉回调，新增 20 秒宽限窗口（实测同机型入网需 15.73s，而旧窗口只有 15.0s，原先等于每轮都比系统早 0.7 秒放弃）；③ 修掉两处真 bug——旧的「绑定当前 WiFi」按 `TRANSPORT_WIFI` 泛匹配会绑到家里的 WiFi（AirPlay 连不上且其它应用瞬间断网），改为按 SSID 精确匹配；静默绑定不走 `requestNetwork` 会丢 `onLost`，补 `watchLoss()` 恢复被动断线的自动重绑；④ 删除全部手动分支（「重试 / 打开 WLAN 设置」「清除保存 / 保留」「按车机热点继续」等弹窗与复制密码跳设置页），失败改为自动重试 2 次；⑤ 新增 `SilentJoinPolicy`：建议兜底连续失败 2 次不再白等，避免吃掉车机 27 秒的等待窗口；⑥ 系统权限框从最多 4 个降到 **1 个**——`BLUETOOTH_CONNECT` / `NEARBY_WIFI_DEVICES`（12/12L 为定位）本属同一权限组却分成三次申请，系统只能一个个弹（用户看到的就是反复出现「要与 CarPToCarL 配合的设备」），现改为一次 `RequestMultiplePermissions`；打开 App 不再预先索要，被拒后本进程也不再反复弹。单测 530 例 0 失败；版本号唯一来源是 `app/build.gradle.kts` 顶部 `appVersionName`） |
-| 下载   | **[`CarPToCarL-1.2.31.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.2.31/CarPToCarL-1.2.31.apk)**（见上方「立即下载」）       |
-| 包名   | `io.github.shaonialife.carptocar`                                             |
-| 应用名  | **CarPToCarL**（不含任何第三方商标）                                                     |
+| 当前版本 | `2.0.0`（versionCode 20000） |
+| 包名 | `io.github.whcmrshi.carptocar.q4`（Release） |
+| 应用名 | CarPToCarL Q4 |
 | 最低系统 | Android 12（minSdk 31，targetSdk 34）                                            |
 | 适用车型 | 支持**无线 CarPlay** 的车机（真车已验证：奥迪 MIB3；测试台：DiPlay / xcertplay）                    |
 | 画面来源 | 本机 **CarLife+** 引擎（荣耀：`com.baidu.carlife.honor` 8.8.5）                        |
@@ -644,10 +620,7 @@ adb shell "run-as io.github.shaonialife.carptocar cat files/main_debug.log"
   `gradle-wrapper.properties` 的 `distributionUrl` 全部指向这个目录。
 - `init-mirror.gradle` 把依赖源指向腾讯云镜像（`google()` / `mavenCentral()` 本机易超时）。
 - 产物：debug → `app/build/outputs/apk/debug/app-debug.apk`；  
-  release → `app/build/outputs/apk/release/app-release.apk`（归档到 `dist/`，`dist/` 不入版本库）。
-- **不自己编译也行**：正式包在各版本的
-  [Releases](https://github.com/jjuugk/CarPToCarL/releases) 页面直接下载，
-  固定直链 <https://github.com/jjuugk/CarPToCarL/releases/latest/download/CarPToCarL-latest.apk> 始终指向最新版。
+  release → `app/build/outputs/apk/release/`。未配置签名时只生成 `app-release-unsigned.apk`，需签名并验签后安装。
 
 ### 安装与调试
 
@@ -781,7 +754,7 @@ app/src/main/aidl/io/github/shaonialife/carptocar/input/ICarInput.aidl
 
 - **版本号**：`app/build.gradle.kts` 顶部 `appVersionName` 是唯一来源，`versionCode` 自动推导  
   （`1.0.3` → `10003`，`1.0.0` → `10000`；旧实验版 `0.2.19` → `219`，升级路径连续）。
-- **签名**：release 默认退回 debug 签名；正式分发前配置真实签名：
+- **签名**：Release 不回退到调试证书。可单独签署未签名 APK，或使用以下本地配置。
   1. 复制 `keystore.properties.example` → `keystore.properties`（已 gitignore）
   2. `keytool -genkeypair -v -keystore carptocar-release.jks -alias carptocar -keyalg RSA -keysize 4096 -validity 10000`
   3. 填密码后 `assembleRelease`，用 `apksigner verify --print-certs` 确认证书 CN 非 `Android Debug`
