@@ -6,6 +6,7 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 import io.github.shaonialife.carptocar.launcher.VirtualLauncher
 
 /**
@@ -16,8 +17,8 @@ import io.github.shaonialife.carptocar.launcher.VirtualLauncher
  * 仍会返回会话（所以播放状态拿得到），但 `metadata` 恒为 null——表现为「播放状态在变、
  * 歌名歌手却始终为空」。这个组合最容易误判成解析 bug，实际是权限没给（2026-10-18 实测）。
  *
- * 授权路径：系统设置「通知使用权」，或 Shizuku（shell）执行
- * `cmd notification allow_listener <本组件>`（见 [NotificationAccess]）。
+ * 授权路径为系统设置「通知使用权」。车机订阅实时通话时，[Q4CallNotifications]
+ * 通过同一监听器接收 CallStyle 的变化，独立于媒体会话刷新。
  */
 class MediaListenerService : NotificationListenerService() {
     companion object {
@@ -30,6 +31,7 @@ class MediaListenerService : NotificationListenerService() {
         // 两个状态都置位：NotificationAccess 供「是否要请求重绑」判断，
         // MediaSessionsState 供 UI 文案区分「没在播放」与「读不到信息」。
         NotificationAccess.markConnected()
+        Q4CallNotifications.connected(this)
         MediaSessionsState.accessGranted = true
         try {
             manager.addOnActiveSessionsChangedListener(
@@ -48,8 +50,17 @@ class MediaListenerService : NotificationListenerService() {
         }
     }
 
+    override fun onNotificationPosted(sbn: StatusBarNotification) {
+        Q4CallNotifications.posted(this, sbn)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        Q4CallNotifications.removed(this, sbn)
+    }
+
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        Q4CallNotifications.disconnected(this)
         MediaSessionsState.accessGranted = false
         NotificationAccess.markDisconnected()
         // 必须清空：否则卡片会保留断开前的歌名/播放状态，出现「正在播放 + 未在播放」
@@ -62,6 +73,7 @@ class MediaListenerService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        Q4CallNotifications.disconnected(this)
         NotificationAccess.markDisconnected()
         MediaSessionsState.accessGranted = false
         mainHandler.removeCallbacks(periodicRefresh)
@@ -169,12 +181,12 @@ class MediaListenerService : NotificationListenerService() {
             try {
                 manager.getActiveSessions(componentName(this))
             } catch (_: SecurityException) {
-                emptyList()
+                null
             }
         val picked =
-            controllers.firstOrNull {
+            controllers?.firstOrNull {
                 it.playbackState?.state == PlaybackState.STATE_PLAYING
-            } ?: controllers.firstOrNull { it.metadata != null }
+            } ?: controllers?.firstOrNull { it.metadata != null }
         // 保存活跃会话控制器：供车机媒体键直投（transportControls）使用，
         // 不依赖 AudioManager 焦点路由（避免被 CarPToCarL 自身 AudioTrack 抢占）。
         MediaSessionsState.activeController = picked
@@ -220,6 +232,7 @@ class MediaListenerService : NotificationListenerService() {
                         meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
                             ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
                     playing = playing,
+                    stopped = state?.state == PlaybackState.STATE_STOPPED,
                     art = artFor(controller, meta, title),
                     pkg = controller.packageName,
                     positionMs = state?.position ?: 0L,
@@ -229,7 +242,7 @@ class MediaListenerService : NotificationListenerService() {
                     anchoredAtMs = state?.lastPositionUpdateTime ?: 0L,
                 )
             }
-        MediaSessionsState.publish(now)
+        MediaSessionsState.publish(now, confirmedEmpty = MediaSessionsState.accessGranted && controllers?.isEmpty() == true)
     }
 
     /**
@@ -313,6 +326,7 @@ object MediaSessionsState {
         val anchoredAtMs: Long = 0L,
         val album: String? = null,
         val artworkSource: ArtworkSource? = null,
+        val stopped: Boolean = false,
     ) {
         /** 渲染时刻的推算播放位置（播放中按速度外推，钳制在时长内）。 */
         fun displayPositionAt(elapsedRealtimeMs: Long): Long {
@@ -327,9 +341,12 @@ object MediaSessionsState {
         }
     }
 
+    /** 一次读取的结果。无权限或曲名还没到时不能据此撤掉仪表上的歌曲。 */
+    internal data class Snapshot(val song: NowPlaying?, val confirmedEmpty: Boolean)
     @Volatile
-    var nowPlaying: NowPlaying? = null
+    internal var snapshot = Snapshot(null, false)
         private set
+    val nowPlaying: NowPlaying? get() = snapshot.song
 
     /**
      * 当前活跃音乐会话的控制器（refresh 时由服务更新）。
@@ -424,9 +441,9 @@ object MediaSessionsState {
         listeners.remove(listener)
     }
 
-    fun publish(value: NowPlaying?) {
+    fun publish(value: NowPlaying?, confirmedEmpty: Boolean = false) {
         val old = nowPlaying
-        nowPlaying = value
+        snapshot = Snapshot(value, confirmedEmpty)
         // 位置每秒都在变（1s 兜底轮询）——日志只看内容键，避免刷屏；
         // listeners 仍每次通知（UI 据此刷新进度文本）
         val contentChanged =

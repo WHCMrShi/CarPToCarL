@@ -11,6 +11,14 @@ does not apply to them.
 --------------------------------------------------------------------------------
 0. Provenance — reference works
 --------------------------------------------------------------------------------
+  HyperCar — https://github.com/fw867/hypercar
+  Design reference, revision 1c5e5b460dd3bb68131460f73112dc3528dac169 (GPLv3).
+
+  HyperCar informed the Q4 branch's design for waiting for the system CarLife
+  service, cancelling pending launches, and limiting startup retries. The Q4
+  implementation was written independently in Kotlin. No HyperCar source code
+  or binary is included.
+
   CarDeck — https://github.com/shaonialife/cardeck
   Copyright (c) 2026 lizhihua, released under the MIT License.
 

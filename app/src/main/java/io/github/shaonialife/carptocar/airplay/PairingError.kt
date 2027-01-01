@@ -133,16 +133,16 @@ object PairingPolicy {
     ): String =
         when {
             code == PairingErrorCode.AUTHENTICATION && stage == PairingStage.PAIR_VERIFY ->
-                "请在车机中删除本机配对记录后重连"
+                "请在车机上删除本机配对记录后重连"
             code == PairingErrorCode.AUTHENTICATION ->
-                "请尝试「已配对设备」或删除车机中的本机配对记录"
+                "请选择已配对设备，或在车机上删除本机配对记录"
             code == PairingErrorCode.MAX_PEERS ->
-                "请在车机中删除一台旧设备后重连"
+                "请在车机删除一台旧设备后重连"
             code == PairingErrorCode.MAX_TRIES ->
-                "配对次数已达上限，请稍后重试"
+                "次数已达上限，请稍后重试"
             code == PairingErrorCode.BACKOFF || code == PairingErrorCode.BUSY ->
                 "车机暂忙，正在重试"
             else ->
-                "请在车机上重新选择本机，仍失败请导出日志"
+                "请在车机重选本机，仍失败请导出日志"
         }
 }

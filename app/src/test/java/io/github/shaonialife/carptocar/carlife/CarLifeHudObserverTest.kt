@@ -4,6 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeHudObserverTest {
+    @Test fun onlyNaviModuleTransitionsChangeGuidanceEvenWithoutAHudSubscription() {
+        val observer = CarLifeHudObserver({ _, _ -> error("no subscription") }, {})
+        fun navi(value: Int) = observer.moduleStatus(CarLifeProtocol.parseModuleStatus(
+            byteArrayOf(8, 1, 18, 4, 8, 2, 16, value.toByte()),
+        ))
+        assertFalse(navi(0))
+        assertTrue(navi(1))
+        assertFalse(navi(1))
+        assertFalse(observer.moduleStatus(listOf(8 to 1, 3 to 0)))
+        observer.receive(CarLifeHudProtocol.NEXT_TURN, byteArrayOf(8, 3, 16, 24, 26, 1, 120, 32, 0))
+        assertTrue(observer.navigationActive)
+        assertTrue(navi(0))
+        assertFalse(observer.navigationActive)
+        assertTrue(navi(1))
+        assertTrue(navi(2))
+        assertFalse(observer.navigationActive)
+        assertFalse(navi(0))
+    }
+
     @Test fun fullImageFieldReachesNavigationWithoutGuessingMissingOrMalformedFields() {
         val received = mutableListOf<io.github.shaonialife.carptocar.media.HudTurn>()
         val observer = CarLifeHudObserver({ _, _ -> true }, {}, received::add)

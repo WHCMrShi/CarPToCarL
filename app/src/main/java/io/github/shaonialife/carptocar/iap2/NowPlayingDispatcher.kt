@@ -8,10 +8,11 @@ import java.util.concurrent.TimeUnit
 internal class NowPlayingDispatcher(
     private val alive: () -> Boolean,
     private val provider: () -> CarPlayNowPlaying?,
-    private val send: (CarPlayNowPlaying) -> Boolean,
+    private val send: (CarPlayNowPlaying, Boolean) -> Boolean,
     private val retryDelaysMs: LongArray = longArrayOf(1_500, 4_000, 8_000, 15_000, 25_000),
     private val afterUpdate: () -> Long? = { null },
     private val cleanupPending: () -> Boolean = { false },
+    private val decorate: (CarPlayNowPlaying) -> CarPlayNowPlaying = { it },
 ) : AutoCloseable {
     private val lock = Any()
     private val updates = NowPlayingUpdates()
@@ -64,11 +65,11 @@ internal class NowPlayingDispatcher(
                 sample = subscribed
                 generation
             }
-            val value = if (sample) provider() else null
+            val value = if (sample) updates.resolve(provider())?.let(decorate) else null
             if (value != null) {
-                updates.push(value) { current ->
+                updates.push(value) { elapsedOnly ->
                     val valid = synchronized(lock) { !closed && subscribed && generation == version }
-                    valid && alive() && send(current)
+                    valid && alive() && send(value, elapsedOnly)
                 }
             } else if (sample) {
                 synchronized(lock) {

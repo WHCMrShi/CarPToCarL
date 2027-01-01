@@ -10,6 +10,10 @@ class BtLinkOwnership(private val clock: () -> Long) {
             private set
         private var retired = false
         val isCurrent: Boolean get() = synchronized(this@BtLinkOwnership) { latest === this && !retired }
+        /** A replacement may already be negotiating when the previous close timer fires. */
+        internal fun canCancelSetup(graceExpired: Boolean): Boolean = synchronized(this@BtLinkOwnership) {
+            active == null && !retired && (latest === this || graceExpired)
+        }
         fun runIfCurrent(action: () -> Unit): Boolean = synchronized(this@BtLinkOwnership) {
             if (active !== this || retired) false else { action(); true }
         }
@@ -22,12 +26,11 @@ class BtLinkOwnership(private val clock: () -> Long) {
             if (active === this) active = null
         }
     }
-    /** Captured before blocking profile/dial work; even a completed intervening session invalidates it. */
+    /** Captured before dialing. Even a completed intervening session invalidates it. */
     internal inner class Observation internal constructor(private val serial: Long, private val owner: Token?) {
         val isCurrent: Boolean get() = synchronized(this@BtLinkOwnership) {
             sequence == serial && active === owner && (owner == null || owner.isCurrent)
         }
-        val permitsDeviceDisconnect: Boolean get() = synchronized(this@BtLinkOwnership) { isCurrent && active == null }
     }
     @Synchronized internal fun observe() = Observation(sequence, active)
     @Synchronized internal fun activeToken(): Token? = active

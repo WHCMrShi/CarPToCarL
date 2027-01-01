@@ -5,13 +5,20 @@ import io.github.shaonialife.carptocar.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.iap2.Iap2LinkEngine
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
+import io.github.shaonialife.carptocar.iap2.CommunicationsUpdate
+import io.github.shaonialife.carptocar.iap2.Q4CallUpdate
+import io.github.shaonialife.carptocar.iap2.Q4LiveCalls
+import io.github.shaonialife.carptocar.iap2.Q4PhoneSnapshot
+import io.github.shaonialife.carptocar.iap2.Q4PhoneSource
+import io.github.shaonialife.carptocar.media.ArtworkRepository
+import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * MIB3 WiFi 隧道握手（VirtualIap2Link 服务端 × 裸引擎扮演车机客户端）。
+ * MIB3 Wi-Fi iAP2 握手（VirtualIap2Link 服务端 × 裸引擎扮演车机客户端）。
  *
  * 时序即 AADisplay 以 Frida 抓到的真机行为：手机 arm（发一次 detect）→ 车机 SYN →
  * 手机 SYN|ACK →（链路 NORMAL）手机 0x1D00 → 车机 0x1D01 → 手机 0x1D02+0xAA00 →
@@ -47,7 +54,10 @@ class VirtualIap2LinkTest {
         io.github.shaonialife.carptocar.iap2.AccessoryDeclaration.reset()
     }
 
-    private class Harness(private val legacyFileSession: Boolean = false, log: (String) -> Unit = {}) {
+    private class Harness(
+        private val legacyFileSession: Boolean = false,
+        log: (String) -> Unit = {},
+    ) {
         private var legacySynSent = false
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
@@ -67,7 +77,6 @@ class VirtualIap2LinkTest {
                     controlSent.add(it)
                     allControl.add(it)
                 },
-                tunnelWriter = { null },
                 // 关闭节拍线程：测试内确定性驱动（无重传干扰）
                 alive = { false },
                 nowMillis = { clock },
@@ -175,24 +184,32 @@ class VirtualIap2LinkTest {
         artworkTransfer(true)
     }
 
+    private fun ArtworkRepository.loadedArtwork(bytes: ByteArray) =
+        source("track", 1) { bytes }.also { source ->
+            val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
+            while (!source.request().complete && System.nanoTime() < end) Thread.sleep(5)
+            assertTrue(source.request().image != null)
+        }
+
+    private fun Harness.artworkId(): Byte {
+        val media = Iap2Csm.parseParams(lastRawFrameOf(0x5001)!!.drop(6).toByteArray()).single { it.id == 0 }
+        return Iap2Csm.parseParams(media.value).single { it.id == 26 }.value.single()
+    }
+
     private fun artworkTransfer(legacy: Boolean) {
         val h = Harness(legacy)
-        io.github.shaonialife.carptocar.media.ArtworkRepository().use { repo ->
+        ArtworkRepository().use { repo ->
             val expected = ByteArray(3000) { it.toByte() }.also {
                 it[0] = 0xff.toByte(); it[1] = 0xd8.toByte(); it[2] = 0xff.toByte()
             }
-            val source = repo.source("track", 1) { expected }
-            source.request()
-            val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
-            while (!source.request().complete && System.nanoTime() < end) Thread.sleep(5)
+            val source = repo.loadedArtwork(expected)
             try {
                 h.link.armMib3(); h.car.start(0); h.exchangeUntilNormal()
                 h.carSends(0x1D01, Iap2Csm.string(0, "Audi"))
                 h.nowPlaying = CarPlayNowPlaying("song", "artist", "album", 180000, 2, 1000,
                     appName = "player", artworkSource = source)
                 h.carSends(0x5000, Iap2Csm.group(0, Iap2Csm.param(26, ByteArray(0))))
-                val media = Iap2Csm.parseParams(h.lastRawFrameOf(0x5001)!!.drop(6).toByteArray()).single { it.id == 0 }
-                val id = Iap2Csm.parseParams(media.value).single { it.id == 26 }.value.single()
+                val id = h.artworkId()
                 val data = java.io.ByteArrayOutputStream()
                 var finished = false
                 repeat(16) {
@@ -225,6 +242,82 @@ class VirtualIap2LinkTest {
         }
     }
 
+    @Test fun artworkSuccessIsConsumedBeforePendingWifiRefreshWithoutCancel() {
+        val h = Harness(legacyFileSession = true)
+        fun onlyFile() = generateSequence { h.car.pollEvent() }
+            .filterIsInstance<Iap2LinkEngine.Event.FileTransfer>().single().bytes
+
+        h.link.use {
+            ArtworkRepository().use { repo ->
+                val source = repo.loadedArtwork(byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte()))
+                h.readyForSubscriptions()
+                h.nowPlaying = song("无封面")
+                h.carSends(0x5000, Iap2Csm.group(0, Iap2Csm.param(26, ByteArray(0))))
+                val id = h.artworkId()
+                assertEquals(4, onlyFile()[1].toInt())
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(id, 1), h.now))
+                h.exchange()
+                org.junit.Assert.assertArrayEquals(byteArrayOf(id, 0xc0.toByte()), onlyFile())
+
+                // 空图 SUCCESS 和新封面刷新进入同一轮 drain；下一条文件帧应直接是新图 SETUP。
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(id, 5), h.now))
+                h.nowPlaying = song("新封面").copy(artworkSource = source)
+                h.link.pushNowPlaying()
+                h.exchange()
+                val next = onlyFile()
+                assertEquals(4, next[1].toInt())
+                assertNotEquals(id, next[0])
+                assertEquals(h.artworkId(), next[0])
+            }
+        }
+    }
+
+    @Test fun confirmedEndClearsTextPositionAndCoverOnceOverWifi() {
+        val h = Harness(legacyFileSession = true)
+        fun files() = generateSequence { h.car.pollEvent() }
+            .filterIsInstance<Iap2LinkEngine.Event.FileTransfer>().map { it.bytes }.toList()
+        fun refresh() { h.link.pushNowPlaying(); h.tick(); h.exchange() }
+        h.link.use {
+            ArtworkRepository().use { repo ->
+                h.readyForSubscriptions()
+                val cover = repo.loadedArtwork(byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte()))
+                h.nowPlaying = song("歌曲", 12000).copy(artworkSource = cover)
+                h.carSends(0x5000, Iap2Csm.group(0, Iap2Csm.param(26, ByteArray(0))))
+                val id = files().single()[0]
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(id, 1), h.now))
+                h.exchange()
+                assertEquals(0xc0.toByte(), files().single()[1])
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(id, 5), h.now))
+                h.exchange()
+                h.nowPlaying = null // 暂不可读
+                refresh()
+                assertEquals(1, h.controlFrames().count { it.second == 0x5001 })
+                assertTrue(files().isEmpty())
+
+                h.nowPlaying = Iap2NowPlaying.IDLE
+                refresh()
+                val groups = Iap2Csm.parseParams(h.lastRawFrameOf(0x5001)!!.drop(6).toByteArray())
+                fun field(group: Int, key: Int) =
+                    Iap2Csm.parseParams(groups.single { it.id == group }.value).single { it.id == key }.value
+                for (key in listOf(1, 6, 12)) assertEquals(listOf<Byte>(0), field(0, key).toList())
+                assertEquals(0, java.nio.ByteBuffer.wrap(field(0, 4)).int)
+                assertEquals(0, java.nio.ByteBuffer.wrap(field(1, 1)).int)
+                assertEquals(0, field(1, 0).single().toInt())
+                val empty = h.artworkId()
+                assertNotEquals(id, empty)
+                org.junit.Assert.assertArrayEquals(byteArrayOf(empty, 4) + ByteArray(8), files().single())
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(empty, 1), h.now))
+                h.exchange()
+                org.junit.Assert.assertArrayEquals(byteArrayOf(empty, 0xc0.toByte()), files().single())
+                assertTrue(h.car.sendFileTransfer(byteArrayOf(empty, 5), h.now))
+                h.exchange()
+                refresh()
+                assertEquals(2, h.controlFrames().count { it.second == 0x5001 })
+                assertTrue(files().isEmpty())
+            }
+        }
+    }
+
     @Test fun stopWhileWaitingForStartSendsCancelOverWifiFileSession() {
         val h = Harness()
         try {
@@ -250,7 +343,7 @@ class VirtualIap2LinkTest {
         var caller: Thread? = null
         try {
             synchronized(checkNotNull(field.get(h.link))) {
-                caller = Thread { repeat(1000) { h.link.pushNowPlaying() }; done.countDown() }.apply { start() }
+                caller = Thread { repeat(1000) { h.link.pushNowPlaying(newTurn = it == 0) }; done.countDown() }.apply { start() }
                 assertTrue(done.await(1, java.util.concurrent.TimeUnit.SECONDS))
             }
         } finally { h.link.close(); caller?.join(3000) }
@@ -275,19 +368,21 @@ class VirtualIap2LinkTest {
             assertEquals(0, count())
             assertEquals(listOf(0x5001), h.carSends(0x5000))
             var expected = 1
-            fun assertPlayback(position: Int, status: Int) {
+            fun assertPlayback(position: Int, status: Int?) {
                 val frame = Iap2Csm.Parser().offer(h.lastRawFrameOf(0x5001)!!).single()
                 val playback = Iap2Csm.parseParams(frame.body).single { it.id == 1 }
                 val params = Iap2Csm.parseParams(playback.value)
                 assertEquals(position, java.nio.ByteBuffer.wrap(params.single { it.id == 1 }.value).int)
-                assertEquals(status, params.single { it.id == 0 }.value.single().toInt())
+                if (status == null) assertEquals(12, frame.body.size)
+                else assertEquals(status, params.single { it.id == 0 }.value.single().toInt())
             }
             assertPlayback(10_000, 1)
             for ((position, status) in listOf(11_000 to 1, 11_000 to 2, 5_000 to 2, 5_000 to 1)) {
+                val elapsedOnly = h.nowPlaying!!.status == status
                 h.nowPlaying = h.nowPlaying!!.copy(elapsedMs = position, status = status)
                 push()
                 assertEquals(++expected, count())
-                assertPlayback(position, status)
+                assertPlayback(position, if (elapsedOnly) null else status)
                 push()
                 assertEquals(expected, count())
             }
@@ -325,37 +420,85 @@ class VirtualIap2LinkTest {
         assertTrue(h.eventSent.isEmpty())
     }
 
-    /**
-     * Honda HFT（2026-10-20 实测）：车机在事件通道上 1Hz 反复发 marker，说明它卡在
-     * 探测态、在等**我们**的会话表。连着第 2 个 marker 起必须升级为「marker + 本表
-     * 同步包」，且**只能走控制通道**——出站写在事件通道上车机不读（r6 踩过的坑）。
-     */
     @Test
-    fun repeatedMarkersUpgradeToControlChannelHandshake() {
+    fun q4FirstCompleteMarkerAfterDetectStartsOneControlRound() {
+        val h = Harness()
+        val marker = Iap2LinkEngine.MARKER
+        h.link.begin()
+        h.link.onCarBytes(marker)
+        assertTrue(h.controlSent.isEmpty())
+        h.link.armMib3()
+        h.link.onCarBytes(marker.copyOf(5))
+        h.link.onCarBytes(marker + byteArrayOf(0))
+        repeat(2) { h.link.onCarBytes(marker.copyOf().apply { this[lastIndex] = 0 }) }
+        assertEquals(listOf(marker.toList()), h.controlSent.map { it.toList() })
+
+        h.link.onCarBytes(marker.copyOf())
+        assertEquals(2, h.controlSent.size)
+        val round = h.controlSent.last()
+        assertTrue(round.copyOfRange(0, marker.size).contentEquals(marker))
+        assertEquals(0xff, round[marker.size].toInt() and 0xff)
+        assertEquals(0x5a, round[marker.size + 1].toInt() and 0xff)
+        assertEquals(0x80, round[marker.size + 4].toInt() and 0xc0)
+        h.link.onCarBytes(marker)
+        assertEquals(2, h.controlSent.size)
+        assertTrue(h.eventSent.isEmpty())
+
+        // 用对端引擎验证完整 SYN 和原会话表能完成协商并启动控制会话。
+        h.car.enterNegotiating()
+        h.linkToCar()
+        h.carToLink()
+        assertEquals(Iap2LinkEngine.State.NORMAL, h.car.state)
+        assertEquals(listOf(0x1D00), h.controlFrames().map { it.second })
+    }
+
+    @Test
+    fun q4MarkerDoesNotRestartAnAlreadySynchronizedLink() {
         val h = Harness()
         h.link.armMib3()
-        val detect = h.controlSent.size
-        // 第 1 个：还不判定（MIB3 会再发一次探测重发）
+        h.car.start(0) // marker 与 SYN 同块到达，直接走原来的响应方路径。
+        h.exchangeUntilNormal()
+        assertEquals(Iap2LinkEngine.State.NORMAL, h.car.state)
+        assertEquals(listOf(0x1D00), h.controlFrames().map { it.second })
+        val before = h.allControl.size
+        repeat(2) {
+            h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS
+            h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        }
+        assertEquals(before, h.allControl.size)
+    }
+
+    @Test
+    fun q4LateMarkerWhileAwaitingFinalAckDoesNotRestartNegotiation() {
+        val h = Harness()
+        h.link.armMib3()
         h.link.onCarBytes(Iap2LinkEngine.MARKER)
-        assertEquals("首个 marker 不应额外发字节", detect, h.controlSent.size)
-        // 第 2 个：升级为 marker + 同步包
+        h.car.start(0)
+        h.carToLink()
+        val echo = h.controlSent.last()
+        assertEquals(0xc0, echo[4].toInt() and 0xc0)
+        val before = h.controlSent.size
+        h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS
         h.link.onCarBytes(Iap2LinkEngine.MARKER)
-        val sent = h.controlSent.drop(detect)
-        assertTrue("重复 marker 后必须补发协商字节", sent.isNotEmpty())
-        val payload = sent.fold(ByteArray(0)) { acc, bytes -> acc + bytes }
-        assertTrue(
-            "补发的第一批必须含 marker（FF 55）",
-            payload.size >= 6 && payload[0] == 0xFF.toByte() && payload[1] == 0x55.toByte(),
-        )
-        assertTrue(
-            "marker 之后必须紧跟 FF5A 会话表（车机等的就是它）",
-            payload.size >= 12 && payload[6] == 0xFF.toByte() && payload[7] == 0x5A.toByte(),
-        )
-        assertTrue(
-            "会话表必须带 SYN 位（0x80）",
-            (payload[10].toInt() and 0x80) != 0,
-        )
-        assertTrue("出站绝不能落到事件通道", h.eventSent.isEmpty())
+        assertEquals(before, h.controlSent.size)
+    }
+
+    @Test
+    fun q4FirstMarkerUsesExistingRetryIntervalAndRoundLimit() {
+        val h = Harness()
+        h.link.armMib3()
+        repeat(VirtualIap2Link.MAX_CONTROL_SYN_ROUNDS) { round ->
+            h.link.onCarBytes(Iap2LinkEngine.MARKER)
+            h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS - 1
+            h.link.onCarBytes(Iap2LinkEngine.MARKER)
+            assertEquals(2 + round, h.controlSent.size)
+            h.clock++
+        }
+        repeat(2) {
+            h.link.onCarBytes(Iap2LinkEngine.MARKER)
+            h.clock += VirtualIap2Link.CONTROL_SYN_ROUND_MILLIS
+        }
+        assertEquals(1 + VirtualIap2Link.MAX_CONTROL_SYN_ROUNDS, h.controlSent.size)
     }
 
     @Test
@@ -414,14 +557,14 @@ class VirtualIap2LinkTest {
     }
 
     @Test
-    fun ignoredPhoneVehicleAndLocationMessagesLeaveMediaAndNavigationWorking() {
+    fun ignoredPhoneListsVehicleAndLocationMessagesLeaveMediaAndNavigationWorking() {
         val logs = mutableListOf<String>()
         val h = Harness(log = logs::add)
         try {
             h.readyForSubscriptions()
             logs.clear()
-            assertTrue(h.carSends(0x4154).isEmpty())
-            assertTrue(h.carSends(0x4157, Iap2Csm.param(8, byteArrayOf())).isEmpty())
+            assertTrue(h.carSends(0x415A).isEmpty())
+            assertTrue(h.carSends(0x415D).isEmpty())
             val fields = Iap2Csm.param(0, byteArrayOf())
             val recentsAndFavorites = Iap2Csm.group(1, fields) + Iap2Csm.group(6, fields)
             assertTrue(h.carSends(0x4170, recentsAndFavorites).isEmpty())
@@ -435,6 +578,134 @@ class VirtualIap2LinkTest {
         } finally {
             h.link.close()
         }
+    }
+
+    @Test
+    fun steeringWheelControlsUseReportedCallIdAndWaitForPhoneState() {
+        val logs = mutableListOf<String>()
+        val h = Harness(log = logs::add)
+        val calls = Q4LiveCalls(emptySet())
+        val dispatched = mutableListOf<Q4LiveCalls.Action>()
+        lateinit var push: (Q4PhoneSnapshot) -> Unit
+        h.link.attachPhoneSource(object : Q4PhoneSource {
+            override fun listen(includeCalls: Boolean, publish: (Q4PhoneSnapshot) -> Unit): AutoCloseable {
+                push = publish
+                return AutoCloseable {}
+            }
+
+            override fun control(callId: String, answer: Boolean) {
+                calls.target(callId, answer)?.let { dispatched.add(it.action) }
+            }
+        })
+        fun state(value: Int) {
+            push(Q4PhoneSnapshot(calls = calls.phoneState(value)))
+            h.tick()
+            h.exchange()
+        }
+        fun lastId(): String {
+            val frame = Iap2Csm.Parser().offer(h.lastRawFrameOf(0x4155)!!).single()
+            return Iap2Csm.parseParams(frame.body).single { it.id == 4 }.value.decodeToString().trimEnd('\u0000')
+        }
+        fun button(id: Int, action: Int, callId: String) {
+            assertTrue(h.carSends(id, Iap2Csm.u8(0, action) + Iap2Csm.string(1, callId)).isEmpty())
+        }
+        try {
+            h.readyForSubscriptions()
+            h.carSends(0x4154, Iap2Csm.param(2, byteArrayOf()) + Iap2Csm.param(4, byteArrayOf()))
+            state(android.telephony.TelephonyManager.CALL_STATE_RINGING)
+            val first = lastId()
+            button(0x415C, 0, first)
+            state(android.telephony.TelephonyManager.CALL_STATE_IDLE)
+            state(android.telephony.TelephonyManager.CALL_STATE_RINGING)
+            val second = lastId()
+            assertNotEquals(first, second)
+            button(0x415C, 0, first)
+            button(0x415B, 1, second)
+            state(android.telephony.TelephonyManager.CALL_STATE_OFFHOOK)
+            assertEquals(second, lastId())
+            button(0x415B, 1, second)
+            button(0x415C, 1, second) // END_ALL 不属于单路电话键
+            button(0x415C, 0, "")
+            h.carSends(0x415C, Iap2Csm.string(1, second))
+            button(0x415C, 0, second)
+            state(android.telephony.TelephonyManager.CALL_STATE_IDLE)
+            state(android.telephony.TelephonyManager.CALL_STATE_OFFHOOK)
+            val outgoing = lastId()
+            assertNotEquals(second, outgoing)
+            button(0x415C, 0, outgoing)
+            state(android.telephony.TelephonyManager.CALL_STATE_IDLE)
+            button(0x415C, 0, outgoing)
+            h.carSends(0x4156)
+            button(0x415C, 0, second)
+            assertEquals(listOf(Q4LiveCalls.Action.DECLINE, Q4LiveCalls.Action.ANSWER,
+                Q4LiveCalls.Action.HANG_UP, Q4LiveCalls.Action.HANG_UP), dispatched)
+            assertTrue(logs.none { it.contains(outgoing) })
+            assertTrue(logs.any { it.contains("忽略 0x415c，未订阅通话") })
+            assertTrue(logs.any { it.contains("分发 0x415c action=0") })
+            assertTrue(logs.none { it.contains(first) || it.contains(second) || it.contains("rx 0x415b ") || it.contains("rx 0x415c ") })
+        } finally {
+            h.link.close()
+        }
+    }
+
+    @Test
+    fun q4PhoneSubscriptionsSendChangesStopIndependentlyAndRetireOnClose() {
+        val logs = mutableListOf<String>()
+        val h = Harness(log = logs::add)
+        val feeds = mutableListOf<(Q4PhoneSnapshot) -> Unit>()
+        val phoneModes = mutableListOf<Boolean>()
+        var stopped = 0
+        h.link.attachPhoneSource(object : Q4PhoneSource {
+            override fun listen(includeCalls: Boolean, publish: (Q4PhoneSnapshot) -> Unit): AutoCloseable {
+                feeds.add(publish)
+                return AutoCloseable { stopped++ }
+            }
+            override fun control(callId: String, answer: Boolean) = error("unexpected control")
+        }) { phoneModes.add(it) }
+        val request = listOf(0, 1, 2, 3, 4, 8, 9, 10, 12)
+            .fold(byteArrayOf()) { body, id -> body + Iap2Csm.param(id, byteArrayOf()) }
+        val call = Q4CallUpdate(UUID.randomUUID(), Q4CallUpdate.State.RINGING, name = "SampleCaller")
+        val radio = CommunicationsUpdate(cellular = true, signalLevel = 3, registration = CommunicationsUpdate.Registration.HOME)
+        fun push(vararg calls: Q4CallUpdate, status: CommunicationsUpdate = radio): List<Int> {
+            val before = h.controlFrames().size
+            feeds.last()(Q4PhoneSnapshot(status, calls.toList()))
+            h.tick()
+            h.exchange()
+            return h.controlFrames().drop(before).map { it.second }
+        }
+        try {
+            h.readyForSubscriptions()
+            assertTrue(feeds.isEmpty())
+            assertTrue(h.carSends(0x4157, Iap2Csm.param(0, byteArrayOf())).isEmpty())
+            assertEquals(listOf(0x4158), push())
+            assertTrue(h.carSends(0x4154, request).isEmpty())
+            feeds.first()(Q4PhoneSnapshot(radio, listOf(call)))
+            assertEquals(listOf(0x4158), push()) // 旧来源迟到的通话不能串入新订阅
+            assertEquals(listOf(0x4155), push(call))
+            assertTrue(push(call).isEmpty())
+            assertEquals(listOf(0x4155), h.carSends(0x4154, request))
+            assertEquals(listOf(0x4155, 0x4158), push(call.copy(state = Q4CallUpdate.State.ACTIVE), status = radio.copy(signalLevel = 2)))
+            assertTrue(h.carSends(0x4159).isEmpty())
+            assertTrue(push(call.copy(name = "长".repeat(30000))).isEmpty())
+            assertTrue(logs.any { it.contains("跳过超长 0x4155") })
+            assertEquals(listOf(0x4155), push())
+            val ended = Iap2Csm.Parser().offer(h.lastRawFrameOf(0x4155)!!).single()
+            val fields = Iap2Csm.parseParams(ended.body).associateBy { it.id }
+            assertEquals(0, fields.getValue(2).value.single().toInt())
+            assertEquals(call.uuid.toString(), fields.getValue(4).value.decodeToString().trimEnd('\u0000'))
+            assertTrue(h.carSends(0x4156).isEmpty())
+            assertEquals(feeds.size, stopped)
+            assertTrue(push(call).isEmpty())
+            assertTrue(h.carSends(0x4154, request).isEmpty())
+            assertEquals(listOf(true, false), phoneModes)
+            assertEquals(listOf(0x4155), push(call))
+            h.carSends(0x4156)
+            assertEquals(listOf(true, false, true, false), phoneModes)
+            assertTrue(logs.none { it.contains("SampleCaller") || it.contains(call.uuid.toString()) })
+        } finally {
+            h.link.close()
+        }
+        assertEquals(feeds.size, stopped)
     }
 
     /** 走完 MIB3 识别 + MFi，停在「车机即将订阅」之前。 */
@@ -598,7 +869,7 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(20), h.challengeLengths())
         // 冷启动静默：越过 6s 后只重传同一份 20B，不切换到其他长度。
         h.clock += 7_000
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.tick()
         assertEquals(listOf(20, 20), h.challengeLengths())
         val challenges = h.controlFrames().filter { it.second == 0xAA02 }
         assertTrue(challenges[0].first.contentEquals(challenges[1].first))

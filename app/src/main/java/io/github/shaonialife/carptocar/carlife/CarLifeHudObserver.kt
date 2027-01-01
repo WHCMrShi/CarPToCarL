@@ -17,6 +17,8 @@ internal class CarLifeHudObserver(
     private var lastAction: Int? = null
     private var lastTurn: Int? = null
     private val navigation = mutableMapOf<Int, Int>()
+    @Volatile var navigationActive = false
+        private set
     private var navigationChangedAt: Long? = null
     private var lastHudAt: Long? = null
 
@@ -80,12 +82,20 @@ internal class CarLifeHudObserver(
         }
     }
 
-    @Synchronized fun moduleStatus(modules: List<Pair<Int, Int>>, now: Long? = null) {
+    /** 百度接入指南第 95–96 页，0x10026 的 NAVI 独立于转向提示的 SHOW/HIDE。 */
+    @Synchronized fun moduleStatus(modules: List<Pair<Int, Int>>, now: Long? = null): Boolean {
         val updates = modules.filter { it.first == 2 || it.first == 8 }
-        if (updates.any { navigation[it.first] != it.second }) {
-            navigationChangedAt = now
-            updates.forEach { navigation[it.first] = it.second }
-            log("HUD-DIAG: moduleStatus=$updates (NAVI=2/EDOG=8)")
+        if (updates.none { navigation[it.first] != it.second }) return false
+        navigationChangedAt = now
+        updates.forEach { navigation[it.first] = it.second }
+        log("HUD-DIAG: moduleStatus=$updates (NAVI=2/EDOG=8)")
+        val active = when (navigation[2]) {
+            1 -> true // START
+            0, 2 -> false // IDLE, STOP
+            else -> return false
         }
+        if (active == navigationActive) return false
+        navigationActive = active
+        return true
     }
 }

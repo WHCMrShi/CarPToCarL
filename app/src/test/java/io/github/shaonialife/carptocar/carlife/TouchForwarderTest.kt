@@ -162,6 +162,8 @@ class TouchForwarderTest {
                 sender.enqueue(down, 3, 4)
             }
             sender.enqueue(up, 3, 4) // full boundary queue: reset, physical UP already observed
+            // 发送线程还被第一帧阻塞，入队线程不执行日志回调。收尾后再检查实际通知。
+            assertEquals(0, overflow.get())
             sender.enqueue(down, 30, 40)
             sender.enqueue(up, 30, 40)
             out.release.countDown()

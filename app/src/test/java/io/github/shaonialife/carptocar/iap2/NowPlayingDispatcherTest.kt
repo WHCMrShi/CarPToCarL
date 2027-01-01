@@ -16,8 +16,8 @@ class NowPlayingDispatcherTest {
         val latestSent = CountDownLatch(1)
         val source = AtomicReference(song)
         val sent = java.util.concurrent.CopyOnWriteArrayList<Int>()
-        val dispatcher = NowPlayingDispatcher({ true }, { source.get() }, {
-            sent.add(it.elapsedMs)
+        val dispatcher = NowPlayingDispatcher({ true }, { source.get() }, { value, _ ->
+            sent.add(value.elapsedMs)
             if (sent.size == 1) { entered.countDown(); check(release.await(3, TimeUnit.SECONDS)) }
             else latestSent.countDown()
             true
@@ -47,7 +47,7 @@ class NowPlayingDispatcherTest {
         val source = AtomicReference(song)
         val calls = AtomicInteger()
         val worker = AtomicReference<Thread>()
-        val dispatcher = NowPlayingDispatcher({ true }, { source.get() }, {
+        val dispatcher = NowPlayingDispatcher({ true }, { source.get() }, { _, _ ->
             worker.set(Thread.currentThread())
             calls.incrementAndGet()
             entered.countDown()
@@ -78,7 +78,7 @@ class NowPlayingDispatcherTest {
         val source = AtomicReference<CarPlayNowPlaying?>(null)
         val dispatcher = NowPlayingDispatcher({ true }, {
             source.get().also { sampled.countDown() }
-        }, { delivered.countDown(); true }, longArrayOf(60_000))
+        }, { _, _ -> delivered.countDown(); true }, longArrayOf(60_000))
         try {
             dispatcher.subscribe()
             assertTrue(sampled.await(3, TimeUnit.SECONDS))
@@ -100,7 +100,7 @@ class NowPlayingDispatcherTest {
                 check(release.await(3, TimeUnit.SECONDS))
                 song
             } else song.copy(elapsedMs = 9000)
-        }, { sent.add(it.elapsedMs); delivered.countDown(); true })
+        }, { value, _ -> sent.add(value.elapsedMs); delivered.countDown(); true })
         try {
             dispatcher.subscribe()
             assertTrue(sampled.await(3, TimeUnit.SECONDS))
@@ -120,7 +120,7 @@ class NowPlayingDispatcherTest {
         val pending = java.util.concurrent.atomic.AtomicBoolean(false)
         val dispatcher = NowPlayingDispatcher({ true }, {
             samples.incrementAndGet(); song
-        }, { sends.incrementAndGet(); delivered.countDown(); true },
+        }, { _, _ -> sends.incrementAndGet(); delivered.countDown(); true },
             afterUpdate = { if (pending.getAndSet(false)) cleaned.countDown(); firstUpdate.countDown(); null },
             cleanupPending = { pending.get() })
         try {

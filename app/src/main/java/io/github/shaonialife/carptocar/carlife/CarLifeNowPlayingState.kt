@@ -38,6 +38,7 @@ internal class CarLifeNowPlayingState {
             album = info.album.takeIf { it.isNotBlank() }, durationMs = duration,
             status = if (active == false) Iap2NowPlaying.STATUS_PAUSED else Iap2NowPlaying.STATUS_PLAYING,
             elapsedMs = elapsed, appName = info.source.takeIf { it.isNotBlank() },
+            localSource = true,
         )
     }
 }

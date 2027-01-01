@@ -53,7 +53,8 @@ object LogExporter {
         fallbackText: String,
         scope: Scope = Scope.CURRENT_SESSION,
     ): Result? {
-        val body = buildContent(context, fallbackText, scope)
+        // 老版本的主日志可能仍有配对密钥前缀。只在导出时统一处理文件和界面回退内容。
+        val body = DiagnosticLogArchive.redact(buildContent(context, fallbackText, scope))
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val fileName = "CarPToCarL-log-$stamp${scope.fileNameTag}.txt"
         val resolver = context.contentResolver

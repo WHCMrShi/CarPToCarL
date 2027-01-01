@@ -23,19 +23,8 @@ import android.content.Context
  * 16:44:45.181 VIDEO: 帧 #1 178771B (key) 已发送    ← RECORD 后 5.5 秒
  * ```
  *
- * 也就是说 1.2.25 的「清空缓存、等引擎当期 IDR」把首帧推迟了 5 秒多。而 4580 的
- * HMI 在屏幕流 SETUP 之后只等很短一段时间就要拿画面（`docs/mib3-carplay-display-contract.md`
- * 里 `badFramesThreshold=4`、OMX 对非法头帧直接 flush）；会话不会因此被拆，但
- * **让屏窗口可能已经过去**——这正是「连上了、声音有、屏全黑」的一种合理解释。
- *
- * ## 两种策略
- *
- * - [useCachedGop] = true（默认）：attach 时如果缓存 GOP 的首帧是**自带 SPS 的关键帧**，
- *   就直接回放它起播（自洽：SPS 与参考帧来自同一代编码器），RECORD 后立即有画面；
- * - [useCachedGop] = false：回到 1.2.25 行为——丢掉缓存，等引擎当期 IDR（约 1~5s）。
- *
- * 为什么限定「自带 SPS」：不带 SPS 的旧 IDR 配上缓存 csd 才可能出现「旧 SPS + 新参考帧」
- * 的混搭，那正是 1.2.25 想躲的坑；自带 SPS 的帧不存在这个风险。
+ * 默认从当前 HU 已配好 SPS/PPS 的 IDR 起播。关闭偏好则等实时 IDR。
+ * 以上间隔来自不同环境，只是历史样本，不能推出固定让屏时限。
  *
  * 偏好 `first_frame_policy_v1`：出问题可一键回退，不必重新出包。
  */
@@ -76,34 +65,18 @@ object FirstFramePolicy {
     /** 给运行日志用的一句话。 */
     fun describe(): String =
         if (useCachedGop) {
-            "缓存关键帧立即起播（RECORD 后立刻有画面；仅当缓存 IDR 自带 SPS）"
+            "缓存关键帧立即起播（仅同源 SPS/PPS + IDR）"
         } else {
             "等引擎当期 IDR（1.2.25 行为；RECORD 后可能空等数秒）"
         }
 
-    /**
-     * 这一轮该不该用缓存 GOP 起播（纯函数，单测覆盖）。
-     *
-     * 三个条件缺一不可：策略打开、缓存首帧是关键帧、且它**自带 SPS**。
-     * 最后一条是安全阀——不带 SPS 的旧 IDR 只能配缓存 csd，
-     * 那正是 1.2.25 想躲的「旧 SPS + 新参考帧」混搭。
-     */
+    /** 旧 IDR 仅用于解出足够新的末图。参考链长度另受实时队列容量限制。 */
     fun shouldReplay(
         policyEnabled: Boolean = useCachedGop,
-        firstFrameIsKey: Boolean,
-        firstFrameHasSps: Boolean,
-    ): Boolean = policyEnabled && firstFrameIsKey && firstFrameHasSps
-
-    /** Local source health only, never peer-display confirmation; watchdog recovery remains armed. */
-    internal fun shouldKeepEncoderAfterReplay(
-        replayed: Boolean,
-        cachedFrames: Int,
-        writtenFrames: Int,
+        firstFrameIsConfiguredIdr: Boolean,
         sameSource: Boolean,
-        sourceAgeMs: Long?,
-        gopAgeMs: Long?,
-    ): Boolean = replayed && cachedFrames > 0 && writtenFrames == cachedFrames && sameSource &&
-        sourceAgeMs != null && sourceAgeMs in 0..1_000L &&
-        gopAgeMs != null && gopAgeMs in 0..3_000L
-
+        latestPictureAgeMs: Long,
+        gopAgeMs: Long,
+    ): Boolean = policyEnabled && firstFrameIsConfiguredIdr && sameSource &&
+        latestPictureAgeMs in 0..VideoIngressQueue.MAX_AGE_MS && gopAgeMs in latestPictureAgeMs..3_000L
 }

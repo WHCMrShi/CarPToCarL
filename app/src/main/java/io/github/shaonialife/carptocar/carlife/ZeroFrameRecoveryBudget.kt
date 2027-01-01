@@ -1,6 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
-/** 两次完整重建后仍零帧就停止升级；真实帧恢复或新的显式启动才重新给预算。 */
+/** 同轮投屏最多连续重建两次本机 HU。只有带参数的首个 IDR 才重置预算。 */
 internal class ZeroFrameRecoveryBudget {
     private var restarts = 0
 

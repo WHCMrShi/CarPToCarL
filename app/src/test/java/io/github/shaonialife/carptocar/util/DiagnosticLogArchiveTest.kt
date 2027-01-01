@@ -62,6 +62,18 @@ class DiagnosticLogArchiveTest {
         assertTrue(DiagnosticLogArchive.isDiagnostic("HUD-DIAG: NEXT_TURN action=1"))
     }
 
+    @Test fun legacyExportRedactsBothKeyPrefixesWithoutLosingTimingOrProtocolFields() {
+        val pairing = "[17:32:03.872] AIRPLAY: ✓ 配对完成 writeKey=0000000000000001… readKey=0000000000000002…\n"
+        val safe = "[17:32:03.872] AIRPLAY: ✓ 配对完成 writeKey=[REDACTED] readKey=[REDACTED]\n"
+        val response = "[17:32:04.057] RECORD 200 CSeq=7 elapsedMs=123\n"
+        val main = temp.newFile()
+        main.writeText(pairing + response)
+        val exported = DiagnosticLogArchive.redact(safe + main.readText())
+        assertEquals(safe + safe + response, exported)
+        assertEquals(safe, DiagnosticLogArchive.redact(pairing))
+        assertEquals(pairing + response, main.readText())
+    }
+
     @Test fun blockedVideoAndHandshakeEvidenceSurvivesMainLogRotation() {
         val main = temp.newFile()
         val writer = SessionLogFile(main, "marker", maxBytes = 30)

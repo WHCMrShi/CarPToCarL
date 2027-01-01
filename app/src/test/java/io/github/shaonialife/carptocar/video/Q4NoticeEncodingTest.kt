@@ -1,7 +1,7 @@
 package io.github.shaonialife.carptocar.video
 
 import io.github.shaonialife.carptocar.airplay.StreamFrameCipher
-import io.github.shaonialife.carptocar.carlife.CarCanvasMemory
+import io.github.shaonialife.carptocar.Q4HeadUnit
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -26,7 +26,7 @@ class Q4NoticeEncodingTest {
             super.write(bytes,off,len)
         }
     }
-    private fun sender(out: Output, size: Pair<Int,Int>? = CarCanvasMemory.DEFAULT): VideoSender {
+    private fun sender(out: Output, size: Pair<Int,Int>? = Q4HeadUnit.canvas): VideoSender {
         val s=VideoSender("127.0.0.1",5000,StreamFrameCipher.ChaCha(ByteArray(32)),1280,720,
             log={},noticeSize=size,uptimeMillis={1_000L})
         val socket=object: java.net.Socket() { override fun getOutputStream()=out }
@@ -39,7 +39,7 @@ class Q4NoticeEncodingTest {
         var handovers=0;s.onSourceHandover={handovers++}
         try {
             assertTrue(s.pushNotice(listOf("waiting")) { w,h,_ ->
-                assertEquals(CarCanvasMemory.DEFAULT,w to h)
+                assertEquals(Q4HeadUnit.canvas,w to h)
                 NoticeFrameEncoder.NoticeFrame(q4,idr)
             })
             assertEquals(listOf(1412 to 654),out.configs)

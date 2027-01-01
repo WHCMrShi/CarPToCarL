@@ -12,6 +12,21 @@ class Iap2CodecsTest {
     // ---- 链路层 ----
 
     @Test
+    fun phoneDiagnosticsRecognizeLinkBatchesAndRetransmissions() {
+        fun packet(id: Int) = Iap2LinkPacket.encode(
+            Iap2LinkPacket.LinkPacket(0x40, 1, 0, 0, Iap2Csm.encode(id)),
+        )
+        val ack = byteArrayOf(0xff.toByte(), 0x5a, 0, 9, 0x40, 1, 0, 0, 0)
+        val batch = Iap2LinkEngine.MARKER + ack + packet(0x5001)
+        assertTrue(!Iap2Csm.containsPhoneUpdate(batch))
+        for (id in listOf(0x4155, 0x4158)) {
+            val phone = packet(id)
+            assertTrue(Iap2Csm.containsPhoneUpdate(batch + phone + ack))
+            assertTrue(Iap2Csm.containsPhoneUpdate(phone))
+        }
+    }
+
+    @Test
     fun linkPacketChecksumSumsToZero() {
         val packet =
             Iap2LinkPacket.encode(
@@ -99,15 +114,15 @@ class Iap2CodecsTest {
             Iap2Csm.encode(0x4170, embeddedFrame) + Iap2Csm.encode(0x4172) +
             Iap2Csm.encode(after.messageId, after.body)
         for (split in 0..stream.size) {
-            val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
+            val parser = Iap2Csm.Parser(Iap2MessageIds::isIgnoredControlMessage)
             val frames = parser.offer(stream, 0, split) + parser.offer(stream, split)
-            assertEquals("split=$split", listOf(before, after), frames)
+            assertEquals("split=$split", listOf(before, Iap2Csm.Frame(0x4154, byteArrayOf()), after), frames)
         }
     }
 
     @Test
     fun maximumLengthIgnoredFrameAndInvalidHeaderLeaveNextMessageReadable() {
-        val parser = Iap2Csm.Parser(skipIgnoredMessages = true)
+        val parser = Iap2Csm.Parser(Iap2MessageIds::isIgnoredControlMessage)
         val ignored = Iap2Csm.encode(0x4171, ByteArray(Iap2Csm.MAX_FRAME_BYTES - Iap2Csm.HEADER_BYTES) { 0x40 })
         val invalid = byteArrayOf(0x40, 0x40, 0, 3)
         val next = Iap2Csm.encode(0x5200)

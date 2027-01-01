@@ -1,5 +1,9 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.ProjectionAttempt
+import io.github.shaonialife.carptocar.Q4HeadUnit
+import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
+
 import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.util.ConnectionResources
 
@@ -9,9 +13,19 @@ import io.github.shaonialife.carptocar.video.FirstFramePolicy
 import io.github.shaonialife.carptocar.video.VideoSender
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** A watch belongs to one screen and one CarLife connection. Cached playback counts as delivery. */
+internal class FirstFrameWatch(
+    private val screen: Any,
+    private val source: Any,
+    private val received: Long,
+    private val delivered: Long,
+) {
+    fun needsKeyFrame(sender: Any?, client: Any?, frameSeq: Long, framesDelivered: Long): Boolean =
+        sender === screen && client === source && frameSeq > received && framesDelivered == delivered
+}
+
 /**
- * Q4 本机 CarLife 接管。界面启动时先守候，连接车机时按需打开厂商车联。
- * CarLife 先就绪时缓存最近一个 GOP，CarPlay 先就绪时等源上线后直通。
+ * Q4 本机 CarLife 只在本轮 CarPlay 投屏就绪后接管。仅换屏期间缓存最近一个 GOP。
  */
 object CarLifeHijack {
 
@@ -55,23 +69,10 @@ object CarLifeHijack {
     /** 上次探测结论（一行汇总），便于事后查看而不必翻日志。 */
     private const val KEY_CONNECT_TYPE_PROBE_RESULT = "carlife_connect_type_probe_result"
 
-    /**
-     * 首轮初始化顺序（默认开）：**98386 确认之后**才发第一条 98311。
-     *
-     * 2026-11-04 实证：唯一拿到 1412×654 的那次会话（13:18:53），第一条 98311 是在
-     * 引擎确认 98386 之后 0.45s 才发的；另外三次（11:20 / 13:09 / 13:35）都是热更新
-     * 路径的 98311 抢在 98386 之前 300ms 发出，引擎当场按白名单定档 1280×720。
-     * 关掉这个开关即回到「先 98311 再 98386」的老顺序，用于对照实验。
-     */
+    /** 首轮始终先发 98386 再发 98311，开关只选择本地等待节奏。 */
     private const val KEY_ORDERED_INIT = "carlife_ordered_init"
 
-    /**
-     * 会话稳定后的二次初始化（默认开）。
-     *
-     * 首条 98311 往往早于引擎创建编码器，引擎只把它记成「申请值」、实际仍按默认档编
-     * （65544 会原样回申请值，看着像成功，SPS 却还是 1280x720）。首帧之后补一次
-     * 98386→98311，引擎在已有编码器上重建，尺寸才真的变。关掉即回到「只发一次」。
-     */
+    /** 会话稳定后是否补发 98386 和 98311。实际编码尺寸仍以 SPS 为准。 */
     private const val KEY_SETTLE_REINIT = "carlife_settle_reinit"
 
     /**
@@ -91,10 +92,6 @@ object CarLifeHijack {
      * 2026-10-24 起画面唯一来源就是「本地劫持原生 CarLife」（自绘桌面已移除），
      * 关着劫持 = 永远黑屏，所以默认改回开启。老安装若被 v2 关掉过，这里一次性打开。
      */
-
-    /** 未接入会话时缓存的最大 GOP 字节数 / 帧数（约 2 秒 720p 的量级）。 */
-    private const val MAX_GOP_BYTES = 6 * 1024 * 1024
-    private const val MAX_GOP_FRAMES = 240
 
     /** 画面停摆检查间隔 / 判定阈值（毫秒）。 */
     private const val STALL_POLL_MILLIS = 2_000L
@@ -140,27 +137,26 @@ object CarLifeHijack {
 
     @Volatile
     private var client: CarLifeHuClient? = null
+        set(value) {
+            synchronized(touchLock) {
+                resetTouchStateLocked()
+                field = value
+            }
+            onNavigationChanged()
+        }
+
+    // 只采样当前 HU。握手期间已开始的导航在接入时同步，断开时一并释放。
+    internal val navigationActive: Boolean get() = client?.navigationActive == true
+    @Volatile internal var onNavigationChanged: () -> Unit = {}
 
     /** 当前会话的视频通道；为 null 时收到的帧只进 GOP 缓存。 */
     @Volatile
     private var sender: VideoSender? = null
     private val projectionOwner = ProjectionOwner<VideoSender>()
-    private val zeroFrameRecovery = ZeroFrameRecoveryBudget()
 
     /** 当前合并音频输出；生命周期线程更新，数据线程读取。 */
     @Volatile
     private var audioSink: CarLifeAudioSink? = null
-
-    /**
-     * TTS（导航播报）专用 sink。
-     *
-     * 为什么不复用 [audioSink]：TTS 是**独立音频流**（9241 端口），采样率常是 16k 单声道，
-     * 而且不能套用「音乐暂停 → 丢残留 PCM」的联动——导航恰恰多在音乐暂停时播报。
-     * 两者各自 configure，共用同一个 [io.github.shaonialife.carptocar.audio.AudioSender]
-     * （feedPcm 逐包带采样率，由发送端重采样到 48k 立体声）。
-     */
-    @Volatile
-    private var ttsSink: CarLifeAudioSink? = null
 
     /** 最近一条 CarLife 媒体信息（0x10035，歌名/歌手/封面）。供 iAP2 0x5001 转发。 */
     @Volatile
@@ -183,8 +179,6 @@ object CarLifeHijack {
     fun removeMediaInfoListener(listener: (CarLifeMediaInfo) -> Unit) {
         mediaInfoListeners.remove(listener)
     }
-
-    private var worker: Thread? = null
 
     /** Only control the source player. Never classify or discard samples in the merged audio stream. */
     fun handleMediaKey(keyCode: Int, fallback: () -> Unit): Boolean {
@@ -239,48 +233,16 @@ object CarLifeHijack {
         CarLifePlaybackSnapshot(playing, now, changed, matches, controller.packageName)
     }.getOrNull()
 
-    /** 会话日志出口（prewarm 时注入）。 */
+    /** 会话日志出口（开始接管时注入）。 */
     @Volatile
     private var logSink: ((String) -> Unit)? = null
 
-    /** 车机通告的视图尺寸（触摸报文坐标系），由会话建立时写入。 */
-    @Volatile
-    private var viewW = 0
-
-    @Volatile
-    private var viewH = 0
-
-    /**
-     * 车机真实分辨率（编码分辨率申请）。
-     *
-     * 缓存原因见 [setRequestedResolution]：AirPlay SETUP 早于 CarLife 握手完成，
-     * 若只转发给当时还不存在的 client 会丢失。0 表示未收到过车机通告。
-     */
-    @Volatile
-    private var requestedW = 0
-
-    @Volatile
-    private var requestedH = 0
-
-    /**
-     * 首轮 `98311` 直接使用 Q4 固定画布（[CarCanvasMemory.DEFAULT]）。
-     *
-     * 引擎只在创建编码器之前认 98311 的宽高，而 CarLife+ 端口一开我们就得握手
-     * （此时还没连车机、拿不到 `/info` 画布），首轮必然早于画布到达。所以只能用
-     * Q4 已知的画布抢在引擎建编码器之前把值报对，首次安装和升级后的行为一致。
-     */
-    @Volatile
-    private var initialCanvasW = CarCanvasMemory.DEFAULT.first
-
-    @Volatile
-    private var initialCanvasH = CarCanvasMemory.DEFAULT.second
-
-    /** prewarm 时拿到的应用上下文，用于落盘「车机画布」（见 [setRequestedResolution]）。 */
-    @Volatile
-    private var appContext: android.content.Context? = null
-
-    /** 触摸按下状态（HID 只给 down 布尔，需要自己合成 DOWN/MOVE/UP）。 */
+    // 生命周期操作按 this → touchLock → 发送队列加锁；输入不取 this，不等待 attach 回放。
+    // touchLock 内仅更新手势、客户端及视图尺寸，或把指令交给队列。写出与回调在锁外。
+    private val touchLock = Any()
     private val touchState = TouchPressState()
+    private var viewW = 0
+    private var viewH = 0
 
     // ---- 双指（HID 槽 1）----
     //
@@ -297,14 +259,8 @@ object CarLifeHijack {
     private var slot1X = 0
     private var slot1Y = 0
 
-    /** 本次手势是否已切换到复合动作通道（从第二根手指按下的那一刻起，直到整笔结束）。 */
-    @Volatile
+    /** 切到复合动作后，即使第二指先抬起也保留到整笔结束。 */
     private var multiActive = false
-
-    /** 本次双指手势内已发出的 MOVE 条数（日志节流 + 摘要用）。 */
-    private var multiMoves = 0
-
-    private var touchCount = 0
 
     /** 按下点（视频坐标），用于短促点击的坐标回吸。 */
     private var downX = 0
@@ -313,79 +269,120 @@ object CarLifeHijack {
     /** 本次按下的起始时刻（点击判定用）。 */
     private var tapStartedAt = 0L
 
-    /** 本次手势内已发送的 MOVE 条数（手势日志用）。 */
-    private var gestureMoves = 0
-
-    /** 本次手势起始时刻（手势日志用）。 */
-    private var gestureStartAt = 0L
-
-    /** 观测到的上报坐标最大值，用于发现「上报域 ≠ 视图域」。 */
-    private var observedMaxX = 0
-    private var observedMaxY = 0
 
     /** 未开启音频通道时被丢弃的 PCM 累计字节（限频提示）。 */
     private var audioDroppedBytes = 0L
     private var lastAudioDropLog = 0L
 
-    /** 最近一个 GOP 缓存（从关键帧起），供会话建立瞬间「补历史帧」。 */
-    private val gop = ArrayDeque<Pair<ByteArray, Boolean>>()
-    @Volatile private var activeSourceIdentity: Any? = null
-    @Volatile private var activeSourceEvidence: CarLifeSourceEvidence? = null
-    private var gopSourceIdentity: Any? = null
-    private var gopOriginAt = 0L // Diagnostic only; valid while the original keyframe is retained.
-    private var gopBytes = 0
     private val gopLock = Any()
+    private val gop = CarLifeVideoGop()
+    private var waitingForPicture: CarLifeHuClient.FrameKind? = null
+    @Volatile private var activeSourceIdentity: CarLifeSourceEvidence? = null
+        set(value) = synchronized(gopLock) {
+            if (field !== value) {
+                resetVideoInputLocked()
+                field = value
+            }
+        }
 
-    /**
-     * 最近一次见到的 SPS+PPS（含起始码）。
-     *
-     * CarLife 引擎**只在编码器刚初始化时**的那一个 IDR 里带 SPS/PPS，之后的周期性 IDR
-     * （码率自适应会频繁插入）只有裸 IDR 片。若会话恰好在「带 SPS 的那帧」已经滚出缓存
-     * 之后才建立，`VideoSender` 的 configSent 会永远为 false → **每一帧都被丢弃**，
-     * 表现为「车机连上了但永久黑屏」（2026-10-24 实机复现：已补 8 帧 / 实际推送 0）。
-     * 所以这里把 SPS/PPS 单独留存，遇到裸 IDR 时临时补回去。
-     */
-    @Volatile
-    private var spsPps: ByteArray? = null
+    private fun resetVideoInputLocked() {
+        gop.clear()
+        waitingForPicture = null
+        sender?.resetSourceQueue()
+        hasDeliveredVideo = false
+        stallSince = 0L
+    }
 
-    /** 已收到过至少一帧（用于 UI 判断「可以连车机了」）。 */
-    @Volatile
-    var hasVideo: Boolean = false
+    internal enum class Phase { IDLE, WAITING, NEGOTIATING, WAITING_VIDEO, STREAMING }
+    internal enum class RecoveryHint { AUTO_OPEN_OFF, RETURN_TO_APP, STILL_WAITING, OPEN_MANUALLY, RETRY_AVAILABLE }
+
+    // WAITING 也可能是握手失败后的重拨。只有尚未接通过控制端口的启动流程能提供恢复入口。
+    private var waitingGate: CarLifeLaunchGate? = null
+    @Volatile internal var recoveryHint: RecoveryHint? = null
+        private set
+    @Volatile internal var manualLaunchTicket: Any? = null
         private set
 
-    /** 已劫持并收到流（车机连接前就该为 true）。 */
-    val isStreaming: Boolean get() = running.get() && client?.isRunning == true && hasVideo
+    /** 仅在接管锁内发布，通知和界面读取快照，无需等待接管线程。 */
+    private fun updateRecovery(gate: CarLifeLaunchGate?) {
+        val hint = gate?.recoveryHint()
+        if (waitingGate === gate && recoveryHint == hint) return
+        waitingGate = gate
+        manualLaunchTicket = if (hint == RecoveryHint.RETRY_AVAILABLE) Any() else null
+        if (recoveryHint == hint) return
+        recoveryHint = hint
+        SessionController.notifyConnectionStatusChanged()
+    }
 
-    /** 当前接管会话的源端数据，冷启动预热接管同样可见。 */
+    @Synchronized
+    internal fun requestManualLaunch(ticket: Any): Boolean {
+        val gate = waitingGate ?: return false
+        if (ticket !== manualLaunchTicket || !gate.requestManualLaunch()) return false
+        updateRecovery(gate)
+        return true
+    }
+
+    @Synchronized
+    internal fun onAppBackgrounded() {
+        val gate = waitingGate ?: return
+        if (gate.withdrawManual()) updateRecovery(gate)
+    }
+
+    @Synchronized
+    internal fun onAutoOpenChanged() {
+        val gate = waitingGate ?: return
+        gate.withdrawQueued()
+        updateRecovery(gate)
+    }
+
+    private fun clearLaunchRequests() {
+        waitingGate?.withdrawQueued()
+        updateRecovery(null)
+    }
+
+    @Volatile private var negotiating = false
+    /** 仅描述手机侧进度。首次本地写出另计，车机解码仍需实车确认。 */
+    internal val phase: Phase
+        get() = when {
+            !running.get() -> Phase.IDLE
+            negotiating -> Phase.NEGOTIATING
+            client?.isRunning != true -> Phase.WAITING
+            activeSourceIdentity?.hasPicture != true -> Phase.WAITING_VIDEO
+            else -> Phase.STREAMING
+        }
+
+    val isStreaming: Boolean get() = phase == Phase.STREAMING
+
+    internal fun bluetoothHandoffSource(owner: VideoSender): (() -> Boolean)? {
+        val hu = client ?: return null
+        val source = activeSourceIdentity ?: return null
+        return source.lease {
+            running.get() && client === hu && hu.isRunning && activeSourceIdentity === source &&
+                sender === owner && owner.isRunning && projectionOwner.isCurrent(owner)
+        }
+    }
+
+    /** 当前接管会话的源端数据。 */
     internal fun outputStatus(): CarLifeHuClient.OutputStatus? {
         val source = client?.takeIf { running.get() && it.isRunning } ?: return null
         return source.outputStatus().takeIf { client === source && source.isRunning && running.get() }
     }
 
-    /** Current, live CarLife input only; cached/notice frames and retired source callbacks cannot qualify. */
-    internal fun bluetoothHandoffSource(owner: VideoSender): (() -> Boolean)? {
-        val hu = client ?: return null
-        val identity = activeSourceIdentity ?: return null
-        val evidence = activeSourceEvidence ?: return null
-        val scope = warmScope
-        return evidence.lease {
-            running.get() && !scope.isClosed && warmScope === scope &&
-                client === hu && hu.isRunning && activeSourceIdentity === identity &&
-                activeSourceEvidence === evidence && sender === owner && owner.isRunning &&
-                projectionOwner.isCurrent(owner)
-        }
+    @Volatile private var mediaPrompt = MediaQualityPrompt()
+
+    internal fun mediaQualityOffer(muted: Boolean): MediaQualityPrompt.Offer? {
+        val source = activeSourceIdentity ?: return null
+        val output = outputStatus()
+        return mediaPrompt.offer(source, output, muted).takeIf { activeSourceIdentity === source }
     }
 
-    /**
-     * 最近 10s 内源侧**真的出过视频帧**。判定一律以真实视频流为准（用户明确要求）：
-     * [hasVideo] 一旦置位只会在断开/重启路径复位，源中途停摆（来电、引擎不出帧）时
-     * 它仍挂着 true，会误导「未劫持/已劫持」的判断；本属性带新鲜度，不会。
-     */
-    val sourceActive: Boolean
-        get() = lastSourceFrameAt > 0 &&
-            android.os.SystemClock.uptimeMillis() - lastSourceFrameAt < 10_000
+    @Synchronized
+    internal fun answerMediaQuality(shown: MediaQualityPrompt.Offer, reconnect: Boolean): Boolean {
+        if (warmScope.isClosed || SessionController.connectCancelled) return false
+        return mediaPrompt.answer(shown, mediaQualityOffer(muted = false), reconnect)
+    }
 
-    /** 已成功写进车机通道的帧数（区分「握手成功」与「车机真在收画面」）。 */
+    /** 本地写入视频通道的帧数。 */
     @Volatile
     var framesDelivered: Long = 0
         private set
@@ -399,19 +396,13 @@ object CarLifeHijack {
     private var deliverWindowStart = 0L
     private var deliverWindowFrames = 0
     private var deliverWindowBytes = 0
-    private var recvWindowFrames = 0
-    private var recvWindowKeys = 0
-    private var recvWindowBytes = 0
-
-    /** 最近一次收到 CarLife 视频帧的时刻（uptimeMillis）；0 = 本轮还没收到过。 */
-    @Volatile
-    private var lastSourceFrameAt = 0L
+    private val receivedPictures = ReceivedPictures()
 
     /** 本次停摆的起点（0 = 当前没在停摆）。用于「只记一次 + 恢复时报时长」。 */
     @Volatile
     private var stallSince = 0L
 
-    /** 收到的帧序号（看门狗用差分量算帧率，不依赖 wall clock 对齐）。 */
+    /** 只计当前 CarLife 源的非空输入。 */
     @Volatile
     private var frameSeq = 0L
 
@@ -434,14 +425,6 @@ object CarLifeHijack {
     val videoSize: Pair<Int, Int>
         get() = client?.negotiatedSize ?: (1280 to 720)
 
-    /**
-     * 码流真实分辨率（SPS），**仅用于诊断与画面比例判断，不参与触摸映射**。
-     *
-     * v0.2.15 曾用它当触摸基准，是错的：引擎 `getTouchXOffset()` 的输入域是车机容器坐标，
-     * 换算在引擎侧完成，我们再按码流缩一次就是二次缩放。v0.2.17 起触摸坐标原样透传。
-     */
-    val touchVideoSize: Pair<Int, Int>
-        get() = client?.videoSize ?: (1280 to 720)
 
     /**
      * 码流**实际**分辨率（SPS 解析值）；还没解析到 SPS 时返回 null。
@@ -453,32 +436,37 @@ object CarLifeHijack {
     val actualStreamSize: Pair<Int, Int>?
         get() = client?.let { if (it.videoSizeConfirmed) it.videoSize else null }
 
-    /** SPS 确认/变更时回调（上层刷界面、更新落盘快照）。 */
-    @Volatile
-    var onActualStreamSize: ((Int, Int) -> Unit)? = null
-
     /** Q4 始终启用本地 CarLife 接管，忽略历史设置。 */
     @Suppress("UNUSED_PARAMETER")
     fun isEnabled(context: Context): Boolean = true
 
-    private var startupPrewarmAllowed = true
-    private var launchGate = CarLifeLaunchGate()
+    private var projection: ProjectionAttempt? = null
 
-    /** 界面初始化只守候，且不能覆盖用户稍早的最终断开。 */
+    /** 同轮换屏复用工作线程。失效检查只读票据和链路状态，不反向取得建链工作锁。 */
     @Synchronized
-    fun prewarmFromStartup(context: Context, log: (String) -> Unit): Boolean =
-        startupPrewarmAllowed && startWorker(context, log)
-
-    /** 启动连接和断线后的屏幕 SETUP 共用这一入口，包括守候线程已在运行的情况。 */
-    @Synchronized
-    fun prewarm(context: Context, log: (String) -> Unit): Boolean {
-        launchGate.request(isActive)
-        return startWorker(context, log)
+    internal fun startAndAttach(
+        context: Context,
+        owner: ProjectionAttempt,
+        target: VideoSender,
+        current: () -> Boolean,
+        onStopped: () -> Unit,
+        log: (String) -> Unit,
+    ) {
+        if (!current() || !target.isRunning || !projectionOwner.isCurrent(target)) return
+        if (!running.get()) {
+            projection = owner
+            startWorker(context, owner, current, onStopped, log)
+        }
+        if (projection === owner && current()) attach(target, log)
     }
 
-    private fun startWorker(context: Context, log: (String) -> Unit): Boolean {
-        if (running.get()) return true
-        zeroFrameRecovery.reset()
+    private fun startWorker(
+        context: Context,
+        owner: ProjectionAttempt,
+        current: () -> Boolean,
+        onStopped: () -> Unit,
+        log: (String) -> Unit,
+    ) {
         running.set(true)
         val scope = ConnectionResources()
         warmScope = scope
@@ -486,20 +474,8 @@ object CarLifeHijack {
         mediaArtworkEncodingCache = io.github.shaonialife.carptocar.media.ArtworkEncodingCache()
         logSink = log
         val app = context.applicationContext
-        appContext = app
-        // Q4 固定预置优先于旧缓存，避免升级后沿用此前的 720p 或其他车辆尺寸。
-        initialCanvasW = CarCanvasMemory.DEFAULT.first
-        initialCanvasH = CarCanvasMemory.DEFAULT.second
-        log(
-            "CARLIFE: Q4 首轮画布 $initialCanvasW×$initialCanvasH（固定预置，不依赖缓存或 CarPlay 时序）",
-        )
-        resetTouchState()
-        touchCount = 0
-        observedMaxX = 0
-        observedMaxY = 0
-        hasVideo = false
-        lastSourceFrameAt = 0L
-        stallSince = 0L
+        val (canvasWidth, canvasHeight) = Q4HeadUnit.canvas
+        log("CARLIFE: Q4 固定申请画布 $canvasWidth×$canvasHeight（含重连）")
         requestedFps = context
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getInt(KEY_FPS, DEFAULT_FPS)
@@ -531,26 +507,23 @@ object CarLifeHijack {
             ?.takeIf { it.isNotEmpty() }
             ?: CarLifeProtocol.FRAME_RATE_PROBE_IDS
 
-        worker = scope.start("carlife-hijack") { workerLoop(scope, app) }
+        val prompt = MediaQualityPrompt()
+        mediaPrompt = prompt
+        scope.start("carlife-hijack") {
+            try {
+                workerLoop(scope, app, prompt, current)
+            } finally {
+                if (!scope.isClosed) {
+                    stop(owner)
+                    onStopped() // 释放接管锁后才允许复核连接、SETUP 票据。
+                }
+            }
+        }
         startStallWatchdog(scope)
-        return true
     }
 
-    /**
-     * 会话建立后把车机通道接上：**默认用缓存关键帧立即起播**，之后每帧实时直通。
-     *
-     * 两条实车证据对着看（详见 [io.github.shaonialife.carptocar.video.FirstFramePolicy]）：
-     * 同源项目在奥迪 CL39 上 RECORD 后 **4 毫秒**就送出首帧（回放缓存 GOP），
-     * 我们 1.2.25 在奥迪 3810 上「清空缓存、等当期 IDR」，RECORD 后 **5.5 秒**才有首帧。
-     * 4580 的 HMI 在屏幕流 SETUP 之后只等很短时间就要画面，这个空窗可能就是
-     * 「连上、有声、全黑」的原因。
-     *
-     * 所以默认改成：缓存 GOP 的首帧**自带 SPS** 时立即回放（SPS 与参考帧同代，不存在
-     * 「旧 SPS + 新参考帧」的混搭）；不带 SPS 才退回旧行为等当期 IDR。
-     * 开关见 [io.github.shaonialife.carptocar.video.FirstFramePolicy]（可一键回退）。
-     */
-    @Synchronized
-    fun attach(videoSender: VideoSender, log: (String) -> Unit) {
+    /** 接屏时一次移交最新可解码的 GOP。缓存和实时输入共用队列，网络写入不占用交接锁。 */
+    private fun attach(videoSender: VideoSender, log: (String) -> Unit) {
         if (!running.get() || !videoSender.isRunning || !projectionOwner.isCurrent(videoSender)) {
             log("CONNECT-DIAG: skipped attachment of ended or retired video owner")
             return
@@ -558,77 +531,14 @@ object CarLifeHijack {
         val attachAt = android.os.SystemClock.uptimeMillis()
         val attachSource = client
         val attachIdentity = activeSourceIdentity
-        val observedSourceAt = lastSourceFrameAt
+        val deliveredBeforeAttach = framesDelivered
         logSink = log
-        sender = null
-        var cachedOriginAt = 0L
-        var cachedIdentity: Any? = null
-        val pending = synchronized(gopLock) {
-            cachedOriginAt = gopOriginAt
-            cachedIdentity = gopSourceIdentity
-            val snapshot = gop.toList()
-            gop.clear()
-            gopOriginAt = 0L
-            gopSourceIdentity = null
-            gopBytes = 0
-            snapshot
-        }
-        // 缓存 SPS/PPS 只作兜底：当期/回放帧自带 SPS 会覆盖它。
-        spsPps?.let { videoSender.seedCsd(it) }
-        // attach 期间暂存进 GOP 的帧属于上一轮时间基准，一律丢弃（不回放）。
-        val late = synchronized(gopLock) {
-            val snapshot = gop.toList()
-            gop.clear()
-            gopOriginAt = 0L
-            gopSourceIdentity = null
-            gopBytes = 0
-            snapshot
-        }
-        val firstPending = pending.firstOrNull()
-        val replay = FirstFramePolicy.shouldReplay(
-            policyEnabled = FirstFramePolicy.useCachedGop,
-            firstFrameIsKey = firstPending?.second == true,
-            firstFrameHasSps = firstPending?.let { hasSpsNal(it.first) } == true,
-        )
-        runCatching { log("PATH-DIAG: videoAttach cachedFrames=${pending.size} cachedBytes=${pending.sumOf { it.first.size.toLong() }} lateFrames=${late.size} replay=$replay firstKey=${firstPending?.second} firstSps=${firstPending?.let { hasSpsNal(it.first) }} lastSourceAgeMs=${if (observedSourceAt > 0) android.os.SystemClock.uptimeMillis() - observedSourceAt else null} cachedGopAgeMs=${if (cachedOriginAt > 0) android.os.SystemClock.uptimeMillis() - cachedOriginAt else null}") }
-        var cachedDelivered = 0
-        if (!replay) videoSender.armSourceHandover("attach-without-cached-idr")
-        if (replay) {
-            log(
-                "CARLIFE: 回放缓存 ${pending.size} 帧立即起播（首帧自带 SPS，" +
-                    "策略=${FirstFramePolicy.describe()}；丢弃 attach 期间 ${late.size} 帧）",
-            )
-            var pushed = 0
-            for ((frame, keyFrame) in pending) {
-                // 缓存帧本来就是旧的，不传 sourceTimestamp（避免被算成排队延迟）
-                if (videoSender.submitSourceH264(frame, keyFrame)) {
-                    pushed++
-                    noteDelivered(frame.size)
-                } else break
-            }
-            cachedDelivered = pushed
-            if (pushed == 0) videoSender.armSourceHandover("cached-idr-not-delivered")
-            log("CARLIFE: 缓存回放已推送 $pushed/${pending.size} 帧——后续实时直通")
-        } else {
-            log(
-                "CARLIFE: 已跳过 ${pending.size + late.size} 帧缓存" +
-                    "（历史 GOP + attach 期间暂存）——" +
-                    when {
-                        !FirstFramePolicy.useCachedGop -> "策略=等当期 IDR（可用偏好回退到立即起播）"
-                        firstPending == null -> "缓存里没有帧，等引擎当期 IDR"
-                        firstPending.second != true -> "缓存首帧不是关键帧，等当期 IDR 更安全"
-                        else -> "缓存首帧不是自带 SPS 的关键帧，等当期 IDR 更安全"
-                    },
-            )
-        }
-        // 回放完成后才开放实时通路，防止实时新帧先于缓存旧帧写入。
-        sender = videoSender
         videoSender.sourceKeyFrameRequest = { _, current, complete ->
             val keyFrameSource = client
             val keyFrameScope = warmScope
-            val alive = { current() && keyFrameScope?.isClosed == false && client === keyFrameSource &&
+            val alive = { current() && !keyFrameScope.isClosed && client === keyFrameSource &&
                 sender === videoSender && projectionOwner.isCurrent(videoSender) && keyFrameSource?.isRunning == true }
-            if (keyFrameScope == null || keyFrameSource == null || !alive()) false else {
+            if (keyFrameSource == null || !alive()) false else {
                 keyFrameScope.start("carlife-request-idr") {
                     val ok = runCatching { if (alive()) keyFrameSource.requestSourceKeyFrame(alive) else false }.getOrDefault(false)
                     complete(ok)
@@ -636,188 +546,181 @@ object CarLifeHijack {
             }
         }
         if (!running.get() || !videoSender.isRunning || !projectionOwner.isCurrent(videoSender)) return
-        startFirstFrameWatchdog(videoSender)
-        val checkedAt = android.os.SystemClock.uptimeMillis()
-        val sourceAt = lastSourceFrameAt
-        val keepEncoder = FirstFramePolicy.shouldKeepEncoderAfterReplay(
-            replayed = replay,
-            cachedFrames = pending.size,
-            writtenFrames = cachedDelivered,
-            sameSource = attachIdentity != null && cachedIdentity === attachIdentity &&
-                activeSourceIdentity === attachIdentity && client === attachSource && attachSource?.isRunning == true,
-            sourceAgeMs = sourceAt.takeIf { it > 0 }?.let { checkedAt - it },
-            gopAgeMs = cachedOriginAt.takeIf { it > 0 }?.let { checkedAt - it },
-        )
-        if (keepEncoder) {
-            log("CARLIFE: 同源新鲜 GOP 已完整写出——保留编码器，首帧看门狗仍有效")
-        } else {
-            log("CARLIFE: 请求引擎重建编码器（约 1 秒后出当期首帧）")
-            client?.requestVideoReinit("attach")
+        val receivedBeforeLive = frameSeq
+        val cachedFrames: Int
+        val cachedBytes: Int
+        val sameSource: Boolean
+        val gopAgeMs: Long
+        val pictureAgeMs: Long
+        val replay: Boolean
+        synchronized(gopLock) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            cachedFrames = gop.frames.size
+            cachedBytes = gop.bytes
+            sameSource = attachIdentity != null && gop.source === attachIdentity && attachSource?.isRunning == true
+            gopAgeMs = now - gop.firstAt
+            pictureAgeMs = now - gop.lastAt
+            sender = videoSender
+            replay = FirstFramePolicy.shouldReplay(
+                firstFrameIsConfiguredIdr = cachedFrames > 0,
+                sameSource = sameSource,
+                latestPictureAgeMs = pictureAgeMs,
+                gopAgeMs = gopAgeMs,
+            ) && videoSender.enqueueSourceGop(gop.frames, pictureAgeMs) { size ->
+                if (sender === videoSender && running.get() && activeSourceIdentity === attachIdentity && attachIdentity?.hasPicture == true) {
+                    noteDelivered(size)
+                }
+            }
+            gop.clear()
+            // 首次接管由下方 HU 采用后的 onSourceRestart 登记交接；锁内不等待提示图写入。
+        }
+        runCatching { log("PATH-DIAG: videoAttach cachedFrames=$cachedFrames cachedBytes=$cachedBytes replay=$replay sameSource=$sameSource lastSourceAgeMs=${pictureAgeMs.takeIf { cachedFrames > 0 }} cachedGopAgeMs=${gopAgeMs.takeIf { cachedFrames > 0 }}") }
+        if (!replay && attachSource?.isRunning == true && framesDelivered == deliveredBeforeAttach) {
+            videoSender.requestMissingSourceIdr()
+            startFirstFrameWatchdog(warmScope, videoSender, attachSource, 3_000L, receivedBeforeLive, deliveredBeforeAttach)
         }
         runCatching { log("PATH-DIAG: videoAttach event=END durationMs=${android.os.SystemClock.uptimeMillis() - attachAt} senderRunning=${videoSender.isRunning}; write success is not display confirmation") }
     }
 
-    /**
-     * 帧数据里有没有 SPS（NAL 类型 7）。
-     *
-     * 只用来判断「缓存 IDR 是否自带 SPS」——带就说明它和后面的 P 帧同属一代编码器，
-     * 回放不会出现「旧 csd + 新参考帧」的混搭。
-     */
-    private fun hasSpsNal(data: ByteArray): Boolean {
-        var index = 0
-        while (index + 3 < data.size) {
-            val startCode =
-                data[index] == 0.toByte() &&
-                    data[index + 1] == 0.toByte() &&
-                    data[index + 2] == 1.toByte()
-            if (startCode) {
-                if ((data[index + 3].toInt() and 0x1F) == 7) return true
-                index += 3
-            } else {
-                index++
+
+    /** 接屏 3 秒或换源 4 秒后，仅同一源有新输入却零送达时补请求关键帧。 */
+    private fun startFirstFrameWatchdog(
+        scope: ConnectionResources,
+        videoSender: VideoSender,
+        hu: CarLifeHuClient,
+        delayMs: Long,
+        received: Long,
+        delivered: Long,
+    ) {
+        val watch = FirstFrameWatch(videoSender, hu, received, delivered)
+        scope.start("carlife-first-frame") {
+            try {
+                Thread.sleep(delayMs)
+            } catch (_: InterruptedException) {
+                return@start
+            }
+            synchronized(this) {
+                if (running.get() && hu.isRunning && videoSender.isRunning && projectionOwner.isCurrent(videoSender) &&
+                    watch.needsKeyFrame(sender, client, frameSeq, framesDelivered)) {
+                    videoSender.requestKeyFrame()
+                }
             }
         }
-        return false
     }
 
-    /**
-     * 接上通道后 3 秒仍一帧都送不出去，说明 VideoConfig 卡住了（SPS 缺失）。
-     * 再补一次编码器重建；重建后引擎必然发「SPS+PPS+IDR」，链路自愈。
-     */
-    private fun startFirstFrameWatchdog(videoSender: VideoSender) {
-        val base = framesDelivered
-        Thread {
-            try {
-                Thread.sleep(3_000)
-            } catch (_: InterruptedException) {
-                return@Thread
-            }
-            if (sender !== videoSender || framesDelivered > base) return@Thread
-            logSink?.invoke("CARLIFE: 接上通道 3 秒零帧——再请求一次编码器重建")
-            client?.requestVideoReinit("first-frame-watchdog")
-        }.apply { isDaemon = true }.start()
-    }
-
-    /** 会话结束：断开视频通道，回到「只缓存」状态（CarLife 连接保持不断）。 */
+    /** 只换屏幕时结束当前手势，保留事件通道的触摸代次，直到下次绑定或整轮退役。 */
     @Synchronized
-    fun detach() {
-        releaseTouch()
-        touchState.newSession()
-        sender = null
-        projectionOwner.clear()
+    fun detach(owner: VideoSender?, retainingControl: Boolean = false) {
+        if (retainingControl) {
+            if (owner == null || !projectionOwner.isCurrent(owner)) return
+        } else {
+            if (owner != null && !projectionOwner.end(owner)) return
+            if (owner == null) projectionOwner.clear()
+        }
+        clearLaunchRequests()
+        synchronized(touchLock) {
+            releaseTouchLocked()
+            if (!retainingControl) touchState.newSession()
+        }
+        synchronized(gopLock) { sender = null }
         hasDeliveredVideo = false
-        deliverWindowFrames = 0
     }
 
     @Synchronized
-    fun bindProjection(owner: VideoSender) { projectionOwner.bind(owner) }
-
-    /** 只允许当前 CarPlay 视频所有者结束 HU；上一轮迟到的回调不能停止下一轮。 */
-    @Synchronized
-    fun stopIfOwnedBy(owner: VideoSender): Boolean {
-        if (!projectionOwner.end(owner)) return false
-        logSink?.invoke("CONNECT-DIAG: CarPlay owner ended; stopping attached CarLife session")
-        stop()
-        return true
+    fun bindProjection(owner: VideoSender) {
+        if (owner !== sender) clearLaunchRequests()
+        projectionOwner.bind(owner)
     }
 
-    /** 完全停止（退出 App / 关闭开关 / 当前 CarPlay 真实结束）。 */
+    /** 控制结束回调只能关闭自己的投屏。整轮退役同时作废触摸代次和排队拉起。 */
     @Synchronized
-    fun stop() {
-        io.github.shaonialife.carptocar.media.NavigationNowPlaying.clear()
-        projectionOwner.clear()
-        startupPrewarmAllowed = false
-        running.set(false)
+    internal fun stop(owner: ProjectionAttempt? = null) {
+        if (owner != null && projection !== owner) return
+        projection = null
+        detach(null)
+        synchronized(touchLock) { running.set(false) }
+        negotiating = false
         warmScope.close()
-        launchGate = CarLifeLaunchGate()
         artworkRepository = null
         mediaArtworkEncodingCache = null
         mediaArtwork = null
         latestMediaInfo = null
         nowPlayingState?.reset()
         nowPlayingState = null
-        sender = null
+        io.github.shaonialife.carptocar.media.NavigationNowPlaying.clear()
         client?.stop()
         client = null
+        activeSourceIdentity?.retire()
         activeSourceIdentity = null
-        activeSourceEvidence?.retire()
-        activeSourceEvidence = null
         audioSink?.stop()
         audioSink = null
-        ttsSink?.stop()
-        ttsSink = null
-        resetTouchState()
-        worker?.interrupt()
-        worker = null
         logSink = null
-        hasVideo = false
-        hasDeliveredVideo = false
-        lastSourceFrameAt = 0L
-        stallSince = 0L
-        synchronized(gopLock) {
-            gop.clear()
-            gopOriginAt = 0L
-            gopSourceIdentity = null
-            gopBytes = 0
-        }
     }
 
     // ---- 后台主循环 ----
 
     @Volatile private var warmScope = ConnectionResources()
 
-    private fun workerLoop(scope: ConnectionResources, app: Context) {
-        var announcedWait = false
+    private fun workerLoop(scope: ConnectionResources, app: Context, prompt: MediaQualityPrompt, current: () -> Boolean) {
+        val settings = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val zeroFrameRecovery = ZeroFrameRecoveryBudget()
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        var dial = 0
         var failedHandshakes = 0
-        while (running.get() && !scope.isClosed) {
-            // A successful control connection is the real session, never a throwaway probe.
-            if (!announcedWait) {
-                announcedWait = true
-                logSink?.invoke("CARLIFE: 等待本机车联引擎监听 7240")
-            }
+        fun live() = !scope.isClosed && running.get() && current()
+        fun usableScreen() = sender?.let { it.isRunning && projectionOwner.isCurrent(it) } == true
+        fun autoOpen() = settings.getBoolean(CarLifeLauncher.AUTO_OPEN, true)
+        var launchGate = CarLifeLaunchGate(autoOpen = ::autoOpen) { live() && usableScreen() }
+        while (live()) {
+            val attempt = ++dial
+            val gate = launchGate
             val sink: CarLifeAudioSink
-            val naviSink: CarLifeAudioSink
-            synchronized(this) {
-                if (scope.isClosed) return
-                sink = CarLifeAudioSink(logSink ?: {})
-                naviSink = CarLifeAudioSink(logSink ?: {}, speech = true)
-                audioSink = sink
-                ttsSink = naviSink
-            }
-            // CarLife mixes music/navigation/prompts; no music-pause gate on this stream.
             val mediaState = CarLifeNowPlayingState()
-            nowPlayingState = mediaState
-            val sourceIdentity = Any()
-            val sourceEvidence = CarLifeSourceEvidence({ android.os.SystemClock.uptimeMillis() })
+            val sourceIdentity = CarLifeSourceEvidence({ android.os.SystemClock.uptimeMillis() }, zeroFrameRecovery)
             synchronized(this) {
-                if (!scope.isClosed && running.get()) io.github.shaonialife.carptocar.media.NavigationNowPlaying.begin(sourceIdentity)
+                if (!live()) return
+                sink = CarLifeAudioSink(logSink ?: {})
+                audioSink = sink
+                nowPlayingState = mediaState
+                io.github.shaonialife.carptocar.media.NavigationNowPlaying.begin(sourceIdentity)
             }
             val hu = CarLifeHuClient(
+                targetProvider = { TargetDevicePrefs.get(app) },
                 host = "127.0.0.1",
                 // routeAudio → sink.write → feedPcm 返回前已消费或复制；GOP 视频仍独立持有数组。
                 borrowPcmInput = true,
                 log = { line -> logSink?.invoke(line) },
-                onVideoFrame = { data, key, ts -> if (!scope.isClosed) {
-                    sourceEvidence.frame(data.size)
-                    zeroFrameRecovery.reset()
-                    onFrame(data, key, ts, sourceIdentity)
-                } },
+                onVideoFrame = { data, kind, ts ->
+                    if (!scope.isClosed && activeSourceIdentity === sourceIdentity) {
+                        onFrame(data, kind, ts, sourceIdentity)
+                    }
+                },
+                onVideoReaderEnded = {
+                    synchronized(gopLock) {
+                        if (!scope.isClosed && activeSourceIdentity === sourceIdentity) {
+                            sourceIdentity.readerEnded()
+                            resetVideoInputLocked()
+                        }
+                    }
+                },
                 requestZeroFrameRecovery = { idle, hasFrame, retries ->
-                    !scope.isClosed && running.get() && zeroFrameRecovery.acquire(idle, hasFrame, retries, sender != null)
+                    live() && activeSourceIdentity === sourceIdentity &&
+                        zeroFrameRecovery.acquire(idle, hasFrame, retries, usableScreen())
                 },
                 onVideoParams = { w, h, f -> if (!scope.isClosed) logSink?.invoke("CARLIFE: 手机编码参数 ${w}x$h@$f") },
                 // SPS 是码流的真相：确认后立刻告诉上层（界面显示、落盘快照都跟着它）。
-                onStreamSize = { w, h -> if (!scope.isClosed) onActualStreamSize?.invoke(w, h) },
-                onAudioFormat = { rate, channels -> if (!scope.isClosed) sink.configure(rate, channels) },
-                onAudioPcm = { pcm, size -> if (!scope.isClosed) routeAudio(sink, pcm, size) },
-                // Q4 routes 9241 exclusively to type 101. Other receivers use the media sink.
-                onTtsFormat = { rate, channels -> if (!scope.isClosed) naviSink.configure(rate, channels) },
+                onStreamSize = { w, h ->
+                    val (width, height) = Q4HeadUnit.canvas
+                    if (!scope.isClosed) logSink?.invoke("DISPLAY: 实际码流 ${w}×$h，Q4 画布 ${width}×$height")
+                },
+                onAudioFormat = { rate, channels -> if (!scope.isClosed && audioSink === sink) sink.configure(rate, channels) },
+                onAudioPcm = { pcm, size -> if (!scope.isClosed && audioSink === sink) routeAudio(sink, pcm, size) },
+                // 9241 独立语音只进 101。媒体 PCM 仍由上面的 onAudioPcm 处理。
                 onTtsPcm = { pcm, size, rate, channels, bits, generation, type ->
-                    if (!scope.isClosed) {
-                        val handled = SessionController.routeQ4NavigationAudio(
+                    if (!scope.isClosed && audioSink === sink) {
+                        SessionController.routeQ4NavigationAudio(
                             pcm, size, rate, channels, bits, sourceIdentity, generation, type,
                         )
-                        if (!handled) routeAudio(naviSink, pcm, size)
                     }
                 },
                 onAudioGate = { active -> if (!scope.isClosed && nowPlayingState === mediaState) {
@@ -832,6 +735,7 @@ object CarLifeHijack {
                     onMediaInfo(info)
                 } },
                 onHudTurn = { event -> if (!scope.isClosed) io.github.shaonialife.carptocar.media.NavigationNowPlaying.receive(sourceIdentity, event) },
+                onNavigationChanged = { onNavigationChanged() },
                 onMediaProgress = { value -> if (!scope.isClosed && nowPlayingState === mediaState) mediaState.progress(value) },
                 requestedFps = requestedFps,
                 initialConnectType = connectType,
@@ -841,32 +745,29 @@ object CarLifeHijack {
                 settleReinit = settleReinit,
                 onProbeResult = { line ->
                     logSink?.invoke("CARLIFE: [探测] $line")
-                    appContext
-                        ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        ?.edit()
-                        ?.putString(KEY_CONNECT_TYPE_PROBE_RESULT, line)
-                        ?.apply()
-                },
-                // 首轮申请值 = Q4 固定画布 1412×654。
-                // 引擎只在建编码器之前认这个值，早报才能让它按车机画布编码；等 AirPlay
-                // `/info` 到了再改（setRequestedResolution）已经晚了，引擎只回一个确认值、
-                // 码流尺寸不动（2026-11-04 奥迪 3810：申请 1412×654 实编 1280×720 → 整屏黑）。
-                // 之后拿到的真实画布仍由 setRequestedResolution 覆盖并落盘。
-                initialWidth = initialCanvasW,
-                initialHeight = initialCanvasH,
-                receiverManufacturerAndModel = {
-                    val owner = io.github.shaonialife.carptocar.SessionController.currentClient
-                    owner?.receiverManufacturerAndModel()?.takeIf {
-                        !scope.isClosed && io.github.shaonialife.carptocar.SessionController.currentClient === owner
-                    }
+                    app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_CONNECT_TYPE_PROBE_RESULT, line)
+                        .apply()
                 },
             )
             val cleanup = AutoCloseable { hu.stop() }
             val connected = try {
                 scope.own(cleanup) &&
-                    hu.start(quietWhenUnavailable = true, connectionAttempts = failedHandshakes + 1) {
-                        running.get() && !scope.isClosed
-                    }
+                    hu.start(
+                        quietWhenUnavailable = true,
+                        connectionAttempts = failedHandshakes + 1,
+                        onControlConnected = {
+                            // 先撤单，不等接管锁。主线程即使正复核屏幕和设置，也不能再提交。
+                            gate.connected()
+                            synchronized(this) {
+                                if (waitingGate === gate) clearLaunchRequests()
+                                if (live()) negotiating = true
+                            }
+                            if (live()) logSink?.invoke("CARLIFE-DIAG: connected dial=$attempt elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                        },
+                        keepStarting = ::live,
+                    )
             } catch (error: Exception) {
                 hu.stop()
                 if (error is InterruptedException) Thread.currentThread().interrupt()
@@ -878,99 +779,85 @@ object CarLifeHijack {
             } else if (hu.controlConnected) {
                 failedHandshakes++
             }
+            var attachedScreen: VideoSender? = null
+            val presence = if (!hu.controlConnected && live()) CarLifeLauncher.presence(app) else null
             val adopted = synchronized(this) {
-                if (!running.get() || scope.isClosed) return@synchronized false
-                // 用本次真实的 7240 连接结果决定，其他通道或协议握手失败不重新打开车联。
-                if (launchGate.takeIfNeeded(hu.controlConnected)) {
-                    app.mainExecutor.execute {
-                        if (scope.isClosed || SessionController.connectCancelled || isActive) return@execute
-                        CarLifeLauncher.open(app, SessionController::appendLog)
+                if (!live()) return@synchronized false
+                negotiating = false
+                if (presence != null) {
+                    val queued = gate.shouldQueue(hu.controlRefused, presence.foregroundUnlocked)
+                    updateRecovery(gate)
+                    if (queued || attempt == 1 || attempt % 10 == 0) {
+                        logSink?.invoke("CARLIFE-DIAG: waiting port=7240 dial=$attempt refused=${hu.controlRefused} " +
+                            "autoOpen=${autoOpen()} queued=$queued $presence")
                     }
+                    if (queued) queueLaunch(app, gate, sender)
                 }
                 if (!connected || !hu.isRunning) false
                 else {
-                    resetTouchState()
-                    activeSourceEvidence?.retire()
                     client = hu
                     activeSourceIdentity = sourceIdentity
-                    activeSourceEvidence = sourceEvidence
+                    attachedScreen = sender
                     true
                 }
             }
             if (adopted) {
-                announcedWait = false
-                // SETUP 先于 client 创建的边界（requestedW/H 已缓存车机画布）：把它回放为
-                // 「申请值」，让引擎尝试按车机画布编码；确认值（videoWidth）仍由引擎回显，
-                // 不受影响。
-                if (requestedW > 0 && requestedH > 0) {
-                    hu.setRequestedResolution(requestedW, requestedH)
+                attachedScreen?.let { target ->
+                    val received = frameSeq
+                    val delivered = framesDelivered
+                    target.onSourceRestart("CarLife 会话重建（引擎重连）")
+                    startFirstFrameWatchdog(scope, target, hu, 4_000L, received, delivered)
                 }
-                // 会话建立前缓存过 SPS：立刻用它校准触摸基准，别等下一帧关键帧。
-                spsPps?.let { hu.seedSps(it) }
-                // CarPlay 会话仍在、CarLife 换了一轮（引擎掉线重连 / 用户重开「无线连接」）：
-                // 车机手里的 avcC 与参考帧都是上一轮的，必须让视频层重发 VideoConfig、
-                // 并等到新 IDR 再送帧，否则「CarPlay 不掉、CarLife 重连后永久没画面」
-                // （2026-10-25 用户实测）。首次劫持时 sender 还是 null，这里是空操作。
-                if (sender != null) {
-                    sender?.onSourceRestart("CarLife 会话重建（引擎重连）")
-                    startSourceRestartWatchdog(hu)
-                }
-                logSink?.invoke("CARLIFE: 劫持成功，已接管本机 CarLife 码流（等待连接车机）")
+                if (live()) logSink?.invoke("CARLIFE: 版本协商完成，等待本机 CarLife 首帧")
+                hu.startVideoReaders()
             } else if (!scope.isClosed && hu.controlConnected) {
                 logSink?.invoke("CARLIFE: 握手失败，1500ms 后重试（确认 CarLife 停在「正在连接」）")
             }
-            // 保持连接直到断开或停止
-            while (running.get() && !scope.isClosed && hu.isRunning) {
+            // 让原工作线程串行关闭旧 HU，保留 CarPlay、视频发送端及当前工作作用域。
+            while (live() && hu.isRunning && !prompt.requestedFor(sourceIdentity)) {
                 sleep(500)
             }
-            sourceEvidence.retire()
+            sourceIdentity.retire()
             hu.stop()
-            if (nowPlayingState === mediaState) {
-                io.github.shaonialife.carptocar.media.NavigationNowPlaying.end(sourceIdentity)
-                nowPlayingState = null
-                mediaState.reset()
-            }
             scope.release(cleanup)
+            sink.stop()
             synchronized(this) {
+                if (scope.isClosed) return
+                if (nowPlayingState === mediaState) {
+                    nowPlayingState = null
+                    mediaState.reset()
+                    io.github.shaonialife.carptocar.media.NavigationNowPlaying.end(sourceIdentity)
+                }
                 if (client === hu) {
+                    if (prompt.takeReconnect(sourceIdentity)) {
+                        launchGate = gate.forManualReconnect()
+                        logSink?.invoke("CARLIFE: 已修改媒体输出设置，仅重连本机 CarLife")
+                    }
                     client = null
                     activeSourceIdentity = null
-                    activeSourceEvidence = null
-                    resetTouchState()
                 }
+                if (audioSink === sink) audioSink = null
             }
-            sink.stop()
-            if (audioSink === sink) audioSink = null
-            naviSink.stop()
-            if (ttsSink === naviSink) ttsSink = null
-            if (warmScope === scope) {
-                hasVideo = false
-                hasDeliveredVideo = false
-            }
-            if (running.get() && !scope.isClosed) sleep(1500)
+            if (live()) sleep(1500)
         }
     }
 
-    /**
-     * 源重启后 4 秒仍一帧都没送进车机 → 请求引擎重建编码器。
-     *
-     * 覆盖的是「新会话的首个 IDR 不带 SPS/PPS」这种边角：`VideoSender` 没有可用 csd
-     * 就发不出 VideoConfig，帧被逐帧丢弃，看起来又是「重连后一直黑屏」。引擎重建后
-     * 必然发「SPS+PPS+IDR」，链路自愈。与 [startFirstFrameWatchdog] 的区别：
-     * 那个只在「车机刚接上通道」时跑一次，这里的触发点每次 CarLife 会话重建都会重新计。
-     */
-    private fun startSourceRestartWatchdog(hu: CarLifeHuClient) {
-        val base = framesDelivered
-        Thread {
-            try {
-                Thread.sleep(4_000)
-            } catch (_: InterruptedException) {
-                return@Thread
+    private fun queueLaunch(app: Context, gate: CarLifeLaunchGate, screen: VideoSender?) {
+        val ticket = gate.queuedTicket ?: return
+        app.mainExecutor.execute {
+            synchronized(this) {
+                if (waitingGate !== gate || gate.queuedTicket !== ticket) return@synchronized
+                if (screen !== sender) gate.withdrawQueued()
+                val presence = CarLifeLauncher.presence(app)
+                val attempt = gate.takeQueued(presence.foregroundUnlocked)
+                if (attempt != null) {
+                    val result = CarLifeLauncher.open(app, SessionController::appendLog)
+                    gate.recordResult(result)
+                    logSink?.invoke("CARLIFE-DIAG: launch=$attempt result=$result refusals=${gate.refusals} $presence")
+                }
+                updateRecovery(gate)
             }
-            if (!running.get() || client !== hu || framesDelivered > base) return@Thread
-            logSink?.invoke("CARLIFE: 源重启后 4 秒零帧——请求引擎重建编码器（约 1 秒后出 SPS+IDR）")
-            hu.requestVideoReinit("zero-delivery-recovery")
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     /**
@@ -1009,7 +896,8 @@ object CarLifeHijack {
                 try { Thread.sleep(STALL_POLL_MILLIS) } catch (_: InterruptedException) { return@start }
                 if (!running.get() || scope.isClosed) return@start
                 if (client == null) continue
-                if (sender == null || !hasVideo) continue
+                if (sender == null || !isStreaming) continue
+                val lastSourceFrameAt = activeSourceIdentity?.lastFrameAt ?: continue
                 val now = android.os.SystemClock.uptimeMillis()
                 val age = io.github.shaonialife.carptocar.video.StallJudge.frameAgeMs(lastSourceFrameAt, now)
                 if (age < STALL_LOG_MILLIS) continue
@@ -1024,141 +912,51 @@ object CarLifeHijack {
     /** 一节视频帧：有会话就直通，没有就缓存（从关键帧开始）。 */
     private fun onFrame(
         data: ByteArray,
-        keyFrame: Boolean,
+        kind: CarLifeHuClient.FrameKind,
         sourceTimestampMs: Long,
-        sourceIdentity: Any,
+        sourceIdentity: CarLifeSourceEvidence,
     ) {
-        recvWindowFrames++
-        recvWindowBytes += data.size
-        if (keyFrame) recvWindowKeys++
-        // 停摆检测的打卡点（来电时引擎会整段不出帧，只能靠这里判断「是源没画面」还是链路断）
-        val now = android.os.SystemClock.uptimeMillis()
-        lastSourceFrameAt = now
-        frameSeq++
-        val stalledSince = stallSince
-        if (stalledSince > 0) {
-            stallSince = 0
-            logSink?.invoke("CARLIFE: 画面源恢复（停摆 ${(now - stalledSince) / 1000} 秒）")
-        }
-        if (!hasVideo && data.isNotEmpty()) {
-            hasVideo = true
-            // 独立于一会话：还没连车机时也要能看出「CarLife 到底在不在推流」。
-            // 排查编码器被配置搞挂时，这是唯一的直接证据。
-            logSink?.invoke("CARLIFE: ✓ 收到 CarLife 首帧（${data.size}B，keyFrame=$keyFrame）")
-        }
-        rememberSpsPps(data)
-        val frame = ensureSpsPps(data)
-        val target = sender
-        if (target != null) {
-            target.enqueueSourceH264(frame, sourceTimestampMs) { size ->
-                if (sender === target && running.get()) {
-                    noteDelivered(size)
-                }
-            }
-            return
-        }
+        val keyFrame = kind == CarLifeHuClient.FrameKind.IDR
         synchronized(gopLock) {
-            if (keyFrame) {
-                gop.clear()
-                gopOriginAt = 0L
-                gopSourceIdentity = null
-                gopBytes = 0
-            } else if (gop.isEmpty()) {
-                return // 没有关键帧打头，非关键帧单独送过去也解不出画面
+            if (activeSourceIdentity !== sourceIdentity || !running.get() || client?.isRunning != true) return
+            if (data.isNotEmpty()) frameSeq++
+            if (kind == CarLifeHuClient.FrameKind.METADATA) return
+            if (sourceIdentity.frame(data.size, kind)) {
+                logSink?.invoke("CARLIFE: ✓ 收到带 SPS/PPS 的首个 IDR（${data.size}B）")
             }
-            if (keyFrame) {
-                gopOriginAt = now
-                gopSourceIdentity = sourceIdentity
-            } else if (gopSourceIdentity !== sourceIdentity) gopSourceIdentity = null
-            gop.addLast(frame to keyFrame)
-            gopBytes += frame.size
-            while (gop.size > MAX_GOP_FRAMES || gopBytes > MAX_GOP_BYTES) {
-                val removed = gop.removeFirstOrNull() ?: break
-                gopBytes -= removed.first.size
-                if (removed.second) { gopOriginAt = 0L; gopSourceIdentity = null }
+            val stalledSince = stallSince
+            if (kind.isPicture && stalledSince > 0) {
+                stallSince = 0
+                logSink?.invoke("CARLIFE: 画面源恢复（停摆 ${(sourceIdentity.lastFrameAt - stalledSince) / 1000} 秒）")
+            }
+            receivedPictures.record(kind, data.size)
+            val target = sender ?: run {
+                gop.add(data, kind, sourceIdentity, android.os.SystemClock.elapsedRealtime())
+                return
+            }
+            if (kind == CarLifeHuClient.FrameKind.NO_PICTURE || kind == CarLifeHuClient.FrameKind.MISSING_REFERENCE) {
+                // SPS、PPS 可分包到达。只有图像确实缺参考时才申请一次，不因参数包重启正常编码。
+                if (waitingForPicture == CarLifeHuClient.FrameKind.MISSING_REFERENCE) return
+                if (waitingForPicture == null) target.resetSourceQueue()
+                waitingForPicture = kind
+                if (kind == CarLifeHuClient.FrameKind.MISSING_REFERENCE) target.requestMissingSourceIdr()
+                return
+            }
+            if (keyFrame) waitingForPicture = null
+            target.enqueueSourceH264(data, sourceTimestampMs, keyFrame) { size ->
+                if (sender === target && running.get() && activeSourceIdentity === sourceIdentity && sourceIdentity.hasPicture) noteDelivered(size)
             }
         }
     }
 
-    /** AnnexB 起始码长度（3 或 4），非起始码返回 0。 */
-    private fun startCodeLen(
-        data: ByteArray,
-        index: Int,
-    ): Int =
-        when {
-            index + 4 <= data.size && data[index] == 0.toByte() && data[index + 1] == 0.toByte() &&
-                data[index + 2] == 0.toByte() && data[index + 3] == 1.toByte() -> 4
-            index + 3 <= data.size && data[index] == 0.toByte() && data[index + 1] == 0.toByte() &&
-                data[index + 2] == 1.toByte() -> 3
-            else -> 0
-        }
-
-    /**
-     * 从帧里摘出 SPS(7)+PPS(8) 留存。CarLife 只在编码器初始化后的第一个 IDR 里带它们，
-     * 之后周期性 IDR 是裸片——必须自己记住。
-     */
-    private fun rememberSpsPps(data: ByteArray) {
-        val headPrefix = startCodeLen(data, 0)
-        if (headPrefix == 0) return
-        val headType = data[headPrefix].toInt() and 0x1F
-        // 快路径：普通 P 帧（类型 1）不可能带 SPS，直接跳过整帧扫描。
-        val couldCarrySps = headType == 7 || headType == 9 || (spsPps == null && headType == 5)
-        if (!couldCarrySps) return
-        var spsAt = -1
-        var ppsEnd = -1
-        var index = 0
-        while (index < data.size) {
-            val prefix = startCodeLen(data, index)
-            if (prefix == 0) {
-                index++
-                continue
-            }
-            val nalStart = index
-            val bodyStart = index + prefix
-            if (bodyStart >= data.size) break
-            val type = data[bodyStart].toInt() and 0x1F
-            var next = bodyStart + 1
-            while (next < data.size && startCodeLen(data, next) == 0) next++
-            if (type == 7 && spsAt < 0) spsAt = nalStart
-            if (type == 8) ppsEnd = next
-            index = next
-        }
-        if (spsAt < 0 || ppsEnd <= spsAt) return
-        val snapshot = data.copyOfRange(spsAt, ppsEnd)
-        if (snapshot.size > 4) spsPps = snapshot
-    }
-
-    /**
-     * 关键帧若是裸 IDR（不含 SPS），把留存的 SPS/PPS 补到前面，保证 `VideoSender`
-     * 能发出 VideoConfig；否则 configSent 永远为 false，每一帧都会被静默丢弃。
-     */
-    private fun ensureSpsPps(data: ByteArray): ByteArray {
-        if (data.size < 5) return data
-        val prefix = startCodeLen(data, 0)
-        if (prefix == 0) return data
-        val type = data[prefix].toInt() and 0x1F
-        if (type == 7) return data // 自带 SPS
-        if (type != 5) return data // 只有 IDR 才需要补
-        val csd = spsPps ?: return data
-        val merged = ByteArray(csd.size + data.size)
-        System.arraycopy(csd, 0, merged, 0, csd.size)
-        System.arraycopy(data, 0, merged, csd.size, data.size)
-        return merged
-    }
-
-    /**
-     * 送帧统计：首帧一行 + 之后每 10s 一行。
-     *
-     * 除了 fps 还必须报**实测码率**——帧率被引擎钉死在 20 之后，画质是唯一还能
-     * 调节的维度，而画质好不好只能靠码率判断（1080p@20 低于 4Mbps 就能看到压缩块）。
-     * 有这个数字才能验证 `/sdcard/BaiduCarlife/video_config.json` 到底生效没有。
-     */
+    /** 首次成功写出只建立基线。此后每 10s 对照同一时段的输入和写出，包含缓存中实际写出的画面。 */
     private fun noteDelivered(bytes: Int) {
         framesDelivered++
         deliverWindowFrames++
         deliverWindowBytes += bytes
         val now = android.os.SystemClock.uptimeMillis()
         if (!hasDeliveredVideo) {
+            receivedPictures.snapshot { _, _, _ -> }
             hasDeliveredVideo = true
             deliverWindowStart = now
             deliverWindowFrames = 0
@@ -1170,64 +968,26 @@ object CarLifeHijack {
         val elapsed = now - deliverWindowStart
         val fps = deliverWindowFrames * 1000f / elapsed
         val bps = deliverWindowBytes * 8_000L / elapsed
-        // 同时报收帧侧的 I 帧频率：这是验证 98386 的 I_FRAME_INTERVAL 有没有被
-        // 引擎采纳的硬指标——间隔 300 时 15 秒才一个 I 帧，间隔 20 时每秒一个。
-        logSink?.invoke(
-            "CARLIFE: 车机送帧中 %.1f fps · %.2f Mbps · 均帧 %d KB".format(
-                fps,
-                bps / 1_000_000f,
-                deliverWindowBytes / deliverWindowFrames.coerceAtLeast(1) / 1024,
-            ) + " ｜ 收到 %d 帧 / I 帧 %d 个 · %.2f Mbps".format(
-                recvWindowFrames,
-                recvWindowKeys,
-                recvWindowBytes * 8_000L / elapsed / 1_000_000f,
-            ),
-        )
+        receivedPictures.snapshot { frames, keys, bytes ->
+            logSink?.invoke(
+                "CARLIFE: 车机送帧中 %.1f fps · %.2f Mbps · 均帧 %d KB ｜ 收到 %.1f fps · %d 帧 / IDR %d 个 · %.2f Mbps（%dms）".format(
+                    fps, bps / 1_000_000f, deliverWindowBytes / deliverWindowFrames.coerceAtLeast(1) / 1024,
+                    frames * 1000.0 / elapsed, frames, keys, bytes * 8_000L / elapsed / 1_000_000f, elapsed,
+                ),
+            )
+        }
         deliverWindowStart = now
         deliverWindowFrames = 0
         deliverWindowBytes = 0
-        recvWindowFrames = 0
-        recvWindowKeys = 0
-        recvWindowBytes = 0
     }
 
     /** 会话建立时由 SessionController 写入车机视图尺寸（触摸报文坐标系）。 */
     fun setViewSize(
         width: Int,
         height: Int,
-    ) {
+    ) = synchronized(touchLock) {
         viewW = width
         viewH = height
-    }
-
-    /**
-     * 车机连上后把真实屏幕分辨率转给 CarLife 引擎，让它按车机画布编码。
-     *
-     * 与 [setViewSize] 的区别：这里写的是**编码分辨率申请**（98311 width/height），
-     * 而 setViewSize 写的是**触摸坐标映射**用的车机视图尺寸。两者通常同源
-     * （都来自 AirPlay SETUP 的 displayWidth/Height），但语义不同，分开命名避免混淆。
-     *
-     * **必须缓存**：AirPlay SETUP（此时调用本方法）通常早于 CarLife 握手完成（workerLoop
-     * 里 client 才创建），此前的实现 `client?.setRequestedResolution(...)` 在 client 为 null
-     * 时把分辨率直接丢了，导致 98311 永远报默认 1280×720、画面被拉伸（2026-10-25 实测）。
-     * 现在缓存下来，client 创建时作为 initialWidth/Height 传入。
-     *
-     * **同时落盘**（[CarCanvasMemory]）：下次开机 CarLife 端口先开、`/info` 后到，
-     * 只有记住上次画布才能让引擎在**建编码器之前**就用对尺寸——这条链路晚一步就救不回来。
-     * 只记车机真正通告过的画布：调用方只在 `displayFromCar == true` 时调本方法。
-     */
-    fun setRequestedResolution(
-        width: Int,
-        height: Int,
-    ) {
-        requestedW = width
-        requestedH = height
-        if (CarCanvasMemory.remember(appContext, width, height)) {
-            logSink?.invoke(
-                "CARLIFE: 已记录车机画布 ${width}×$height（Q4 首轮预置 1412×654）",
-            )
-        }
-        client?.setRequestedResolution(width, height)
     }
 
     /**
@@ -1285,9 +1045,9 @@ object CarLifeHijack {
 
     /** 事件连接独占的触摸代次；旧 reader 即使晚到也不得操作下一轮手势。 */
     @Synchronized
-    fun beginTouchInput(): Long {
-        releaseTouch()
-        return touchState.newSession()
+    fun beginTouchInput(): Long = synchronized(touchLock) {
+        releaseTouchLocked()
+        touchState.newSession()
     }
 
     /**
@@ -1305,87 +1065,51 @@ object CarLifeHijack {
     fun handleTouch(slot: Int, x: Int, y: Int, down: Boolean): Boolean =
         handleTouch(slot, x, y, down, 0L)
 
-    @Synchronized
     fun handleTouch(
         slot: Int,
         x: Int,
         y: Int,
         down: Boolean,
         generation: Long,
-    ): Boolean {
+    ): Boolean = synchronized(touchLock) {
         if (generation != 0L && !touchState.isCurrent(generation)) return true
-        if (!isActive) return false
-        // HID 触摸报文最多两槽（TouchReports.SLOTS）；再多的槽位直接吞掉，避免漏到注入路径
-        if (slot < 0 || slot > 1) return true
-        val hu = client ?: return true
-        if (viewW <= 0 || viewH <= 0) return true
+        val hu = client
+        if (!running.get() || hu == null || !hu.isRunning) {
+            // 旧客户端可能刚停下，也可能已清空。即使没有可写通道，仍要接收本代主指释放。
+            if (slot == 0 && !down) touchState.reset()
+            return false
+        }
+        if (slot !in 0..1 || viewW <= 0 || viewH <= 0) return true
 
-        val now = android.os.SystemClock.uptimeMillis()
         val tx = x.coerceIn(0, viewW - 1)
         val ty = y.coerceIn(0, viewH - 1)
-        if (x > observedMaxX) observedMaxX = x
-        if (y > observedMaxY) observedMaxY = y
-
-        // 槽 1 单独处理：它只会让整笔手势切换到复合动作通道，不参与单点状态机。
         if (slot == 1) {
-            onSecondPointer(hu, tx, ty, down, x, y)
+            onSecondPointer(hu, tx, ty, down)
             return true
         }
 
-        // 持续按下是同一手势，不能用报告间隔猜测丢失 UP。
+        // 连续按住即同一手势。只在点击边界读单调时钟，不对 MOVE 限频或按间隔补 UP。
         when (touchState.accept(down)) {
             TouchPressState.Change.DOWN -> {
-                gestureStartAt = now
-                gestureMoves = 0
                 downX = tx
                 downY = ty
-                tapStartedAt = now
+                tapStartedAt = System.nanoTime() / 1_000_000L
                 hu.touchDown(tx, ty)
-                logSink?.invoke(
-                    "CARLIFE: 触控 ↓ ($x,$y)→($tx,$ty)（视图 ${viewW}x$viewH）",
-                )
             }
-
             TouchPressState.Change.MOVE -> {
-                // 不做本地节流：引擎 dispatchTouchEvent 自带 10ms 限频，
-                // 本地再丢一次只会让拖拽变成「跳跃采样」。发送队列已按
-                // 「MOVE 只留最新」合并，不会积压。
-                gestureMoves++
-                if (multiActive) {
-                    // 双指手势已切换到复合动作通道，第一根手指的移动也得走同一条通道，
-                    // 否则引擎会在两条通道上各维护一套指针状态（实测会互相覆盖）。
-                    multiMoves++
-                    hu.touchAction(CarLifeProtocol.TouchAction.MOVE, tx, ty)
-                } else {
-                    hu.touchMove(tx, ty)
-                }
+                if (multiActive) hu.touchAction(CarLifeProtocol.TouchAction.MOVE, tx, ty)
+                else hu.touchMove(tx, ty)
             }
-
             TouchPressState.Change.UP -> {
-                // 短促且几乎没有位移 = 点击：用按下点收尾，避免车机端把轻微抖动
-                // 当拖动、或把抬起坐标算到相邻控件上。双指手势不算点击。
                 val isTap = !multiActive &&
-                    now - tapStartedAt <= TAP_MAX_MS &&
                     kotlin.math.abs(tx - downX) <= TAP_MAX_DRIFT_PX &&
-                    kotlin.math.abs(ty - downY) <= TAP_MAX_DRIFT_PX
-                finishGesture(
-                    hu,
-                    if (isTap) downX else tx,
-                    if (isTap) downY else ty,
-                    now,
-                )
+                    kotlin.math.abs(ty - downY) <= TAP_MAX_DRIFT_PX &&
+                    System.nanoTime() / 1_000_000L - tapStartedAt <= TAP_MAX_MS
+                finishGesture(hu, if (isTap) downX else tx, if (isTap) downY else ty)
             }
-
-            else -> return true
+            TouchPressState.Change.IDLE -> Unit
         }
-        touchCount++
-        if (touchCount % 200 == 0) {
-            logSink?.invoke(
-                "CARLIFE: 触控累计 $touchCount 条（已写入通道 ${hu.sentTouchCount} 条，" +
-                    "坐标观测上限 ${observedMaxX}x${observedMaxY}，视图 ${viewW}x$viewH）",
-            )
-        }
-        return true
+        true
     }
 
     /**
@@ -1400,8 +1124,6 @@ object CarLifeHijack {
         tx: Int,
         ty: Int,
         down: Boolean,
-        rawX: Int,
-        rawY: Int,
     ) {
         val act = CarLifeProtocol.TouchAction
         if (!down) {
@@ -1409,92 +1131,49 @@ object CarLifeHijack {
             slot1Down = false
             if (multiActive && touchState.pressed) {
                 hu.touchAction(act.withPointer(act.POINTER_UP, 1), slot1X, slot1Y)
-                logSink?.invoke("CARLIFE: 多指 ↑2 ($slot1X,$slot1Y) → POINTER_UP（手指 1）")
             }
             return
         }
-        // 第一根手指还没按下就来了槽 1：多半是车机把占位槽报成按下，忽略
         if (!touchState.pressed) return
         if (!slot1Down) {
             slot1Down = true
             slot1X = tx
             slot1Y = ty
-            if (!multiActive) {
-                multiActive = true
-                multiMoves = 0
-                gestureMoves = 0
-                hu.touchAction(act.withPointer(act.POINTER_DOWN, 1), tx, ty)
-                logSink?.invoke(
-                    "CARLIFE: 多指 ↓2 ($rawX,$rawY)→($tx,$ty) 进入双指模式" +
-                        "（复合动作 0x68001，手指 1 按下）",
-                )
-            }
+            // 通用双槽设备可在主指仍按住时反复落下第二指，每次都需要新的 POINTER_DOWN。
+            multiActive = true
+            hu.touchAction(act.withPointer(act.POINTER_DOWN, 1), tx, ty)
             return
         }
-        // 已按住：坐标变化即该手指移动
         if (tx == slot1X && ty == slot1Y) return
         slot1X = tx
         slot1Y = ty
-        if (!multiActive) return
-        multiMoves++
         hu.touchAction(act.MOVE, tx, ty)
-        if (multiMoves <= 5 || multiMoves % 20 == 0) {
-            logSink?.invoke("CARLIFE: 多指 移动2 ($tx,$ty) MOVE#${multiMoves}")
-        }
     }
 
-    /** 明确的会话断开才收尾；短暂重连保留 CarLife socket 时也不能留下按住状态。 */
-    private fun releaseTouch() {
-        // 前端已收到 UP 时，后端仍可能积压整笔点击，不能只看 pressed。
-        // 由唯一写线程按实际已发送状态收尾，避免把 UP 排在全部旧点击之后。
+    private fun releaseTouchLocked() {
+        // 前端已收到 UP 时，队列中仍可能积压旧点击。由唯一写线程按实际写出的状态收尾。
         client?.retireTouchInput()
-        resetTouchState()
+        resetTouchStateLocked()
     }
 
-    @Synchronized
-    private fun resetTouchState() {
-        touchState.reset()
-        gestureMoves = 0
+    private fun resetTouchStateLocked() {
+        touchState.retireGesture()
         slot1Down = false
         multiActive = false
-        multiMoves = 0
     }
 
-    /** 结束一笔手势：发 UP，并按需打印拖动摘要（点击不刷屏）。 */
-    private fun finishGesture(
-        hu: CarLifeHuClient,
-        ux: Int,
-        uy: Int,
-        now: Long,
-    ) {
-        touchState.reset()
+    private fun finishGesture(hu: CarLifeHuClient, ux: Int, uy: Int) {
         val act = CarLifeProtocol.TouchAction
         if (multiActive) {
-            // 双指手势：先把还按着的手指 1 抬起，再用 ACTION_UP 收尾。
-            // 顺序反了会让引擎留下一个永不放开的幽灵触点。
             if (slot1Down) {
                 hu.touchAction(act.withPointer(act.POINTER_UP, 1), slot1X, slot1Y)
                 slot1Down = false
             }
             hu.touchAction(act.UP, ux, uy)
-            logSink?.invoke(
-                "CARLIFE: 双指手势结束（手指 2 移动 ${multiMoves} 次）→ 复合通道 UP",
-            )
             multiActive = false
-            multiMoves = 0
         } else {
-            slot1Down = false
             hu.touchUp(ux, uy)
         }
-        val duration = now - gestureStartAt
-        val span = kotlin.math.abs(ux - downX) + kotlin.math.abs(uy - downY)
-        if (!multiActive && (gestureMoves >= 3 || duration >= 300L)) {
-            logSink?.invoke(
-                "CARLIFE: 手势结束 ${gestureMoves}次移动 时长${duration}ms " +
-                    "位移${span}px ↓($downX,$downY) → UP($ux,$uy)",
-            )
-        }
-        gestureMoves = 0
     }
 
     /** 点击判定：按住时长上限（毫秒）。 */

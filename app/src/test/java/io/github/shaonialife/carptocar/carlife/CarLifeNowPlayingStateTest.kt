@@ -19,12 +19,14 @@ class CarLifeNowPlayingStateTest {
             val protobuf = byteArrayOf(8) + varint(second * 1000)
             state.progress(CarLifeMediaProtocol.progress(protobuf)!!)
             val value = state.snapshot()!!.second
-            assertTrue(updates.push(value) {
-                val frame = Iap2Csm.Parser().offer(Iap2NowPlaying.encode(it)).single()
+            assertTrue(updates.push(value) { elapsedOnly ->
+                val frame = Iap2Csm.Parser().offer(Iap2NowPlaying.encode(value, elapsedOnly)).single()
                 val groups = Iap2Csm.parseParams(frame.body)
-                val media = Iap2Csm.parseParams(groups.single { it.id == 0 }.value)
+                if (second == 0) {
+                    val media = Iap2Csm.parseParams(groups.single { it.id == 0 }.value)
+                    assertEquals(231_000, ByteBuffer.wrap(media.single { it.id == 4 }.value).int)
+                } else assertEquals(listOf(1), groups.map { it.id })
                 val playback = Iap2Csm.parseParams(groups.single { it.id == 1 }.value)
-                assertEquals(231_000, ByteBuffer.wrap(media.single { it.id == 4 }.value).int)
                 elapsed += ByteBuffer.wrap(playback.single { it.id == 1 }.value).int
                 true
             })

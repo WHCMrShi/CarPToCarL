@@ -9,6 +9,7 @@ internal class PcmFrameBuffer(private val frameBytes: Int) {
     init { require(frameBytes > 0) }
     private val tail = ByteArray(frameBytes)
     private var filled = 0
+    val pendingBytes: Int get() = filled
 
     fun clear() { filled = 0 }
 

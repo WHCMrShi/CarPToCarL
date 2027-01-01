@@ -12,11 +12,17 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import io.github.shaonialife.carptocar.EXTRA_CAR_APPROACH
 import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.bt.AppUiPresence
+import io.github.shaonialife.carptocar.bt.CarApproachPolicy
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
+import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
+import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
+import io.github.shaonialife.carptocar.carlife.CarLifeHijack.RecoveryHint
 import io.github.shaonialife.carptocar.permissions.ConnectionRequirement
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
@@ -27,15 +33,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * 前台保活服务：连接建立期间以 connectedDevice 类型常驻，
  * 防止 app 退到后台后被系统/MagicOS 省电策略杀死导致断连。
- * 连接由进程级 SessionController 持有。桌面小组件可直接从本服务启动同一轮连接流程。
+ * 连接由进程级 SessionController 持有。桌面小组件与靠近车机共用连接检查。
  *
  * ## 通知栏是这个服务的第二个职责：唯一「看得见、关得掉」的界面（2026-10-30）
  *
- * 靠近车机自动启动把界面拉成**后台运行**时（系统限制后台弹界面 / 屏幕锁着），
+ * 靠近车机从后台自动连接时，
  * 用户面前没有任何窗口，最近任务里也找不到——连接在跑，人却看不见，更没法停。
  * 所以常驻通知不能只是一行「运行中」：它必须能回答两个问题——
  *
- * 1. **在做什么**（连接状态变化时更新 [SessionController.notificationSummary]）；
+ * 1. **在做什么**（连接状态变化时更新 [SessionController.connectionText]）；
  * 2. **怎么关**（通知上的「断开」按钮，走 [NotificationActionReceiver]，不依赖界面存活）。
  *
  * 通道用 IMPORTANCE_DEFAULT + 静音：LOW 在 MagicOS 上会被折叠进「静默通知」，
@@ -46,12 +52,25 @@ class CarPlayService : Service() {
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var publishedNotificationState: NotificationState? = null
 
-    private data class NotificationState(val title: String, val text: String?, val promote: Boolean)
+    private data class NotificationState(
+        val title: String, val text: String?, val promote: Boolean, val compact: String?, val action: String,
+        val recovery: RecoveryHint? = null,
+    )
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val playback = ProjectionPlayback(
+        playbackWorker, main = { uiHandler.post(it) },
+        open = {
+            val audio = openSilentTrack()
+            AutoCloseable { audio.release() }
+        },
+        foreground = ::setPlaybackForeground, log = { fileLog("KEEPER: $it") },
+    )
     private val notificationUpdateQueued = AtomicBoolean(false)
     private val notificationUpdate = Runnable {
         notificationUpdateQueued.set(false)
+        if (publishedNotificationState == null) return@Runnable
+        playback.update(SessionController.playbackOwner)
         refreshNotification()
         WideConnectionWidget.refresh(this)
     }
@@ -80,17 +99,16 @@ class CarPlayService : Service() {
     private val freezeTick =
         object : Runnable {
             override fun run() {
-                val frozen = freezeWatch.tick(android.os.SystemClock.elapsedRealtime())
+                val elapsed = android.os.SystemClock.elapsedRealtime()
+                val uptime = android.os.SystemClock.uptimeMillis()
+                val frozen = freezeWatch.tick(elapsed, uptime, android.os.Process.getElapsedCpuTime(), AppUiPresence.isVisible)
                 if (frozen > 0) {
-                    // 先把「刚冻过」记到全局：短冻结（<10s）不会走重建，但一样能把会话拖死，
-                    // 拆链归因要靠这一笔才不冤枉音频档（见 ProcFreeze 注释）。
-                    ProcFreeze.noteDetected()
                     val seconds = frozen / 1_000
                     val stalled = freezeWatch.stallMillis(frozen) / 1_000
                     SessionController.appendLog(
                         "PROC: 主线程心跳迟到 ${seconds} 秒（心跳中断 ${stalled}s）；" +
                             "可能为休眠、冻结或主线程阻塞；wakeHeld=${wakeLock?.isHeld == true} wifiHeld=${wifiLock?.isHeld == true} " +
-                            "elapsedMs=${android.os.SystemClock.elapsedRealtime()} uptimeMs=${android.os.SystemClock.uptimeMillis()}",
+                            "elapsedMs=$elapsed uptimeMs=$uptime ${freezeWatch.stallDetails}",
                     )
                     // 短暂迟到（< 10s）只记录不惊动：会话通常没受伤，重建反而多一次断链
                     if (frozen >= FreezeWatch.RECOVER_MIN_FROZEN_MS) {
@@ -143,9 +161,18 @@ class CarPlayService : Service() {
         flags: Int,
         startId: Int,
     ): Int {
-        if (publishedNotificationState == null) enterForeground()
-        if (intent?.action == ACTION_WIDGET_CONNECT) {
-            connectFromWidget()
+        val trigger = intent?.getLongExtra(EXTRA_CAR_APPROACH, 0L)?.takeIf { it > 0L }
+        try {
+            if (publishedNotificationState == null) enterForeground()
+        } catch (error: RuntimeException) {
+            if (trigger == null) throw error
+            fileLog("APPROACH: 前台服务受限 ${error.javaClass.simpleName}，提示用户点击通知")
+            stopSelf(startId)
+            CarApproachReceiver.notifyBlocked(this, trigger)
+            return START_NOT_STICKY
+        }
+        if (trigger != null || intent?.action == ACTION_WIDGET_CONNECT) {
+            connectAfterChecks(trigger)
         } else if (intent == null && !connectionActive()) {
             // A sticky restart restores neither the CarPlay sockets nor the user's click.
             stopSelf(startId)
@@ -166,7 +193,15 @@ class CarPlayService : Service() {
             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
         publishedNotificationState = state
+        playback.update(SessionController.playbackOwner)
         WideConnectionWidget.refresh(this)
+    }
+
+    private fun setPlaybackForeground(enabled: Boolean) {
+        val state = publishedNotificationState ?: return // Service destruction already removes foreground state.
+        val device = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        val types = if (enabled) device or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else device
+        androidx.core.app.ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(state), types)
     }
 
     private fun startMonitoring() {
@@ -180,52 +215,70 @@ class CarPlayService : Service() {
         uiHandler.postDelayed(freezeTick, FreezeWatch.DEFAULT_TICK_MS)
     }
 
-    private fun connectFromWidget() {
+    private fun connectAfterChecks(trigger: Long?) {
         if (connectionActive()) {
             startMonitoring()
             return
         }
-        if (pendingWidgetStart != null) return
-        val request = Any()
-        pendingWidgetStart = request
+        if (trigger != null && !CarApproachPrefs.isCurrent(this, trigger)) {
+            if (pendingStart == null) stopSelf()
+            return
+        }
+        pendingStart?.let { if (!CarApproachPolicy.mayReplacePending(it.trigger, trigger)) return }
+        val request = StartRequest(trigger)
+        val approachResume = if (trigger != null && !AppUiPresence.isVisible) AppUiPresence.resumeSequence else null
+        pendingStart = request
+        refreshNotification()
         WideConnectionWidget.refresh(this)
         // Automatic identity discovery can block on some phones. Never do it in a launcher update or on the main thread.
-        Bg.run("widget-connect") {
+        Bg.run("connection-check") {
             val hint = try {
-                widgetSetupHint()
+                setupHint()
             } catch (_: SecurityException) {
                 R.string.widget_permissions_hint
             } catch (_: RuntimeException) {
-                R.string.widget_checking
+                R.string.widget_setup
             }
             uiHandler.post {
-                if (pendingWidgetStart !== request) return@post
-                pendingWidgetStart = null
+                if (pendingStart !== request) return@post
+                pendingStart = null
                 if (connectionActive()) {
                     startMonitoring()
                     return@post
                 }
-                if (hint != null) {
-                    WideConnectionWidget.requireSetup(this, hint)
+                if (trigger != null && !CarApproachPrefs.isCurrent(this, trigger)) {
+                    fileLog("APPROACH: 靠近请求已失效")
                     stopSelf()
                     return@post
                 }
-                if (CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
+                if (hint != null) {
+                    WideConnectionWidget.requireSetup(this, hint)
+                    if (trigger != null) {
+                        fileLog("APPROACH: ${getString(hint)}")
+                        CarApproachReceiver.notifyBlocked(this, trigger, hint)
+                    }
+                    stopSelf()
+                    return@post
+                }
+                if (trigger == null && CarApproachPrefs.suppressed(this)) CarApproachPrefs.setSuppressed(this, false)
+                getSystemService(NotificationManager::class.java).cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
+                if (trigger != null) fileLog("APPROACH: 检查通过，后台发起连接")
                 SessionController.ensure(applicationContext)
-                SessionController.startConnection(applicationContext, foregroundServiceRunning = true)
+                SessionController.startConnection(applicationContext, foregroundServiceRunning = true, approachResume = approachResume)
                 WideConnectionWidget.clearSetupHint(this)
                 startMonitoring()
             }
         }
     }
 
-    private fun widgetSetupHint(): Int? = when (ConnectionRequirement.missing(this)) {
+    private fun setupHint(): Int? = when (ConnectionRequirement.missing(this)) {
         ConnectionRequirement.PERMISSIONS -> R.string.widget_permissions_hint
         ConnectionRequirement.LOCATION -> R.string.widget_location_hint
         ConnectionRequirement.BLUETOOTH -> R.string.widget_bluetooth_hint
         null -> when {
             applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled != true -> R.string.widget_wifi_hint
             DeviceIdentity.bluetoothMac(this) == DeviceIdentity.PLACEHOLDER_MAC -> R.string.widget_identity_hint
+            TargetDevicePrefs.get(this) == null -> R.string.target_missing_hint
             else -> null
         }
     }
@@ -236,7 +289,7 @@ class CarPlayService : Service() {
      * 划卡片只销毁 Activity，**不会**停前台服务——于是出现「窗口关掉了、进程还在、
      * 通知栏那条还挂着」的观感：用户已经明确表示不要它了，系统却按服务的意愿继续保活。
      *
-     * 这里把它当作用户的终态指令：走和「通知栏断开」「车机远离 30 秒」一样的收摊路径
+     * 这里把它当作用户的终态指令，走和「通知栏断开」一样的收尾路径
      * （结束会话 → 停服务 → 清通知 → 退进程），并置抑制避免车机还连着时立刻又被拉起。
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -250,9 +303,10 @@ class CarPlayService : Service() {
     }
 
     override fun onDestroy() {
-        pendingWidgetStart = null
+        pendingStart = null
         SessionController.onNotificationStateChanged = null
         publishedNotificationState = null
+        playback.update(null)
         uiHandler.removeCallbacks(notificationUpdate)
         uiHandler.removeCallbacks(idleTick)
         uiHandler.removeCallbacks(freezeTick)
@@ -270,9 +324,13 @@ class CarPlayService : Service() {
     }
 
     companion object {
+        private val playbackWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "projection-playback")
+        }
         internal const val ACTION_WIDGET_CONNECT = "io.github.shaonialife.carptocar.widget.CONNECT"
-        @Volatile private var pendingWidgetStart: Any? = null
-        internal val checkingWidgetStart: Boolean get() = pendingWidgetStart != null
+        private class StartRequest(val trigger: Long?)
+        @Volatile private var pendingStart: StartRequest? = null
+        internal val checkingStart: Boolean get() = pendingStart != null
 
         internal fun connectionActive() = SessionController.connectionRequested ||
             SessionController.sessionStarting.get() || SessionController.isSessionRunning()
@@ -292,14 +350,15 @@ class CarPlayService : Service() {
 
         /** 通知上的「断开」——直接断开并停服务，不依赖界面是否存活。 */
         const val ACTION_DISCONNECT = "io.github.shaonialife.carptocar.action.NOTIFICATION_DISCONNECT"
+        internal const val ACTION_VIEW_CARLIFE = "io.github.shaonialife.carptocar.action.VIEW_CARLIFE"
 
         fun start(context: Context) {
-            pendingWidgetStart = null
+            pendingStart = null
             context.startForegroundService(Intent(context, CarPlayService::class.java))
         }
 
         fun stop(context: Context) {
-            pendingWidgetStart = null
+            pendingStart = null
             context.stopService(Intent(context, CarPlayService::class.java))
         }
     }
@@ -318,14 +377,15 @@ class CarPlayService : Service() {
 
     private fun notificationState(): NotificationState {
         val streaming = SessionController.isStreaming()
-        val connecting = !streaming && (SessionController.connectionRequested || SessionController.sessionStarting.get())
-        val titleRes = when {
-            streaming -> R.string.connection_status_connected
-            connecting -> R.string.connection_status_connecting
-            else -> R.string.connection_status_idle
+        if (!streaming && checkingStart && !connectionActive()) {
+            return NotificationState(getString(R.string.connection_status_connecting), getString(R.string.widget_checking), false, null, getString(R.string.widget_cancel))
         }
-        val text = if (streaming) null else SessionController.notificationSummary(connecting)
-        return NotificationState(getString(titleRes), text, promote = streaming || connecting)
+        val connecting = !streaming && connectionActive()
+        val status = SessionController.connectionText(streaming, connecting)
+        return NotificationState(
+            getString(status.title), status.detail, streaming || connecting, status.compact,
+            getString(if (connecting) R.string.widget_cancel else R.string.widget_disconnect), status.recovery,
+        )
     }
 
     private fun buildNotification(state: NotificationState): Notification {
@@ -339,7 +399,7 @@ class CarPlayService : Service() {
                     // DEFAULT 常驻通知栏有图标，但通道里不给声音、不给震动。
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ).apply {
-                    description = "连接车机期间常驻，可在此直接断开"
+                    description = "显示连接状态，可随时断开"
                     setShowBadge(false)
                     setSound(null, null)
                     enableVibration(false)
@@ -354,6 +414,7 @@ class CarPlayService : Service() {
                 this,
                 0,
                 Intent(this, MainActivity::class.java).apply {
+                    if (state.recovery != null) action = ACTION_VIEW_CARLIFE
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -374,7 +435,12 @@ class CarPlayService : Service() {
             .setContentText(state.text)
             .setStyle(state.text?.let { NotificationCompat.BigTextStyle().bigText(it) })
             .setContentIntent(contentIntent)
-            .addAction(0, "断开", disconnectIntent)
+            .apply {
+                if (state.recovery == RecoveryHint.RETURN_TO_APP || state.recovery == RecoveryHint.RETRY_AVAILABLE) {
+                    addAction(0, getString(R.string.carlife_return_to_app), contentIntent)
+                }
+            }
+            .addAction(0, state.action, disconnectIntent)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(false)
@@ -385,7 +451,7 @@ class CarPlayService : Service() {
 
         // 空闲监听仍用普通通知；只为正在进行的连接会话申请 Live Updates。
         return if (state.promote) {
-            LiveUpdateNotification.requestPromotion(this, notification, state.title)
+            LiveUpdateNotification.requestPromotion(this, notification, state.compact ?: state.title)
         } else {
             notification
         }

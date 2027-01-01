@@ -14,11 +14,7 @@ import io.github.shaonialife.carptocar.service.CarIdleReceiver
 import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.util.DebugFileLog
 
-/**
- * Stops connection work after the departure grace period; keeps the log UI and static ACL wake receiver.
- * Service ticks enforce the deadline; an inexact alarm provides a fallback across process recreation.
- * Active streaming postpones shutdown without discarding the deadline.
- */
+/** 首次等车和离车均按连续失联时间收尾，保留界面和下一次靠近唤醒。 */
 object CarIdleGuard {
     /** 与 [CarIdleReceiver] 约好的内部动作（只在应用内显式广播，不对外导出）。 */
     const val ACTION_IDLE_TIMEOUT = "io.github.shaonialife.carptocar.action.CAR_IDLE_TIMEOUT"
@@ -31,72 +27,66 @@ object CarIdleGuard {
      * 而这几行正是事后判断「为什么没连上」的唯一线索。
      */
     private const val KILL_DELAY_MILLIS = 600L
-    private const val DEADLINE_KEY = "car_idle_deadline_elapsed"
-    private const val IDENTITY_KEY = "car_idle_boot_target"
-    private var budget: IdleBudget? = null
-    private var budgetIdentity: String? = null
-    private var lastVerdict: CarIdlePolicy.Verdict? = null
-    private var stopGeneration = 0L
+    // 与 SessionController 的连接请求同寿命。进程重建后，旧闹钟不能恢复上一轮的截止时间。
+    private val budget = IdleBudget()
     private val resumeWindow = IdleResumeWindow()
+    private val handler by lazy { Handler(Looper.getMainLooper()) }
+    private var pendingRecheck: Runnable? = null
+    private var stopGeneration = 0L
 
-    private fun prefs(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    /** 宽限只用于复核已经到达的连接事件，不启动新重试。 */
+    internal fun isDue(): Boolean = budget.isDue(SystemClock.elapsedRealtime())
 
-    private fun state(context: Context): IdleBudget {
-        val boot = android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
-        val identity = "$boot:${TargetDevicePrefs.get(context)?.address?.uppercase() ?: "auto"}"
-        if (budget == null || budgetIdentity != identity) {
-            val restored = if (prefs(context).getString(IDENTITY_KEY, null) == identity) prefs(context).getLong(DEADLINE_KEY, 0L) else 0L
-            budget = IdleBudget(restored)
-            budgetIdentity = identity
-        }
-        return budget!!
+    /** 目标 RFCOMM 已接通时可能还在接收热点凭据，ACL 广播也可能尚未送达。 */
+    internal fun targetBluetooth(context: Context, target: String): Boolean =
+        CarApproachPrefs.aclConnected(context) ||
+            (BtSessionGate.links.activeToken() != null && target.equals(BtSessionGate.activePeerAddress, ignoreCase = true))
+
+    private fun present(context: Context, target: String): Boolean =
+        SessionController.hasActiveTransport() || targetBluetooth(context, target)
+
+    @Synchronized
+    fun begin(context: Context) {
+        stopGeneration++
+        cancelRecheck()
+        check(context)
     }
 
-    /** 首次启动时没有收到过 ACL 断开广播，也必须有有限的空等预算。 */
-    @Synchronized
-    fun beginStartup(context: Context) {
-        cancel(context)
+    private fun cancelRecheck() {
+        pendingRecheck?.let { handler.removeCallbacks(it) }
+        pendingRecheck = null
         resumeWindow.reset()
-        state(context).start(SystemClock.elapsedRealtime())
-        persist(context)
     }
 
-    /** 起 30 秒计时（重复广播保留较早期限，不延长恢复窗口）。 */
-    @Synchronized
-    fun schedule(context: Context) {
-        state(context).disconnected(SystemClock.elapsedRealtime())
-        persist(context)
-    }
-
-    private fun persist(context: Context) {
-        val now = SystemClock.elapsedRealtime()
-        val triggerAt = state(context).deadline
-        prefs(context).edit().putLong(DEADLINE_KEY, triggerAt).putString(IDENTITY_KEY, budgetIdentity).apply()
-        lastVerdict = null
-        if (triggerAt == 0L) {
-            cancelAlarm(context)
-            return
+    private fun scheduleRecheck(context: Context, delayMs: Long) {
+        val app = context.applicationContext
+        val recheck = object : Runnable {
+            override fun run() {
+                synchronized(this@CarIdleGuard) {
+                    if (pendingRecheck !== this) return
+                    pendingRecheck = null
+                    check(app)
+                }
+            }
         }
-        DebugFileLog.append(context, "IDLE: armed remainingMs=${(triggerAt - now).coerceAtLeast(0)} elapsed=$now; service tick + inexact alarm")
+        pendingRecheck = recheck
+        handler.postDelayed(recheck, delayMs)
+    }
+
+    private fun armAlarm(context: Context) {
         val manager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pending =
             pendingIntent(context, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE) ?: return
         runCatching {
-            manager.setAndAllowWhileIdle(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                triggerAt,
-                pending,
-            )
+            manager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, budget.deadline, pending)
         }.onFailure { DebugFileLog.append(context, "IDLE: alarm scheduling failed ${it.javaClass.simpleName}; service tick remains active") }
     }
 
-    /** 车机回连（或用户主动给了新指令）时撤掉计时。 */
     @Synchronized
     fun cancel(context: Context) {
-        stopGeneration++
-        state(context).clear()
-        prefs(context).edit().remove(DEADLINE_KEY).apply()
-        lastVerdict = null
+        if (budget.deadline == 0L) return
+        budget.clear()
+        cancelRecheck()
         cancelAlarm(context)
     }
 
@@ -107,50 +97,29 @@ object CarIdleGuard {
         runCatching { pending.cancel() }
     }
 
-    /** 闹钟到点：[CarIdleReceiver] 转交进来，这里判定要不要真的收摊。 */
-    fun onTimeout(context: Context) {
-        check(context, "alarm")
-    }
-
-    /** 服务心跳持续检查：闹钟延迟或到点仍在推流均不能丢失后续收尾。 */
+    /** 目标 ACL 变化、服务心跳和备用闹钟共用。返回 true 表示已停止服务。 */
     @Synchronized
-    fun check(context: Context, source: String = "service"): Boolean {
-        val state = state(context)
-        val previousDeadline = state.deadline
+    fun check(context: Context): Boolean {
+        val wanted = SessionController.connectionRequested
+        val target = if (wanted) TargetDevicePrefs.get(context)?.address else null
+        val previous = budget.deadline
         val now = SystemClock.elapsedRealtime()
-        if (resumeWindow.defer(now, SessionController.connectionRequested)) {
-            DebugFileLog.append(context, "IDLE: long observer gap; defer final close for bounded event settling, deadline unchanged")
+        val expired = budget.expired(now, target, target != null && present(context, target))
+        if (budget.deadline != previous) {
+            cancelRecheck()
+            if (budget.deadline == 0L) cancelAlarm(context) else armAlarm(context)
+        }
+        if (resumeWindow.defer(now, expired) { scheduleRecheck(context, it) }) return false
+        if (!expired || target == null) return false
+        // 到点时再核对一次，避免收掉恰好刚建立的链路。
+        if (!SessionController.connectionRequested || present(context, target)) {
+            cancel(context)
             return false
         }
-        val generation = stopGeneration
-        val target = TargetDevicePrefs.get(context)?.address
-        val protocolPresent = BtSessionGate.iap2Ready && BtSessionGate.activePeerAddress?.let { target == null || it.equals(target, true) } == true
-        val aclPresent = CarApproachPrefs.aclConnected(context)
-        val streaming = SessionController.isStreaming()
-        if (source == "alarm" && previousDeadline == 0L) return false
-        val expired = state.expired(now, aclPresent || protocolPresent || streaming)
-        if (state.deadline != previousDeadline) persist(context)
-        if (!expired) return false
-        val verdict =
-            CarIdlePolicy.onIdleTimeout(
-                aclConnected = aclPresent || protocolPresent,
-                streaming = streaming,
-                uiVisible = AppUiPresence.isVisible,
-            )
-        if (verdict != lastVerdict) {
-            DebugFileLog.append(context, "IDLE: check source=$source lateMs=${now - state.deadline} verdict=$verdict uiVisible=${AppUiPresence.isVisible}")
-            lastVerdict = verdict
-        }
-        if (verdict == CarIdlePolicy.Verdict.STILL_CONNECTED) cancel(context)
-        if (!CarIdlePolicy.shouldStopConnections(verdict)) return false
-        if (generation != stopGeneration || CarApproachPrefs.aclConnected(context) ||
-            (BtSessionGate.iap2Ready && BtSessionGate.activePeerAddress?.let { target == null || it.equals(target, true) } == true) ||
-            SessionController.isStreaming()) return false
         shutdown(
             context,
-            reason = "无目标蓝牙、无画面且等待预算已到期（保留界面，停止重试并释放保活资源）",
+            reason = "连续 180 秒未检测到目标蓝牙、控制或视频连接，停止重试并释放保活资源",
             killProcess = false,
-            // 车机确实走了：ACL 断开时已解除抑制，这里不必再动，保持「下次靠近可再拉起」。
             suppressAutoStart = false,
         )
         return true
@@ -171,8 +140,7 @@ object CarIdleGuard {
         killProcess: Boolean,
         suppressAutoStart: Boolean,
     ) {
-        cancel(context)
-        val generation = stopGeneration
+        val generation = ++stopGeneration
         DebugFileLog.append(
             context,
             "IDLE: $reason——结束会话、停止保活服务" + if (killProcess) "，随后退出进程（静默检测保留）" else "",
@@ -198,7 +166,7 @@ object CarIdleGuard {
             manager.cancel(CarApproachReceiver.BLOCKED_NOTIFICATION_ID)
         }
         if (!killProcess) return
-        Handler(Looper.getMainLooper()).postDelayed(
+        handler.postDelayed(
             {
                 // killProcess 而不是 exit：走的是同一套「进程被回收」路径，
                 // 系统下一次投递 ACL_CONNECTED 时照样能把静态接收器拉起来。

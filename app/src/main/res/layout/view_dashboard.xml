@@ -61,7 +61,7 @@
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="1"
-            android:text="未在播放"
+            android:text="@string/media_idle"
             android:textColor="#FFF5F5F7"
             android:textSize="16sp"
             android:textStyle="bold" />

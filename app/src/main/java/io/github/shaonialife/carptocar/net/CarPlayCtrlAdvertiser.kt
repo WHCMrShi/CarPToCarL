@@ -18,7 +18,7 @@ import java.net.Socket
  * 无线 CarPlay 中接收端发现该服务后会反连此端口，先发
  * `GET /ctrl-int/1/connect`（携带 AirPlay-Receiver-Device-ID）探测手机是否在线，
  * 期待 HTTP 200（对照 xcertplay CarPlayBonjour.probeOnce：只读状态行）。
- * 探测通过后，iAP2 控制会话经 AirPlay 事件通道的 type-130 隧道接管（Phase 2 后续）。
+ * Q4 的 Wi-Fi iAP2 在 AirPlay 事件通道接收，在控制通道发送。
  *
  * 本类同时把每个连接的请求行打进日志——DiPlay 后续发什么会直接可见。
  */

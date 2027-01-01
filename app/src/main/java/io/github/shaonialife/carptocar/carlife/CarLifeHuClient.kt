@@ -1,9 +1,14 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.Q4HeadUnit
+import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
+import io.github.shaonialife.carptocar.carlife.CarLifeVideoWatchdog.Action
+
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
@@ -42,7 +47,8 @@ class CarLifeHuClient(
      * @param sourceTimestampMs 引擎帧头 `[4..7]` 的毫秒时间戳，原样带过去（不做基准换算）。
      *   下游 [io.github.shaonialife.carptocar.video.VideoDeliveryGate] 用它算排队延迟。
      */
-    private val onVideoFrame: (data: ByteArray, keyFrame: Boolean, sourceTimestampMs: Long) -> Unit,
+    private val onVideoFrame: (data: ByteArray, kind: FrameKind, sourceTimestampMs: Long) -> Unit,
+    private val onVideoReaderEnded: () -> Unit = {},
     private val onVideoParams: (width: Int, height: Int, fps: Int) -> Unit = { _, _, _ -> },
     /**
      * **码流真实分辨率**（SPS 解析值）确认/变更时回调。
@@ -57,8 +63,6 @@ class CarLifeHuClient(
     private val onAudioFormat: (sampleRate: Int, channels: Int) -> Unit = { _, _ -> },
     /** 收到一包裸 PCM（16bit 交织，size 为有效字节数）。 */
     private val onAudioPcm: (pcm: ByteArray, size: Int) -> Unit = { _, _ -> },
-    /** TTS 通道（9241）宣告音频格式。导航播报通常是独立的采样率/声道，与媒体分开记。 */
-    private val onTtsFormat: (sampleRate: Int, channels: Int) -> Unit = { _, _ -> },
     /**
      * TTS 通道（9241）的裸 PCM —— **导航播报就走这里**。
      *
@@ -91,6 +95,7 @@ class CarLifeHuClient(
     private val onMediaInfo: (info: CarLifeMediaInfo) -> Unit = {},
     private val onMediaProgress: (Int) -> Unit = {},
     private val onHudTurn: (io.github.shaonialife.carptocar.media.HudTurn) -> Unit = {},
+    private val onNavigationChanged: () -> Unit = {},
     private val connectTimeoutMs: Int = 3_000,
     /**
      * 向 CarLife 引擎申请的编码帧率（98311 的 fps 字段 + 98316 帧率变更）。
@@ -120,18 +125,6 @@ class CarLifeHuClient(
      * 这里做成可配置，靠偏好 `fps_probe_ids` 改候选，不必反复重编译。
      */
     private val probeIds: IntArray = CarLifeProtocol.FRAME_RATE_PROBE_IDS,
-    /**
-     * 向 CarLife 引擎申请的**初始**编码分辨率（98311 的 width/height 字段）。
-     *
-     * 这是车机（HU）告诉手机引擎「我的屏幕多大」的唯一通道，而且引擎**只在创建编码器
-     * 之前才认**：编码器起来后再改申请值，引擎只回一个确认值、实际编码尺寸不动
-     * （2026-11-04 奥迪 3810：申请 1412×654@60，回 1280×720@20，重发多少次都是 720p）。
-     *
-     * Q4 默认 1412×654，在 CarPlay /info 到达之前即提供正确画布。
-     * 后续相同尺寸的通告由 setRequestedResolution 的幂等检查跳过，不重复初始化。
-     */
-    private val initialWidth: Int = CarCanvasMemory.DEFAULT.first,
-    private val initialHeight: Int = CarCanvasMemory.DEFAULT.second,
     /**
      * 98311 的 `needAdapterScreen`（字段 9）：请引擎在「车机画面比例 ≠ 编码比例」时做
      * 等比适配而不是拉伸。默认 true——车机屏几乎都不是 16:9（奥迪 MIB3 是 21:9）。
@@ -174,15 +167,20 @@ class CarLifeHuClient(
     private val encoderInitClock: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val keyFrameWait: (Long) -> Unit = { Thread.sleep(it) },
     private val featureDispatchWait: (Long) -> Unit = { Thread.sleep(it) },
-    private val receiverManufacturerAndModel: () -> Pair<String?, String?>? = { null },
+    targetProvider: () -> TargetDevicePrefs.Target? = { null },
 ) {
 
+    // 每次接管创建新的 HU。首个请求可能是特征配置，整轮应答必须使用同一台车。
+    private val huBluetooth by lazy { CarLifeProtocol.HuBluetooth.from(targetProvider()) }
     private val running = AtomicBoolean(false)
     private val hudObserver = CarLifeHudObserver(::send, log, onHudTurn)
+    internal val navigationActive: Boolean get() = hudObserver.navigationActive
     private val playbackEvidence = CarLifePlaybackEvidence()
     private val audioExpectationLog = LogThrottle(30_000L)
     private var mediaTrack: List<String>? = null
     private val sockets = ConcurrentHashMap<Int, Socket>()
+    private val socketLock = Any()
+    private val opening = mutableSetOf<Socket>()
     private var cmdOut: OutputStream? = null
     private var touchOut: OutputStream? = null
 
@@ -204,25 +202,9 @@ class CarLifeHuClient(
     private var connectionAttempts = 1
     private var connectionStartedAtNanos = System.nanoTime()
     private val controlEndReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
-    private data class VideoReadPhase(val owner: Socket?, val name: String, val at: Long)
+    private data class VideoReadPhase(val owner: Socket, val name: String, val at: Long)
     @Volatile private var videoReadPhase: VideoReadPhase? = null
-
-    /**
-     * 视频通道（8240）是否已失效。
-     *
-     * 实测（2026-10-24 12:38:48）CarLife 引擎冷启动时 7 个端口**全部 accept**，但
-     * 视频/媒体/TTS 三条会在 accept 后立刻被引擎 reset——TCP 连接是通的，socket
-     * 却已经死了，于是握手成功、`fps` 永远是 0。控制通道不会因它关闭，所以必须
-     * 由看门狗单独把视频通道重连起来（否则整轮空转）。
-     */
-    @Volatile
-    private var videoDead = false
-
-    /** 最近一次收到视频帧的时刻（elapsedRealtime）。 */
-    @Volatile
-    private var lastFrameAt = 0L
-    private var videoSessionStartedAt = 0L
-    private var lastVideoRetryAt = 0L
+    @Volatile private var videoWatch: CarLifeVideoWatchdog? = null
 
     /**
      * 音频通道（9240 媒体 / 9241 TTS）的运行状态。
@@ -303,20 +285,15 @@ class CarLifeHuClient(
 
     internal data class OutputStatus(
         val videoSize: Pair<Int, Int>?,
-        val fps: Double?,
         val media: OutputAudioFormat?,
         val navigation: OutputAudioFormat?,
     )
 
     @Volatile private var receivedVideoSize: Pair<Int, Int>? = null
-    @Volatile private var measuredVideoFps: Double? = null
 
     internal fun outputStatus(): OutputStatus {
-        val hasRecentFrames = !videoDead && lastFrameAt > 0 &&
-            android.os.SystemClock.uptimeMillis() - lastFrameAt < VIDEO_FPS_WINDOW_MS
         return OutputStatus(
             receivedVideoSize,
-            measuredVideoFps.takeIf { hasRecentFrames },
             mediaChan.declaredFormat,
             ttsChan.declaredFormat,
         )
@@ -332,14 +309,10 @@ class CarLifeHuClient(
     private var engineAudioActive = false
     private val voiceObservation = VoiceModuleObservation()
 
-    /** 已收到的视频帧总数（诊断用）。 */
+    /** 已收到的非空视频包总数（含参数包，诊断用）。 */
     @Volatile
     var videoFrameCount: Long = 0
         private set
-
-    /** 视频已连上但迟迟不出帧时，重新下发编码初始化的次数（防止无限重试）。 */
-    @Volatile
-    private var reinitCount = 0
 
     /** 最近一次**真正发出**的 98311 尺寸签名（`宽x高@帧率`），配合 [sendEncoderInit] 去重。 */
     private var lastEncInitSig: String? = null
@@ -347,26 +320,16 @@ class CarLifeHuClient(
     /** 最近一次发出 98311 的时刻（[android.os.SystemClock.uptimeMillis]）。 */
     private var lastEncInitAt = 0L
 
-    /**
-     * 我们向引擎**申请**的编码分辨率（98311 的 width/height 字段）。
-     *
-     * 与 [videoWidth]/[videoHeight]（引擎 65544 回显的确认值）分开存：申请值是「想要多少」，
-     * 回显值是「引擎说它给多少」，两者在降档时不等（申请 1972×520 实编 1280×720）。
-     * 分开存还有个诊断价值：日志里 `申请 … / 确认 …` 一眼看出引擎是否降档，从而判断
-     * 车机黑屏是「画布不对」还是「码流不对」。
-     */
-    @Volatile
-    private var requestedWidth = initialWidth.coerceAtLeast(320)
-
-    @Volatile
-    private var requestedHeight = initialHeight.coerceAtLeast(180)
+    /** HU_INFO 和每次 98311 均使用固定 Q4 画布。引擎回显及 SPS 只更新各自的观测值。 */
+    private val requestedWidth = Q4HeadUnit.canvas.first
+    private val requestedHeight = Q4HeadUnit.canvas.second
 
     /** 引擎 65544 回显的**确认编码值**（初始 = 申请值，之后只由回显覆盖）。 */
     @Volatile
-    private var videoWidth = initialWidth.coerceAtLeast(320)
+    private var videoWidth = requestedWidth
 
     @Volatile
-    private var videoHeight = initialHeight.coerceAtLeast(180)
+    private var videoHeight = requestedHeight
 
     @Volatile
     private var videoFps = requestedFps.coerceIn(15, 60)
@@ -375,12 +338,7 @@ class CarLifeHuClient(
     @Volatile
     private var connectType = initialConnectType.coerceIn(1, 8)
 
-    /**
-     * 本次会话的首条 98311 是否已经发出（所有模式共用的闸门）。
-     *
-     * 未发出之前，[setRequestedResolution] **只更新申请值、不立刻重发**——否则那条
-     * 300ms 热更新会绕过首轮的配置发送与本地间隔（见 [orderedInit] 注释）。
-     */
+    /** 本次会话的首条 98311 是否已经发出（所有模式共用的闸门）。 */
     @Volatile
     private var firstInitSent = false
 
@@ -416,13 +374,7 @@ class CarLifeHuClient(
     /** 已记录过的未处理控制消息 id（避免刷屏）。 */
     private val unknownLogged = HashSet<Int>()
 
-    /**
-     * 从 SPS 解析出的**码流真实分辨率**（0 = 还没解析到）。
-     *
-     * 触摸坐标必须以它为基准：`98311` 申请值、`65544` 回包值都只是「谈好的档位」，
-     * 引擎可能按白名单降档编码（申请 1412×654 实际仍编 1280×720），拿谈好的值做缩放
-     * 会让车机点哪儿都偏。
-     */
+    /** 从 SPS 解析出的码流真实分辨率（0 = 还没解析到）。 */
     @Volatile
     private var streamWidth = 0
 
@@ -437,17 +389,11 @@ class CarLifeHuClient(
      * 语义是「引擎说它会给多少」，但**不等于码流真实尺寸**：引擎会把非白名单申请降档
      * （申请 1972×520 回 1280×720），也可能沿用上一轮编码器而回一个已过时的值
      * （2026-11-04 奥迪 3810：回 1280×720，SPS 却是 1412×654）。所以它只作诊断与
-     * 兜底用——VideoConfig 声明的画布以**车机画布**为准（`VideoSender.canvasSize`），
-     * 码流真实尺寸以 SPS 为准（[videoSize]）。
+     * 兜底用，码流真实尺寸以 SPS 为准（[videoSize]）。
      */
     val negotiatedSize: Pair<Int, Int> get() = videoWidth to videoHeight
 
-    /**
-     * 触摸坐标映射基准：优先 SPS 真实值，其次协商档位。
-     *
-     * **只给触摸用**。视频声明绝不能换成 SPS 值——车机是按自己画布建解码器/surface 的，
-     * 声明跟码流走会让画布对不上（2026-10-25 真机复测已证明会出画面异常，已回滚）。
-     */
+    /** 视频尺寸优先使用 SPS 真实值，其次使用协商档位。 */
     val videoSize: Pair<Int, Int>
         get() {
             val sw = streamWidth
@@ -458,42 +404,28 @@ class CarLifeHuClient(
     /** 当前视频分辨率是否已由 SPS 确认（诊断用）。 */
     val videoSizeConfirmed: Boolean get() = streamWidth > 0 && streamHeight > 0
 
-    /**
-     * 用**会话缓存下来的 SPS** 预置触摸基准。
-     *
-     * 引擎只在那一个 IDR 里带 SPS，若本客户端是在它之后才接上的（重连/晚启动），
-     * 光靠后续码流可能很久都解析不到 SPS，触摸就会一直用协商档位当基准。
-     * 这时用上层缓存的 SPS 立刻校准，触摸从第一下就是准的。
-     */
-    fun seedSps(annexB: ByteArray) {
-        if (streamWidth > 0) return
-        val sps = H264Sps.parseAnnexB(annexB) ?: return
-        if (!isPlausibleSize(sps.first, sps.second)) return
-        streamWidth = sps.first
-        streamHeight = sps.second
-        log("CARLIFE: 触摸基准取自缓存 SPS ${sps.first}x${sps.second}")
-        onStreamSize(sps.first, sps.second)
-    }
-
     /** 已收到的音频包计数（诊断用）。 */
     @Volatile
     var audioPacketCount: Long = 0
         private set
 
-    /** 连接并开始握手。阻塞不超过 [connectTimeoutMs] × 端口数，需在后台线程调用。 */
-    fun start(): Boolean = start { true }
-
     @Volatile internal var controlConnected = false
         private set
+    @Volatile internal var controlRefused = false
+        private set
 
+    /** 连接并开始握手。由接管方采用此连接后再调用 [startVideoReaders]。 */
     internal fun start(
         quietWhenUnavailable: Boolean = false,
         connectionAttempts: Int = 1,
+        onControlConnected: () -> Unit = {},
+        controlPort: Int = CarLifeProtocol.PORT_CMD,
         keepStarting: () -> Boolean,
     ): Boolean {
         if (!keepStarting()) return false
         if (running.get()) return true
         controlConnected = false
+        controlRefused = false
         controlEndReason.set(null)
         versionMatched = false
         this.connectionAttempts = connectionAttempts
@@ -502,16 +434,22 @@ class CarLifeHuClient(
             val socket = Socket()
             sockets[port] = socket
             try {
+                if (!keepStarting()) { closeAll(); return false }
                 socket.tcpNoDelay = true
                 if (port == CarLifeProtocol.PORT_CMD) connectionStartedAtNanos = System.nanoTime()
-                socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+                val destination = if (port == CarLifeProtocol.PORT_CMD) controlPort else port
+                socket.connect(InetSocketAddress(host, destination), connectTimeoutMs)
                 if (port == CarLifeProtocol.PORT_CMD) {
                     controlConnected = true
+                    onControlConnected()
                     log("CARLIFE: 控制端口已连接，直接用于版本握手（无探测连接）")
                 }
                 if (!keepStarting()) { closeAll(); return false }
             } catch (error: Exception) {
                 sockets.remove(port, socket)
+                if (port == CarLifeProtocol.PORT_CMD && !controlConnected) {
+                    controlRefused = isConnectionRefused(error)
+                }
                 if (port != CarLifeProtocol.PORT_CMD || !quietWhenUnavailable) {
                     log("CARLIFE: 端口 $port 连接失败 - ${error.message}")
                 }
@@ -530,9 +468,6 @@ class CarLifeHuClient(
         touchOut = sockets[CarLifeProtocol.PORT_TOUCH]?.getOutputStream()
         running.set(true)
         if (!keepStarting()) { stop(); return false }
-        videoSessionStartedAt = android.os.SystemClock.uptimeMillis()
-        lastFrameAt = 0L
-        lastVideoRetryAt = videoSessionStartedAt
         // 首轮初始化的闸门：新会话尚未发送首条 98311。
         synchronized(this) {
             initEpoch = Any()
@@ -562,25 +497,32 @@ class CarLifeHuClient(
         })
 
         startReader("carlife-cmd") { cmdReader(cmd.getInputStream()) }
-        sockets[CarLifeProtocol.PORT_VIDEO]?.let { video ->
-            startReader("carlife-video") { videoReader(video.getInputStream(), video) }
-        }
         // 音频：媒体（9240）/ TTS（9241）各挂一条读线程，挂上即为沉默判定的宽限起点
         sockets[CarLifeProtocol.PORT_MEDIA]?.let { openAudio(mediaChan, it) }
         sockets[CarLifeProtocol.PORT_TTS]?.let { openAudio(ttsChan, it) }
         startReader("carlife-heartbeat") { heartbeatLoop() }
-        // 视频通道看门狗：冷启动期被引擎 reset、或中途断链时自动重连并重发编码初始化。
-        startReader("carlife-video-dog") { videoSupervisor() }
         // 音频通道看门狗：补上「断链后没人管」的窟窿（画面早就有、声音却要等 88 秒的真因）
         startReader("carlife-audio-dog") { audioSupervisor() }
 
         return sendVersionNegotiation()
     }
 
+    /** 7240 协商与视频接收独立。换源时先清掉旧发送队列，再读取新连接上的首帧。 */
+    internal fun startVideoReaders() {
+        if (!running.get()) return
+        val watch = CarLifeVideoWatchdog(encoderInitClock(), requestZeroFrameRecovery)
+        videoWatch = watch
+        sockets[CarLifeProtocol.PORT_VIDEO]?.let { video ->
+            startReader("carlife-video") { videoReader(video, watch) }
+        }
+        startReader("carlife-video-dog") { videoSupervisor(watch) }
+    }
+
     fun stop() {
         initEpoch = Any() // 同一个 HU 对象再 start 时，旧首轮等待者也必须退役。
         controlEndReason.compareAndSet(null, "local-stop-or-cancel")
         if (running.getAndSet(false)) log("CARLIFE-DIAG: stopped reason=${controlEndReason.get()}")
+        videoWatch = null
         touchForwarder?.stop()
         touchForwarder = null
         closeAll()
@@ -606,7 +548,6 @@ class CarLifeHuClient(
 
     @Volatile
     private var touchForwarder: TouchForwarder? = null
-    private val touchConnectionLock = Any()
     /** Socket factory is replaceable in tests; only used for local 9340 recovery. */
     internal var connectTouch: () -> Socket = {
         Socket().also { socket ->
@@ -622,14 +563,14 @@ class CarLifeHuClient(
 
     private fun reconnectTouch(): OutputStream? {
         if (!running.get()) return null
-        synchronized(touchConnectionLock) {
+        synchronized(socketLock) {
             touchOut = null
             runCatching { sockets.remove(CarLifeProtocol.PORT_TOUCH)?.close() }
         }
         log("TOUCH-RECOVERY: local=start port=9340 replay=false")
         return try {
             val socket = connectTouch()
-            synchronized(touchConnectionLock) {
+            synchronized(socketLock) {
                 if (!running.get()) { socket.close(); return null }
                 try {
                     socket.getOutputStream().also {
@@ -655,16 +596,16 @@ class CarLifeHuClient(
     internal fun startTouchForwarding(output: OutputStream) {
         touchForwarder = TouchForwarder(
             output,
-            onWrite = { sentTouchCount++ },
-            onStats = log,
+            log = log,
             reconnect = ::reconnectTouch,
             onFailure = { error ->
                 val wasRunning = running.get()
                 // Only failed local reconnect/cancellation escalates to the existing HU recovery.
+                controlEndReason.compareAndSet(null, "touch-recovery:${error.javaClass.simpleName}")
                 stop()
                 if (wasRunning) log("CARLIFE: 触摸通道写入失败，已停止本轮连接，等待重新接管 - ${error.message}")
             },
-            onOverflow = { log("CARLIFE: 触摸边界队列已满——收尾已发送手势，等待物理抬起后恢复") },
+            onOverflow = { log("CARLIFE: 触摸边界队列已满，已清除积压并收尾已发送手势") },
         ).also { it.start() }
     }
 
@@ -672,10 +613,6 @@ class CarLifeHuClient(
         touchForwarder?.enqueue(serviceType, x, y, action)
     }
 
-    /** 已下发的触摸报文条数（诊断：确认车机事件真的写进了通道）。 */
-    @Volatile
-    var sentTouchCount = 0
-        private set
 
     // ---- 握手 ----
 
@@ -692,7 +629,8 @@ class CarLifeHuClient(
         }
         if (!versionMatched) {
             val elapsed = android.os.SystemClock.uptimeMillis() - startedAt
-            val reason = controlEndReason.get() ?: if (running.get()) "version-timeout" else "local-stop-or-cancel"
+            controlEndReason.compareAndSet(null, if (running.get()) "version-timeout" else "local-stop-or-cancel")
+            val reason = controlEndReason.get()
             log("CARLIFE: 版本握手失败 reason=$reason elapsedMs=$elapsed；参见此前通道关闭日志")
             stop()
             return false
@@ -786,15 +724,9 @@ class CarLifeHuClient(
 
             CarLifeProtocol.MD_INFO -> {
                 log("CARLIFE: 收到手机设备信息（${payload.size}B）")
-                // display 报**车机画布**（requested），不是引擎回显值（video）。
-                // 用 video 的坏处：引擎一旦把 1412×654 降档成 1280×720，回显值就变成 720p，
-                // 我们再把 720p 当「车机屏幕尺寸」告诉引擎，等于给它一个自我确认的错前提
-                // （而且这条 HU_INFO 比 AirPlay /info 更早到，首轮尤其关键）。
-                val receiver = receiverManufacturerAndModel()
-                val informed = send(
-                    CarLifeProtocol.HU_INFO,
-                    CarLifeProtocol.deviceInfo("${requestedWidth}x$requestedHeight", receiver?.first, receiver?.second),
-                )
+                // 两种启动顺序均在首个 HU_INFO 声明相同的车机信息。
+                val informed = send(CarLifeProtocol.HU_INFO, CarLifeProtocol.deviceInfo(huBluetooth))
+                log("CARLIFE: HU_INFO btAddress=${huBluetooth != null} sent=$informed")
                 synchronized(this) {
                     if (informed) deviceInfoReceived = true
                     // 主动起播不依赖 CarPlay 或 65617，保留已有预连接路径。
@@ -805,7 +737,7 @@ class CarLifeHuClient(
             CarLifeProtocol.MD_MODULE_STATUS -> {
                 val modules = CarLifeProtocol.parseModuleStatus(payload)
                 voiceObservation.update(modules)?.let { message -> runCatching { log(message) } }
-                hudObserver.moduleStatus(modules, android.os.SystemClock.uptimeMillis())
+                if (hudObserver.moduleStatus(modules, android.os.SystemClock.uptimeMillis())) onNavigationChanged()
                 val automaticIds = CarLifeProtocol.automaticModuleControlIds(modules)
                 if (automaticIds.isNotEmpty()) {
                     send(
@@ -1045,38 +977,24 @@ class CarLifeHuClient(
 
     // ---- 视频接收 ----
 
-    /**
-     * 读 9242。[owner] 是这条线程负责的 socket：退出时只有它**仍是当前 socket** 才允许
-     * 置 `videoDead`。
-     *
-     * 为什么需要这个判断：`reopenVideo()` 先关旧 socket、再连新的、再把 `videoDead`
-     * 清零；若旧读线程此刻还卡在 `onVideoFrame`（socket 写入）里，它的 `finally` 会在
-     * 清零**之后**把标志又置回 true —— 看门狗下一轮就会把刚建好的健康 socket 关掉、
-     * 重连并 `restartEncoding()`，表现为画面周期性黑屏 1~3 秒。音频侧早就用
-     * generation 做了同样的事（见 `openAudio`），视频侧一直漏着。
-     */
-    private fun videoReader(
-        input: InputStream,
-        owner: Socket? = null,
-    ) {
-        val data = DataInputStream(input)
+    /** 8240 的读线程负责交还自己的 socket。收尾前不允许下一代读线程接管。 */
+    private fun videoReader(owner: Socket, watch: CarLifeVideoWatchdog) {
+        fun current() = running.get() && sockets[CarLifeProtocol.PORT_VIDEO] === owner
+        if (!current()) return
         val header = ByteArray(12)
+        val sourceFrames = CarLifeVideoFrames()
         var headerAllocation = header.size
         // 实测帧率窗口：每 5 秒统计一次，回答「98311 声明 60 到底有没有让引擎真的吐 60 帧」。
-        var windowStart = android.os.SystemClock.uptimeMillis()
+        var windowStart = -1L
         var windowFrames = 0L
-        if (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner) {
-            receivedVideoSize = null
-            measuredVideoFps = null
-        }
+        receivedVideoSize = null
         val metrics = PipelineWindow("CarLife-video-callback")
         fun phase(name: String) {
-            if (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner) {
-                videoReadPhase = VideoReadPhase(owner, name, android.os.SystemClock.uptimeMillis())
-            }
+            videoReadPhase = VideoReadPhase(owner, name, encoderInitClock())
         }
         try {
-            while (running.get()) {
+            val data = DataInputStream(owner.getInputStream())
+            while (current()) {
                 phase("header-read")
                 data.readFully(header)
                 val length = readU32(header, 0)
@@ -1091,143 +1009,84 @@ class CarLifeHuClient(
                 phase("payload-read:$length")
                 if (length > 0) data.readFully(payload)
                 if (length <= 0) continue
+                if (!current()) break
                 videoFrameCount++
-                lastFrameAt = android.os.SystemClock.uptimeMillis()
-                reinitCount = 0
-                windowFrames++
-                // 关键帧里带 SPS：解析出码流真实分辨率，触摸坐标以它为准。
-                // 只在 I 帧上做（20fps 下很稀疏），开销可忽略。
-                if (length > 32 && (isSpsCandidate(payload) || (streamWidth == 0 && videoFrameCount < 300))) {
-                    val sps = H264Sps.parseAnnexB(payload)?.takeIf { isPlausibleSize(it.first, it.second) }
-                    if (sps != null && (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner)) {
-                        receivedVideoSize = sps
+                val now = encoderInitClock()
+                val workStarted = System.nanoTime()
+                phase("source-callback")
+                sourceFrames.inspect(payload) { frame, kind, hasSps ->
+                    if (!current() || !watch.accept(kind, now)) return
+                    if (kind.isPicture) {
+                        if (windowStart < 0) windowStart = now else windowFrames++
                     }
-                    if (sps != null && (sps.first != streamWidth || sps.second != streamHeight)) {
-                        val previous = "$streamWidth x $streamHeight"
-                        streamWidth = sps.first
-                        streamHeight = sps.second
-                        log(
-                            "CARLIFE: 码流真实分辨率 ${sps.first}x${sps.second}" +
-                                "（原 $previous，谈好档位 ${videoWidth}x$videoHeight）",
-                        )
-                        onStreamSize(sps.first, sps.second)
+                    if (hasSps || (length > 32 && streamWidth == 0 && videoFrameCount < 300)) {
+                        updateSourceSize(payload, owner)
                     }
+                    onVideoFrame(frame, kind, sourceTimestampMs)
                 }
-                val now = android.os.SystemClock.uptimeMillis()
-                if (now - windowStart >= VIDEO_FPS_WINDOW_MS) {
-                    val fps = windowFrames * 1000.0 / (now - windowStart)
-                    if (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner) measuredVideoFps = fps
-                    log(
-                        "CARLIFE: 实测帧率 %.1ffps（5s 内 %d 帧，声明 $requestedFps）"
-                            .format(fps, windowFrames),
-                    )
+                val done = System.nanoTime()
+                if (windowStart >= 0 && now - windowStart >= VIDEO_FPS_WINDOW_MS) {
+                    val elapsed = now - windowStart
+                    log("CARLIFE: 实测帧率 %.1ffps（%dms 内 %d 帧，声明 $requestedFps）"
+                        .format(windowFrames * 1000.0 / elapsed, elapsed, windowFrames))
                     windowStart = now
                     windowFrames = 0
                 }
-                val workStarted = System.nanoTime()
-                phase("source-callback")
-                onVideoFrame(payload, isKeyFrame(payload), sourceTimestampMs)
-                val done = System.nanoTime()
                 metrics.record(length, length + headerAllocation, done - workStarted, now = done)?.let(log)
                 headerAllocation = 0
             }
         } catch (error: Exception) {
-            if (running.get()) log("CARLIFE: 视频通道断开 - ${error.message}")
+            if (current()) log("CARLIFE: 视频通道断开 - ${error.message}")
         } finally {
-            // 无论 EOF 还是 reset，都交给看门狗重连：这条 socket 已经不可用了。
-            // 但只有「仍是当前 socket」才允许判死——旧线程晚到的 finally 不能把新一轮
-            // 刚建好的通道一起判死（否则看门狗立刻关掉它，周期性黑屏）。
-            if (owner == null || sockets[CarLifeProtocol.PORT_VIDEO] === owner) {
-                videoDead = true
+            // 心跳写失败也会关闭 socket。先清掉旧 GOP，再让看门狗看见 8240 空缺。
+            try {
+                if (current()) {
+                    receivedVideoSize = null
+                    watch.readerEnded(encoderInitClock())
+                    onVideoReaderEnded()
+                }
+            } finally {
+                runCatching { owner.close() }
+                sockets.remove(CarLifeProtocol.PORT_VIDEO, owner)
             }
         }
     }
 
-    // ---- 视频通道看门狗 ----
-
-    /**
-     * 视频通道看门狗。
-     *
-     * 两条互斥的处理路径：
-     *  - **socket 真的死了**（被引擎 reset / 关掉）→ 重连 8240 并重走 98386+98311；
-     *  - **曾经出帧后暂时停摆** → 只重发初始化，不主动拆整轮会话。
-     *  - **从未出过帧** → 初始化仍无效且 CarPlay 已就绪时，按上层预算限次重建。
-     *
-     * 第二条是实测教训：早先「重发 2 次无效就换连接」，结果是 App 退后台再回来、
-     * 或引擎编码器暂时卡住时，控制握手被整条丢掉，画面从「卡一下」变成「黑屏 +
-     * 重新走一遍 15s 版本协商」。98311 的代价只有一次编码器重建，而 98386+98313
-     * 的握手是全局状态，能不碰就不碰。
-     */
-    private fun videoSupervisor() {
+    /** 已有画面的同一条读口暂停时只重发初始化，避免来电触发整轮握手。 */
+    private fun videoSupervisor(watch: CarLifeVideoWatchdog) {
         var reconnects = 0
         var reportAt = 0L
         while (running.get()) {
             Thread.sleep(1_000)
-            if (!running.get()) return
+            if (!running.get() || videoWatch !== watch) return
             val socket = sockets[CarLifeProtocol.PORT_VIDEO]
-            if (socket == null || socket.isClosed || videoDead) {
-                if (reopenVideo()) {
-                    reconnects++
-                    // 引擎冷启动期可能连续 reset：只在第 1 次和每 10 次打日志，避免刷屏。
-                    if (reconnects == 1 || reconnects % 10 == 0) {
-                        log("CARLIFE: 视频通道已重连（第 $reconnects 次）——重新下发编码初始化")
-                    }
-                    restartEncoding()
-                    // 连上又立刻被 reset 时放慢节奏，别把引擎打满。
-                    if (reconnects > 3) Thread.sleep(2_000)
-                }
-                continue
-            }
-            if (!versionMatched) continue
-            val now = android.os.SystemClock.uptimeMillis()
-            val idle = now - (if (lastFrameAt > 0) lastFrameAt else videoSessionStartedAt)
-            if (now - reportAt >= 5_000) {
-                val phase = videoReadPhase?.takeIf { it.owner === socket }
-                log("CARLIFE-DIAG: video frames=$videoFrameCount lastFrameAgeMs=$idle phase=${phase?.name ?: "not-current"} phaseAgeMs=${phase?.let { now - it.at } ?: -1}")
-                reportAt = now
-            }
-            if (requestZeroFrameRecovery(idle, lastFrameAt > 0, reinitCount)) {
-                log("CARLIFE: 握手后 ${idle / 1000}s 仍零真实帧，初始化重试 $reinitCount 次无效——限次重建 CarLife 会话（保持 CarPlay）")
+            val now = encoderInitClock()
+            val tick = watch.tick(now, connected = socket != null)
+            if (tick.action == Action.REBUILD) {
+                val reason = if (socket == null) "video-port-unavailable" else "video-no-configured-idr"
+                controlEndReason.compareAndSet(null, reason)
+                log("CARLIFE: ${tick.idleMs}ms 未收到含参数的 IDR，本地恢复 ${tick.retries} 次无效，限次重建 CarLife（保持 CarPlay）")
                 stop()
                 return
             }
-            // 重发次数越多间隔越长（10s → 20s → 30s … 封顶 60s）：引擎卡住时
-            // 高频重发只会自己也变成负担，而间隔内一旦来帧 reinitCount 会被清零。
-            val need = (NO_FRAME_REINIT_MS * (1 + reinitCount / 3)).coerceAtMost(MAX_REINIT_INTERVAL_MS)
-            if (idle < need || now - lastVideoRetryAt < need) continue
-            reinitCount = (reinitCount + 1).coerceAtMost(1_000)
-            log(
-                "CARLIFE: ${idle / 1000}s 无视频帧——第 $reinitCount 次重发 98311" +
-                    "（socket 存活，保持连接不重建）",
-            )
-            lastVideoRetryAt = now
-            resendEncInit()
-        }
-    }
-
-    /** 重连 8240。成功返回 true（已挂上新的读线程）。 */
-    private fun reopenVideo(): Boolean {
-        runCatching { sockets.remove(CarLifeProtocol.PORT_VIDEO)?.close() }
-        val socket = Socket()
-        return try {
-            socket.tcpNoDelay = true
-            socket.connect(
-                InetSocketAddress(host, CarLifeProtocol.PORT_VIDEO),
-                connectTimeoutMs,
-            )
-            if (!running.get()) {
-                runCatching { socket.close() }
-                return false
+            if (now - reportAt >= 5_000) {
+                val phase = videoReadPhase?.takeIf { it.owner === socket }
+                log("CARLIFE-DIAG: video packets=$videoFrameCount hasPicture=${tick.hasPicture} idleMs=${tick.idleMs} retries=${tick.retries} phase=${phase?.name ?: "not-current"} phaseAgeMs=${phase?.let { now - it.at } ?: -1}")
+                reportAt = now
             }
-            sockets[CarLifeProtocol.PORT_VIDEO] = socket
-            videoDead = false
-            lastVideoRetryAt = android.os.SystemClock.uptimeMillis()
-            reinitCount = 0
-            startReader("carlife-video") { videoReader(socket.getInputStream(), socket) }
-            true
-        } catch (error: Exception) {
-            runCatching { socket.close() }
-            false
+            if (tick.action == Action.REOPEN) {
+                val video = reopenChannel(CarLifeProtocol.PORT_VIDEO) ?: continue
+                startReader("carlife-video") { videoReader(video, watch) }
+                reconnects++
+                if (reconnects == 1 || reconnects % 10 == 0) {
+                    log("CARLIFE: 视频通道已重连（第 $reconnects 次）——重新下发编码初始化")
+                }
+                restartEncoding()
+                if (reconnects > 3) Thread.sleep(2_000)
+            } else if (tick.action == Action.REINIT) {
+                log("CARLIFE: ${tick.idleMs}ms 无有效画面，保持连接并重发 98311")
+                resendEncInit()
+            }
         }
     }
 
@@ -1248,7 +1107,7 @@ class CarLifeHuClient(
 
     /** Called on the owning CarLife scope, never on the AirPlay event reader. */
     internal fun requestSourceKeyFrame(isCurrent: () -> Boolean): Boolean {
-        // Share the HU's actual init history with startup, resolution and recovery paths.
+        // Share the HU's actual init history with startup and recovery paths.
         // A source IDR/retirement invalidates isCurrent and cancels this pending request.
         val deadline = encoderInitClock() + ENCODER_INIT_DEDUPE_MS
         var notedWait = false
@@ -1275,37 +1134,6 @@ class CarLifeHuClient(
             catch (_: InterruptedException) { Thread.currentThread().interrupt(); return false }
         }
         return false
-    }
-
-    /**
-     * 车机连上后更新**申请**分辨率，并重新下发 98311 让引擎按新车机画布编码。
-     *
-     * 时机：AirPlay SETUP 拿到车机真实分辨率（如奥迪 MIB3 的 1412×654）后调用。
-     * 引擎内部有白名单/默认档位决策，非标准分辨率可能仍降回 1280×720——这是引擎
-     * 侧限制，不是本侧能强制的；但申请车机真实值至少能让引擎「尝试」按车机匹配。
-     *
-     * **只改申请值，不改确认值**：视频声明（[negotiatedSize]）必须跟引擎真实编码走，
-     * 不能被尚未经引擎确认的车机画布值污染（见 [requestedWidth] 字段注释）。
-     *
-     * 幂等：宽高未变时跳过（避免车机 1s 轮询重复触发重发 98311 打断推流）。
-     */
-    @Synchronized
-    fun setRequestedResolution(width: Int, height: Int) {
-        val w = width.coerceAtLeast(320)
-        val h = height.coerceAtLeast(180)
-        if (w == requestedWidth && h == requestedHeight) return
-        log("CARLIFE: 车机分辨率申请更新 ${requestedWidth}x$requestedHeight → ${w}x$h")
-        requestedWidth = w
-        requestedHeight = h
-        if (!running.get()) return
-        if (shouldDeferHotResend(firstInitSent)) {
-            // 这条热更新原本在 300ms 内发送，可能绕过首轮特征发送与本地间隔。
-            // 所有模式都只改申请值，
-            // 由握手线程在配置发送及本地间隔后带着新值发首条 98311。
-            log("CARLIFE: 首条 98311 尚未发出——本次申请随它一起下发（不抢先定档）")
-            return
-        }
-        resendEncInit()
     }
 
     /** 0x68008 由 9340 的触摸线程和手势串行写出。返回值表示是否入队。 */
@@ -1346,7 +1174,10 @@ class CarLifeHuClient(
                     "VOICE_MIC=${CarLifeProtocol.USE_MOBILE_MIC} 手机麦克风）",
             )
         }
-        val sent = send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType))
+        val sent = send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType, bluetooth = huBluetooth))
+        if (!featureConfigSent) {
+            log("CARLIFE: HU_FEATURE_CONFIG btName=${huBluetooth?.name != null} btMac=${huBluetooth != null} sent=$sent")
+        }
         if (sent) featureConfigSent = true
         return sent
     }
@@ -1456,10 +1287,8 @@ class CarLifeHuClient(
             scheduleFirstEncoderInit()
             return false // force 也不能绕过首轮门禁；由唯一推进器续发。
         }
-        val width = requestedWidth
-        val height = requestedHeight
         val fps = videoFps
-        val sig = "${width}x${height}@$fps"
+        val sig = "${requestedWidth}x${requestedHeight}@$fps"
         val now = encoderInitClock()
         if (!force && sig == lastEncInitSig && now - lastEncInitAt < ENCODER_INIT_DEDUPE_MS) {
             runCatching { log("PATH-DIAG: encoderInit hu=${System.identityHashCode(this)} decision=DEDUPE force=$force previousAttemptAgeMs=${now - lastEncInitAt}") }
@@ -1467,7 +1296,7 @@ class CarLifeHuClient(
             return false
         }
         val previousAttemptAt = lastEncInitAt
-        val sent = send(CarLifeProtocol.HU_VIDEO_ENC_INIT, buildEncoderInfo(width, height, fps))
+        val sent = send(CarLifeProtocol.HU_VIDEO_ENC_INIT, buildEncoderInfo(fps))
         runCatching { log("PATH-DIAG: encoderInit hu=${System.identityHashCode(this)} decision=ATTEMPT force=$force previousAttemptAgeMs=${if (previousAttemptAt > 0) now - previousAttemptAt else null} durationMs=${encoderInitClock() - now} sent=$sent; not source-IDR confirmation") }
         if (sent) {
             lastEncInitSig = sig
@@ -1483,31 +1312,36 @@ class CarLifeHuClient(
      * 集中在一处，保证首次申请、重建、看门狗重发三条路径的字段完全一致——
      * 之前四处各自拼 `videoEncoderInfo(w,h,fps)`，新增字段时极易漏改其中一两条。
      */
-    private fun buildEncoderInfo(width: Int, height: Int, fps: Int): ByteArray =
+    private fun buildEncoderInfo(fps: Int): ByteArray =
         CarLifeProtocol.videoEncoderInfo(
-            width,
-            height,
+            requestedWidth,
+            requestedHeight,
             fps,
             needAdapterScreen = needAdapterScreen,
             saveArea = saveArea,
             drawUIOutsideSafeArea = drawUIOutsideSafeArea,
         )
 
-    /** AnnexB 首个 NAL：7=SPS / 5=IDR 视为关键帧。 */
-    private fun isKeyFrame(data: ByteArray): Boolean {
-        var index = 0
-        while (index + 4 < data.size) {
-            if (data[index] == 0.toByte() && data[index + 1] == 0.toByte() &&
-                data[index + 2] == 0.toByte() && data[index + 3] == 1.toByte()
-            ) {
-                val type = data[index + 4].toInt() and 0x1F
-                return type == 5 || type == 7
-            }
-            index++
+    enum class FrameKind {
+        IDR, DELTA, METADATA, NO_PICTURE, MISSING_REFERENCE;
+
+        internal val isPicture: Boolean get() = this == IDR || this == DELTA
+    }
+
+    internal fun updateSourceSize(payload: ByteArray, owner: Socket? = null) {
+        val sps = H264Sps.parseAnnexB(payload)?.takeIf { isPlausibleSize(it.first, it.second) } ?: return
+        if (owner != null && sockets[CarLifeProtocol.PORT_VIDEO] !== owner) return
+        receivedVideoSize = sps
+        if (sps.first != streamWidth || sps.second != streamHeight) {
+            val previous = "$streamWidth x $streamHeight"
+            streamWidth = sps.first
+            streamHeight = sps.second
+            log(
+                "CARLIFE: 码流真实分辨率 ${sps.first}x${sps.second}" +
+                    "（原 $previous，谈好档位 ${videoWidth}x$videoHeight）",
+            )
+            onStreamSize(sps.first, sps.second)
         }
-        // 没有起始码时按裸 NAL 处理
-        val type = data[0].toInt() and 0x1F
-        return type == 5 || type == 7
     }
 
     /** 尺寸合理性校验：拦掉解析出错产生的荒谬值（会让车机建错解码器，直接黑屏）。 */
@@ -1517,26 +1351,6 @@ class CarLifeHuClient(
         return ar in 0.3f..4.0f
     }
 
-    /** 帧内是否含 SPS（NAL type 7），命中才值得跑一次完整解析。 */
-    private fun isSpsCandidate(data: ByteArray): Boolean {
-        var index = 0
-        while (index + 4 < data.size) {
-            if (data[index] == 0.toByte() && data[index + 1] == 0.toByte()) {
-                if (data[index + 2] == 1.toByte()) {
-                    if ((data[index + 3].toInt() and 0x1F) == 7) return true
-                    index += 3
-                    continue
-                }
-                if (data[index + 2] == 0.toByte() && data[index + 3] == 1.toByte()) {
-                    if (index + 4 < data.size && (data[index + 4].toInt() and 0x1F) == 7) return true
-                    index += 4
-                    continue
-                }
-            }
-            index++
-        }
-        return false
-    }
 
     // ---- 音频接收 ----
 
@@ -1571,6 +1385,7 @@ class CarLifeHuClient(
                 }
                 val pcmPacket = if (isTts) type != CarLifeProtocol.TTS_PKG_INIT else type == CarLifeProtocol.MUSIC_PKG_NORMAL
                 val payload = payloads.read(data, length, borrowPcmInput && pcmPacket)
+                if (!running.get() || channel.generation != generation) return
                 val workStarted = System.nanoTime()
                 try {
                     if (isTts) {
@@ -1589,14 +1404,12 @@ class CarLifeHuClient(
                                 channel.rate = rate
                                 channel.channels = channelsOf(channelConfig)
                                 log("CARLIFE: TTS 音频格式宣告 ${channel.rate}Hz ${channel.channels}ch（导航播报通道）")
-                                onTtsFormat(channel.rate, channel.channels)
                             }
                         } else if (length > 0) {
                             if (channel.rate <= 0) {
                                 channel.rate = CarLifeProtocol.TTS_DEFAULT_RATE
                                 channel.channels = 1
                                 log("CARLIFE: TTS 未宣告格式——按 ${channel.rate}Hz 单声道处理（发送端会重采样）")
-                                onTtsFormat(channel.rate, channel.channels)
                             }
                             ttsPackets++
                             if (ttsPackets == 1L) {
@@ -1745,7 +1558,8 @@ class CarLifeHuClient(
         if (!channel.expectation.ready(now, SILENT_GRACE_MS)) return
         // 画面还在出帧 = 引擎活着，问题只在这条音频流上。视频也停了说明整条链路有事，
         // 那是会话冻结/断链恢复的活，这里跟着重连只会把水搅浑。
-        if (lastFrameAt == 0L || now - lastFrameAt > VIDEO_ALIVE_MS) return
+        val lastPictureAt = videoWatch?.lastPictureAt ?: return
+        if (lastPictureAt < 0 || now - lastPictureAt > VIDEO_ALIVE_MS) return
         // 「确实该有声音」：引擎刚发过 0x30002，或上层确认音乐会话正在播放。
         if (!expected) return
         if (now < channel.nextSilentAt) return
@@ -1811,22 +1625,33 @@ class CarLifeHuClient(
 
     /** 重连音频通道（9240 / 9241）。成功返回 true（已挂上新的读线程）。 */
     private fun reopenAudio(channel: AudioChannel): Boolean {
-        runCatching { sockets.remove(channel.port)?.close() }
-        val socket = Socket()
-        return try {
+        val socket = reopenChannel(channel.port) ?: return false
+        openAudio(channel, socket)
+        return true
+    }
+
+    /** 连接时不持锁。stop 可关闭正在拨号的 socket，并阻止它晚到后重新注册。 */
+    private fun reopenChannel(port: Int): Socket? {
+        val socket = synchronized(socketLock) {
+            if (!running.get()) return null
+            runCatching { sockets.remove(port)?.close() }
+            Socket().also { opening.add(it) }
+        }
+        val connected = try {
             socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(host, channel.port), connectTimeoutMs)
-            if (!running.get()) {
-                runCatching { socket.close() }
-                return false
-            }
-            sockets[channel.port] = socket
-            openAudio(channel, socket)
+            socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
             true
         } catch (error: Exception) {
-            runCatching { socket.close() }
             false
         }
+        synchronized(socketLock) {
+            if (opening.remove(socket) && connected && running.get()) {
+                sockets[port] = socket
+                return socket
+            }
+        }
+        runCatching { socket.close() }
+        return null
     }
 
     /** 解析 CarlifeMusicInit：field1 sampleRate / field2 channelConfig / field3 sampleFormat。 */
@@ -1967,11 +1792,13 @@ class CarLifeHuClient(
     }
 
     private fun closeAll() {
-        synchronized(touchConnectionLock) {
-        for ((_, socket) in sockets) runCatching { socket.close() }
-        sockets.clear()
-        cmdOut = null
-        touchOut = null
+        synchronized(socketLock) {
+            for (socket in opening) runCatching { socket.close() }
+            opening.clear()
+            for ((_, socket) in sockets) runCatching { socket.close() }
+            sockets.clear()
+            cmdOut = null
+            touchOut = null
         }
     }
 
@@ -1995,6 +1822,16 @@ class CarLifeHuClient(
             (data[offset + 3].toInt() and 0xFF)
 
     companion object {
+        /** 超时、网络不可达、取消和其他通道失败均不能触发补拉。 */
+        internal fun isConnectionRefused(error: Exception): Boolean {
+            if (error !is ConnectException) return false
+            val cause = error.cause
+            if (cause is android.system.ErrnoException) return cause.errno == android.system.OsConstants.ECONNREFUSED
+            val message = error.message ?: return false
+            return message.contains("ECONNREFUSED") || message.contains("connection refused", ignoreCase = true) ||
+                message.contains("拒绝连接") || message.contains("连接被拒绝") || message.contains("积极拒绝")
+        }
+
         /** 音频包上限：192kHz 立体声 16bit 一包 100ms ≈ 76KB，留足余量。 */
         private const val MAX_AUDIO_PACKET = 256 * 1024
 
@@ -2016,14 +1853,11 @@ class CarLifeHuClient(
 
         private const val DEFAULT_AUDIO_RATE = 48_000
 
-        /** 视频通道连上但多久不出帧就重发编码初始化。 */
-        private const val NO_FRAME_REINIT_MS = 10_000L
-
         /**
          * 98311 去重时间窗（毫秒）。
          *
          * 取 5s：要盖住握手期「SETUP 抢先发一条 + MD_INFO 延迟 2.4s 再发一条」这段
-         * 天然重复；同时必须小于 [NO_FRAME_REINIT_MS]（10s），否则无帧看门狗会被
+         * 天然重复；同时必须小于 [CarLifeVideoWatchdog] 的首次重试间隔（10s），否则无帧看门狗会被
          * 自己的去重拦住、引擎永远不重建编码器。
          */
         private const val ENCODER_INIT_DEDUPE_MS = 5_000L
@@ -2069,18 +1903,6 @@ class CarLifeHuClient(
             for (type in 1..8) if (type != start) out += type
             return out.toIntArray()
         }
-
-        /** 所有模式的热更新都让位于唯一首轮推进器。 */
-        internal fun shouldDeferHotResend(
-            firstInitSent: Boolean,
-        ): Boolean = !firstInitSent
-
-        /**
-         * 连续重发时的最大间隔（毫秒）。
-         *
-         * socket 存活时只重发 98311、次数不设上限——只有 socket 真的死了才走重连。
-         */
-        private const val MAX_REINIT_INTERVAL_MS = 60_000L
 
         /** 音频看门狗轮询间隔（毫秒）。 */
         private const val AUDIO_DOG_POLL_MS = 1_000L

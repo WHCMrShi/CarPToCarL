@@ -9,6 +9,17 @@ class MediaPlaybackProgressTest {
         durationMs = 180_000, anchoredAtMs = 1_000,
     )
 
+    @Test fun explicitStopKeepsTheSongAndDoesNotHideNavigation() {
+        val paused = song.copy(playing = false)
+        assertEquals(2, paused.toCarPlayNowPlaying(1000).status)
+        val stopped = paused.copy(stopped = true).toCarPlayNowPlaying(1000)
+        assertEquals(0, stopped.status)
+        assertEquals(song.title, stopped.title)
+        val navigation = NavigationState().display(1000).nowPlaying(music = stopped)
+        assertEquals("等待导航", navigation.title)
+        assertEquals(2, navigation.status)
+    }
+
     @Test fun stalePlayerSampleKeepsItsAnchorAcrossPollingAndSupportsSpeed() {
         for (second in 1..60) {
             assertEquals(10_000L + second * 1000, song.displayPositionAt(1_000L + second * 1000))

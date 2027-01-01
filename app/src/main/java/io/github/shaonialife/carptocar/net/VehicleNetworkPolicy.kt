@@ -1,9 +1,23 @@
 package io.github.shaonialife.carptocar.net
 
-/** Credentials identify a destination, not its current presence. Admission is not a lease on BT. */
+/** Before fresh hotspot credentials arrive, only an existing network may be adopted. */
 internal object VehicleNetworkPolicy {
-    fun present(target: String, acl: Boolean, readyPeer: String?, associated: Boolean): Boolean =
-        acl || associated || target.equals(readyPeer, ignoreCase = true)
+    fun awaitReuse(
+        valid: () -> Boolean,
+        associated: () -> Boolean,
+        invited: () -> Boolean,
+        adopt: () -> Boolean,
+        now: () -> Long,
+        sleep: (Long) -> Unit,
+    ): Boolean {
+        // The first passive probe can verify a redacted SSID via the network callback.
+        var first = true
+        return awaitPresence(valid, {
+            val probe = first || associated() || invited()
+            first = false
+            probe && valid() && adopt()
+        }, now, sleep)
+    }
 
     fun awaitPresence(
         valid: () -> Boolean,
@@ -45,10 +59,16 @@ internal class LiveWifiIdentity<N> {
     private var epoch = 0L
 
     @Synchronized fun restart(): Long { ssids.clear(); return ++epoch }
-    @Synchronized fun update(owner: Long, network: N, ssid: String?) {
-        if (owner != epoch) return
-        if (ssid.isNullOrEmpty() || ssid == "<unknown ssid>") ssids.remove(network) else ssids[network] = ssid
+    /** Only a newly visible association can wake a suspended retry. */
+    @Synchronized fun update(owner: Long, network: N, ssid: String?): Boolean {
+        if (owner != epoch) return false
+        if (ssid.isNullOrEmpty() || ssid == "<unknown ssid>") {
+            ssids.remove(network)
+            return false
+        }
+        return ssids.put(network, ssid) != ssid
     }
     @Synchronized fun lost(owner: Long, network: N) { if (owner == epoch) ssids.remove(network) }
+    @Synchronized fun observed(ssid: String): Boolean = ssid in ssids.values
     @Synchronized fun matches(ssid: String, live: Collection<N>): Boolean = live.any { ssids[it] == ssid }
 }

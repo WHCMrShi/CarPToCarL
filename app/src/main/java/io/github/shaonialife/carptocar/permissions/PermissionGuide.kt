@@ -1,11 +1,10 @@
 package io.github.shaonialife.carptocar.permissions
 
-import android.Manifest
+import android.Manifest.permission
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
@@ -13,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.media.MediaListenerService
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
 
@@ -25,7 +25,7 @@ internal class PermissionGuide(
     private val prefs by lazy { activity.getSharedPreferences("permission_guide", 0) }
     private var waiting = false
     private var dialog: androidx.appcompat.app.AlertDialog? = null
-    private var manual = false
+    private var approach = false
     private var completed = false
     val active: Boolean get() = !completed
 
@@ -41,13 +41,13 @@ internal class PermissionGuide(
 
     fun restore(state: Bundle?) {
         waiting = state?.getBoolean("guideWaiting") ?: false
-        manual = state?.getBoolean("guideManual") ?: false
-        completed = prefs.getInt("step", 0) >= PermissionGuidePlan.DONE && !waiting
+        approach = state?.getBoolean("guideManual") ?: false
+        completed = prefs.getInt("step", 0) == PermissionGuidePlan.DONE && !waiting
     }
 
     fun save(state: Bundle) {
         state.putBoolean("guideWaiting", waiting)
-        state.putBoolean("guideManual", manual)
+        state.putBoolean("guideManual", approach)
     }
 
     fun attempted(permission: String): Boolean = permission in attemptedPermissions()
@@ -58,11 +58,11 @@ internal class PermissionGuide(
 
     private fun attemptedPermissions(): Set<String> = prefs.getStringSet("attempted", emptySet())!!.toSet()
 
-    fun open() {
+    fun openForApproach() {
         if (waiting || dialog?.isShowing == true) return
-        manual = true
+        approach = true
         completed = false
-        prefs.edit().putInt("step", PermissionGuidePlan.INTRO).commit()
+        prefs.edit().putInt("step", PermissionGuidePlan.RUNTIME).commit()
         advance()
     }
 
@@ -70,14 +70,14 @@ internal class PermissionGuide(
         if (!active || waiting || dialog?.isShowing == true || activity.isFinishing || activity.isDestroyed) return
         if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
         when (val step = prefs.getInt("step", 0)) {
-            PermissionGuidePlan.DONE -> finish()
             PermissionGuidePlan.INTRO -> {
                 if (missingRuntime().isEmpty() && granted(PermissionGuidePlan.OVERLAY) &&
                     granted(PermissionGuidePlan.BATTERY) && granted(PermissionGuidePlan.MEDIA)) {
                     finish()
                     return
                 }
-                show("连接权限设置", "将集中申请附近设备、精确位置（核对车机热点，不读取坐标）和通知权限。系统可能分组确认。\n\n随后可选设置暗幕与后台打开界面、后台运行、音乐信息；每项均可跳过。已授权项自动跳过，拒绝后不再自动申请。",
+                show("连接权限", activity.getString(R.string.widget_permissions_hint) + "。位置仅用于识别车机热点，不读取坐标。\n" +
+                    "通知和电话权限可选。电话用于显示信号和控制通话，不读取通讯录或通话记录。",
                     "开始设置", { moveNext(step); advance() }, { finish() })
             }
             PermissionGuidePlan.RUNTIME -> {
@@ -88,22 +88,39 @@ internal class PermissionGuide(
                     markAttempted(request)
                     waiting = true
                     runtime.launch(request.toTypedArray())
-                } else if (manual && missing.isNotEmpty()) {
-                    launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
                 } else advance()
             }
-            else -> {
+            PermissionGuidePlan.APP_START -> {
+                // 厂商开关不能用 canDrawOverlays 判断。与之前拒绝的权限共用一次应用详情跳转。
+                val missing = missingRuntime()
+                val labels = buildList {
+                    if (permission.BLUETOOTH_CONNECT in missing || permission.NEARBY_WIFI_DEVICES in missing) add("附近设备")
+                    if (permission.ACCESS_FINE_LOCATION in missing) add("精确位置")
+                    if (permission.POST_NOTIFICATIONS in missing) add("通知")
+                }
+                val reminder = if (labels.isEmpty()) "" else "请允许${labels.joinToString("、")}。\n"
+                val switches = if (java.util.Locale.getDefault().language == "en") {
+                    "Auto launch、Display pop-ups while in background"
+                } else "自启动、后台弹出界面"
+                show("自动启动设置", "${reminder}如有以下选项，请开启\n$switches", activity.getString(R.string.open_settings), {
+                    moveNext(step)
+                    launchSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()),
+                        Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS))
+                }, { finish() })
+            }
+            PermissionGuidePlan.OVERLAY, PermissionGuidePlan.BATTERY, PermissionGuidePlan.MEDIA -> {
                 if (granted(step)) {
                     moveNext(step)
                     advance()
                     return
                 }
                 val (title, text) = when (step) {
-                    PermissionGuidePlan.OVERLAY -> "暗幕与后台打开界面（可选）" to "允许「显示在其他应用上层」可使用暗幕，并在靠近车机时从后台打开界面。跳过后仍可手动连接。"
-                    PermissionGuidePlan.BATTERY -> "后台运行（可选）" to "允许忽略电池优化，以减少靠近车机自动启动被系统限制的情况。厂商的后台管理可能还需单独设置。"
-                    else -> "音乐信息（可选）" to "开启「通知使用权」可读取当前音乐的歌名、播放状态及媒体会话。跳过不影响基础连接。"
+                    PermissionGuidePlan.OVERLAY -> "悬浮窗（可选）" to "允许显示在其他应用上层，用于暗幕和后台打开车联。"
+                    PermissionGuidePlan.BATTERY -> "后台运行（可选）" to "忽略电池优化，便于自动连接。"
+                    else -> "通知使用权（可选）" to
+                        "读取歌名和播放状态。另有电话权限时，可显示来电姓名和号码，用方向盘接听、拒接或挂断。"
                 }
-                show(title, text, "去授权", {
+                show(title, text, activity.getString(R.string.open_settings), {
                     moveNext(step)
                     val intent = when (step) {
                         PermissionGuidePlan.OVERLAY -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri())
@@ -118,6 +135,7 @@ internal class PermissionGuide(
                     })
                 }, { moveNext(step); advance() })
             }
+            else -> finish() // 包括旧版尚未完成的独立电话步骤。
         }
     }
 
@@ -137,7 +155,7 @@ internal class PermissionGuide(
 
     private fun packageUri() = Uri.parse("package:${activity.packageName}")
     private fun moveNext(step: Int) {
-        prefs.edit().putInt("step", PermissionGuidePlan.next(step)).commit()
+        prefs.edit().putInt("step", PermissionGuidePlan.next(step, approach)).commit()
     }
 
     private fun finish() {
@@ -155,18 +173,9 @@ internal class PermissionGuide(
         else -> false
     }
 
-    private fun missingRuntime(): List<String> = buildList {
-        add(Manifest.permission.BLUETOOTH_CONNECT)
-        add(Manifest.permission.BLUETOOTH_SCAN)
-        if (Build.VERSION.SDK_INT >= 33) {
-            add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-    }.filter { ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED }
+    private fun missingRuntime() = PermissionGuidePlan.missingRuntime(approach) {
+        ContextCompat.checkSelfPermission(activity, it) == PackageManager.PERMISSION_GRANTED
+    }
 
     private fun show(title: String, message: String, action: String, accept: () -> Unit, skip: () -> Unit) {
         fun later(block: () -> Unit) {

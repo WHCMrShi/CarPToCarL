@@ -11,7 +11,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import io.github.shaonialife.carptocar.launcher.settings.AppOrientationCompat
-import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
+import io.github.shaonialife.carptocar.Q4HeadUnit
 import io.github.shaonialife.carptocar.media.NotificationAccess
 import io.github.shaonialife.carptocar.render.CARD_MARGIN_PX
 import io.github.shaonialife.carptocar.render.DASH_GAP_PX
@@ -221,11 +221,6 @@ object VirtualLauncher {
     fun setTileSlide(fraction: Float) {
         tileSlideFraction = fraction
         composer?.tileSlideFraction = fraction
-    }
-
-    /** 「显示」设置实时切换目标帧率（合成器未创建时静默——attach 时会从偏好读取）。 */
-    fun setStreamFps(fps: Int) {
-        composer?.targetFps = fps
     }
 
     /** 地图屏 tile 尺寸（分屏形态的实际显示尺寸；与 DualDisplayComposer 的 SPLIT 绘制矩形一致）。 */
@@ -509,9 +504,7 @@ object VirtualLauncher {
         log("LAUNCHER: 虚拟屏模式=${if (useTrusted) "受信屏(shell)" else "应用屏(回退)"}")
 
         val composer = DualDisplayComposer(encoderSurface, totalWidth, totalHeight, dockAtBottom)
-        // 建屏时按默认 60：车机 maxFPS 要到 AirPlay SETUP 之后才知道，
-        // 那一刻 SessionController 会调 setStreamFps() 改成跟随值。
-        composer.targetFps = DisplayPrefs.FPS
+        composer.targetFps = Q4HeadUnit.MAX_FPS
         this.composer = composer
         val displaysCreated = arrayOf(false)
         composer.onSurfacesReady = { dockSurface, appSurface, appHiSurface, mapSurface ->

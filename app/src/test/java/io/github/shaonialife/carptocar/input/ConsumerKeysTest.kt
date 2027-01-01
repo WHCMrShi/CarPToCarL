@@ -61,6 +61,14 @@ class ConsumerKeysTest {
     }
 
     @Test
+    fun q4IndexSevenIsRandomPlayAndDoesNotStopPlayback() {
+        val usage = ConsumerKeys.parseDescriptor(audiDescriptor)!!.usageFor(7)!!
+        assertEquals(0xB9, usage)
+        assertEquals("随机播放", ConsumerKeys.nameOf(usage))
+        assertEquals(0, ConsumerKeys.keyCodeFor(usage))
+    }
+
+    @Test
     fun nonConsumerDevicesAreNotMediaKeys() {
         // 判定以描述符为准，不靠报文长度（DiPlay 的 knob=4B、telephony=1B 会与媒体键重叠）：
         // telephony 描述符（Telephony 页 0x0B）不能被当成媒体键——其 usage 0xB3 若误判
@@ -96,7 +104,8 @@ class ConsumerKeysTest {
         assertEquals(KeyEvent.KEYCODE_MEDIA_REWIND, ConsumerKeys.keyCodeFor(0xB4))
         assertEquals(KeyEvent.KEYCODE_MEDIA_NEXT, ConsumerKeys.keyCodeFor(0xB5))
         assertEquals(KeyEvent.KEYCODE_MEDIA_PREVIOUS, ConsumerKeys.keyCodeFor(0xB6))
-        assertEquals(KeyEvent.KEYCODE_MEDIA_STOP, ConsumerKeys.keyCodeFor(0xB9))
+        assertEquals(KeyEvent.KEYCODE_MEDIA_STOP, ConsumerKeys.keyCodeFor(0xB7))
+        assertEquals("停止", ConsumerKeys.nameOf(0xB7))
         // Repeat 无对应 Android 键 → 0（调用方忽略）
         assertEquals(0, ConsumerKeys.keyCodeFor(0xBC))
     }

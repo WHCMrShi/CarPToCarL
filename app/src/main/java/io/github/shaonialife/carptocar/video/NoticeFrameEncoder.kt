@@ -12,8 +12,7 @@ import android.view.Surface
 import java.io.ByteArrayOutputStream
 
 /**
- * 把一段文字渲染成单帧 H.264（AnnexB，SPS/PPS + 一个 IDR），用于在
- * 「CarLife 没劫持到画面」时把提示文字推到车机屏幕上，代替黑屏。
+ * 把故障提示渲染成单帧 H.264（AnnexB，SPS/PPS + 一个 IDR）。
  *
  * 实现：MediaCodec Surface 编码器，画一帧黑底白字，EOS 后取出 codec-config（avcC，
  * 内含 SPS/PPS）与 IDR 帧。MediaCodec 的 H.264 输出是「长度前缀」格式（每个 NAL 前

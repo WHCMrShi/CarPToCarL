@@ -9,12 +9,12 @@ import org.junit.Test
  * 触摸报文格式判定（按设备 HID 描述符，不按车机型号/uuid 写死）。
  *
  * 两类设备实测：
- *  - 奥迪 MIB3 eso_touchScreen：单指 5 字节 [tip][X u16LE][Y u16LE]，描述符 62B
+ *  - 奥迪 MIB3 eso_touchScreen：单指 5 字节 [Touch][X u16LE][Y u16LE]，描述符 62B
  *  - DiPlay 测试台 Touchscreen：双槽 12 字节，描述符含两个 Finger Collection
  */
-class TouchReportsTest {
+internal object TouchDescriptors {
     /** 奥迪触摸屏描述符（Digitizer 页，单指，X/Y 16bit）。 */
-    private val audiTouchDescriptor =
+    val audi =
         byteArrayOf(
             0x05,
             0x0d,
@@ -81,7 +81,7 @@ class TouchReportsTest {
         )
 
     /** DiPlay 双指描述符（两个 Finger Collection）。 */
-    private val diplayTouchDescriptor =
+    val diplay =
         byteArrayOf(
             0x05,
             0x0d,
@@ -194,12 +194,14 @@ class TouchReportsTest {
             0xc0.toByte(),
             0xc0.toByte(),
         )
+}
 
+class TouchReportsTest {
     @Test
     fun audiSingleTouchDescriptorDetected() {
         assertEquals(
             TouchReports.Format.SINGLE_ABSOLUTE,
-            TouchReports.formatFromDescriptor(audiTouchDescriptor),
+            TouchReports.formatFromDescriptor(TouchDescriptors.audi),
         )
     }
 
@@ -207,7 +209,7 @@ class TouchReportsTest {
     fun diplayMultitouchDescriptorDetected() {
         assertEquals(
             TouchReports.Format.MULTI_SLOT,
-            TouchReports.formatFromDescriptor(diplayTouchDescriptor),
+            TouchReports.formatFromDescriptor(TouchDescriptors.diplay),
         )
     }
 
@@ -240,58 +242,53 @@ class TouchReportsTest {
                 0xc0.toByte(),
             )
         assertNull(TouchReports.formatFromDescriptor(consumer))
+        // 数字化仪上的其他应用（如触控板）也可能声明 16 位 X/Y。
+        val touchPad = TouchDescriptors.audi.copyOf().also { it[3] = 5 }
+        assertNull(TouchReports.formatFromDescriptor(touchPad))
     }
 
     @Test
-    fun audiSingleTouchReportParses() {
-        // [tip=1][X=0x0200 LE][Y=0x0100 LE]
-        val report = byteArrayOf(0x01, 0x00, 0x02, 0x00, 0x01)
-        val contacts =
-            TouchReports.parse(
-                report,
-                TouchReports.formatFromDescriptor(audiTouchDescriptor),
-            )!!
-        assertEquals(1, contacts.size)
-        assertTrue(contacts[0].down)
-        assertEquals(0x0200, contacts[0].xPixels)
-        assertEquals(0x0100, contacts[0].yPixels)
+    fun xAndYMayShareAnInputItem() {
+        val descriptor = TouchDescriptors.audi.copyOf(36) +
+            byteArrayOf(9, 0x31, 0x75, 16, 0x95.toByte(), 2, 0x81.toByte(), 2, 0xC0.toByte(), 0xC0.toByte())
+        assertEquals(TouchReports.Format.SINGLE_ABSOLUTE, TouchReports.formatFromDescriptor(descriptor))
+    }
+
+    @Test
+    fun coordinateMaximumDoesNotCountAsAnotherFinger() {
+        val descriptor = TouchDescriptors.audi.copyOf()
+        descriptor[39] = 0x09
+        descriptor[40] = 0x22
+        assertEquals(TouchReports.Format.SINGLE_ABSOLUTE, TouchReports.formatFromDescriptor(descriptor))
+    }
+
+    @Test
+    fun audiSingleTouchReportsKeepPressMoveAndSamePositionRelease() {
+        val profile = HidReportProfiles().get("touch", TouchDescriptors.audi)
+        val contacts = mutableListOf<TouchReports.Contact>()
+        val sink = TouchReports.ContactSink { slot, x, y, down -> contacts.add(TouchReports.Contact(slot, x, y, down)) }
+        assertTrue(profile.dispatchTouch(byteArrayOf(1, 0, 2, 0, 1), sink))
+        assertTrue(profile.dispatchTouch(byteArrayOf(1, 0x83.toByte(), 5, 0x8D.toByte(), 2), sink))
+        assertTrue(profile.dispatchTouch(byteArrayOf(0, 0x83.toByte(), 5, 0x8D.toByte(), 2), sink))
+        assertEquals(
+            listOf(
+                TouchReports.Contact(0, 512, 256, true),
+                TouchReports.Contact(0, 1411, 653, true),
+                TouchReports.Contact(0, 1411, 653, false),
+            ),
+            contacts,
+        )
     }
 
     @Test
     fun diplayMultiSlotReportParses() {
-        // 槽0 按下 (100,200)、槽1 抬起 (0,0)
-        val report =
-            byteArrayOf(
-                0x00,
-                0x01,
-                100.toByte(),
-                0,
-                200.toByte(),
-                0,
-                0x01,
-                0x00,
-                0,
-                0,
-                0,
-                0,
-            )
-        val contacts =
-            TouchReports.parse(
-                report,
-                TouchReports.formatFromDescriptor(diplayTouchDescriptor),
-            )!!
-        assertEquals(2, contacts.size)
-        assertTrue(contacts[0].down)
-        assertEquals(100, contacts[0].xPixels)
-        assertEquals(200, contacts[0].yPixels)
-        assertEquals(false, contacts[1].down)
-    }
-
-    @Test
-    fun lengthFallbackWhenDescriptorMissing() {
-        // 描述符不可得：5B → 单指；12B → 多槽；其它 → 不解析
-        assertEquals(1, TouchReports.parse(byteArrayOf(0x01, 0x00, 0x02, 0x00, 0x01), null)!!.size)
-        assertEquals(2, TouchReports.parse(ByteArray(12), null)!!.size)
-        assertNull(TouchReports.parse(byteArrayOf(0x00, 0x00, 0x00, 0x00), null))
+        val profile = HidReportProfiles().get("touch", TouchDescriptors.diplay)
+        val report = byteArrayOf(0, 1, 100, 0, 200.toByte(), 0, 1, 0, 0, 0, 0, 0)
+        val contacts = mutableListOf<TouchReports.Contact>()
+        assertTrue(profile.dispatchTouch(report) { slot, x, y, down -> contacts.add(TouchReports.Contact(slot, x, y, down)) })
+        assertEquals(
+            listOf(TouchReports.Contact(0, 100, 200, true), TouchReports.Contact(1, 0, 0, false)),
+            contacts,
+        )
     }
 }

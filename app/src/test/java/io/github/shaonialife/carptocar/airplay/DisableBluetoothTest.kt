@@ -1,343 +1,248 @@
 package io.github.shaonialife.carptocar.airplay
 
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
-import io.github.shaonialife.carptocar.bt.BtLinkOwnership
-import io.github.shaonialife.carptocar.bt.BtLinkRecovery
-import io.github.shaonialife.carptocar.util.ConnectionResources
 import io.github.shaonialife.carptocar.util.DeviceIdentity
+import java.net.InetAddress
 import java.net.ServerSocket
-import java.net.Socket
 import java.net.SocketTimeoutException
-import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import org.junit.Assert.*
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DisableBluetoothTest {
+    private data class Request(val head: String, val body: Map<*, *>) {
+        val cseq = head.substringAfter("CSeq: ").substringBefore("\r").toInt()
+    }
+
     private class Fixture : AutoCloseable {
-        val server = ServerSocket(0)
-        val logs = Collections.synchronizedList(mutableListOf<String>())
-        val responseLogged = CountDownLatch(1)
-        val requestLogged = CountDownLatch(1)
-        val requestQueued = CountDownLatch(1)
-        val gateChanged = CountDownLatch(1)
-        val requestFailed = CountDownLatch(1)
+        private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        private val calls = Executors.newSingleThreadExecutor()
+        val response = CountDownLatch(1)
+        val failed = CountDownLatch(1)
         val client = AirPlayClient(
             Iap2SenderSession.CarPlayEndpoint("test", "", 0, 0, server.localPort, null, null, null, listOf("127.0.0.1")),
-            { logs += it
-                if (it.startsWith("BT-DISABLE: response")) responseLogged.countDown()
-                if (it.startsWith("BT-DISABLE: request generation")) requestLogged.countDown()
-                if (it.startsWith("BT-DISABLE: queued")) requestQueued.countDown()
-                if (it.contains("readiness-changed-before-write")) gateChanged.countDown()
-                if (it.startsWith("BT-DISABLE: request failed")) requestFailed.countDown()
+            {
+                if (it.startsWith("BT-DISABLE: response")) response.countDown()
+                if (it.startsWith("BT-DISABLE: request failed")) failed.countDown()
             },
             requestClock = { System.nanoTime() / 1_000_000 },
         )
-        @Volatile var sourceLive = true
-        @Volatile var sourceIdentity = Any()
-        @Volatile var workCurrent = true
+        private val peer = run {
+            check(client.reconnect(2_000))
+            server.accept().apply { soTimeout = 3_000 }
+        }
+        private val input = peer.getInputStream().buffered()
+        val registrations = AtomicInteger()
+        @Volatile var source: Any? = Any()
         @Volatile var controlReady = true
-        var handoffRegistrations = 0
-        fun arm(record: Boolean = true, ready: Boolean = true) {
-            client.disableBluetoothAfterActivation(
-                record,
-                source = {
-                    val identity = sourceIdentity
-                    if (!sourceLive) null else ({ sourceLive && sourceIdentity === identity })
-                },
-                workCurrent = { workCurrent },
-                beforeSend = { handoffRegistrations++ },
-                iap2Ready = { ready && controlReady },
-            )
-        }
-        fun awaitWorker(session: AirPlayClient.BluetoothDisableSession) {
-            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            while (session.queued.get() && System.nanoTime() < end) Thread.sleep(5)
-            assertFalse("handoff worker must finish", session.queued.get())
-        }
-        var peer = connect()
-        fun connect(): Socket {
-            val method = AirPlayClient::class.java.getDeclaredMethod("ensureConnected", Int::class.javaPrimitiveType)
-            method.isAccessible = true
-            assertEquals(true, method.invoke(client, 2000))
-            return server.accept().apply { soTimeout = 2000 }
-        }
-        fun field(name: String): Any? = AirPlayClient::class.java.getDeclaredField(name).apply { isAccessible = true }.get(client)
-        fun session(id: String = "AA:BB:CC:11:22:33", advertised: Boolean = true): AirPlayClient.BluetoothDisableSession {
-            val session = AirPlayClient.BluetoothDisableSession(
-                id, advertised, field("lifecycleGeneration") as Long, field("resources") as ConnectionResources,
-            )
-            AirPlayClient::class.java.getDeclaredField("bluetoothDisableSession").apply { isAccessible = true }.set(client, session)
-            return session
-        }
-        fun request(): Pair<String, Map<*, *>> {
-            val input = peer.getInputStream()
+        @Volatile var current = true
+
+        fun read(): Request {
             val head = StringBuilder()
             while (!head.endsWith("\r\n\r\n")) {
                 val byte = input.read()
-                check(byte >= 0) { "unexpected EOF" }
+                check(byte >= 0)
                 head.append(byte.toChar())
             }
-            val length = Regex("Content-Length: (\\d+)").find(head)!!.groupValues[1].toInt()
-            return head.toString() to (if (length == 0) emptyMap<Any, Any>() else BinaryPlist.parse(input.readNBytes(length)) as Map<*, *>)
+            val length = head.toString().substringAfter("Content-Length: ").substringBefore("\r").toInt()
+            val body = if (length == 0) emptyMap<String, Any>() else BinaryPlist.parse(input.readNBytes(length)) as Map<*, *>
+            return Request(head.toString(), body)
         }
-        fun respondRaw(head: String, status: String = "200 OK") {
-            val cseq = Regex("CSeq: (\\d+)").find(head)!!.groupValues[1]
-            peer.getOutputStream().write("RTSP/1.0 $status\r\nCSeq: $cseq\r\nContent-Length: 0\r\n\r\n".toByteArray())
+
+        fun reply(request: Request, status: String = "200 OK", body: ByteArray = byteArrayOf()) {
+            val head = "RTSP/1.0 $status\r\nCSeq: ${request.cseq}\r\nContent-Length: ${body.size}\r\n\r\n"
+            peer.getOutputStream().write(head.toByteArray() + body)
         }
-        fun respond(head: String, status: String = "200 OK") {
-            respondRaw(head, status)
-            assertTrue(responseLogged.await(3, TimeUnit.SECONDS))
+
+        fun setup(
+            phone: String = "AA:BB:CC:11:22:33",
+            receiverIds: List<String>? = listOf("10:20:30:40:50:60"),
+        ): AirPlayClient.SetupInfo {
+            val result = calls.submit<AirPlayClient.SetupInfo?> { client.runSetup { phone } }
+            val setup = read()
+            assertTrue(setup.head.startsWith("SETUP /setup "))
+            assertEquals(phone, setup.body["deviceID"])
+            reply(setup, body = BinaryPlist.encode(mapOf("eventPort" to 7001L)))
+            val info = read()
+            assertTrue(info.head.startsWith("GET /info "))
+            val fields = if (receiverIds == null) emptyMap() else mapOf("bluetoothIDs" to receiverIds)
+            reply(info, body = BinaryPlist.encode(fields))
+            return checkNotNull(result.get(3, TimeUnit.SECONDS))
         }
-        fun assertNoRequest() {
+
+        fun arm(setup: AirPlayClient.SetupInfo, record: Boolean = true) {
+            client.disableBluetoothAfterActivation(
+                setup, record,
+                source = { source?.let { captured -> { source === captured } } },
+                workCurrent = { current },
+                beforeSend = { registrations.incrementAndGet() },
+                enabled = true,
+                iap2Ready = { controlReady },
+            )
+        }
+
+        fun assertSilent() {
             peer.soTimeout = 150
-            assertThrows(SocketTimeoutException::class.java) { peer.getInputStream().read() }
-            peer.soTimeout = 2000
+            assertThrows(SocketTimeoutException::class.java) { input.read() }
+            peer.soTimeout = 3_000
         }
-        override fun close() { client.dispose(); peer.close(); server.close() }
-    }
 
-    @Test fun sendsLocalSetupIdentityOnControlChannelOnlyOnce() = Fixture().use { f ->
-        val session = f.session()
-        f.arm(true, true)
-        val (head, command) = f.request()
-        assertFalse(f.client.bluetoothDisableAccepted)
-        assertTrue(head.startsWith("POST /command RTSP/1.0\r\n"))
-        assertTrue(head.contains("Content-Type: application/x-apple-binary-plist"))
-        assertEquals(setOf("type", "params"), command.keys)
-        assertEquals("disableBluetooth", command["type"])
-        // DiPlay handleCommand reads only body["params"]; TROOPERS24 slide 32
-        // independently shows the phone sending deviceID inside that dictionary.
-        val params = command["params"] as? Map<*, *>
-        assertNotNull("receiver must be able to read command parameters", params)
-        assertEquals(mapOf("deviceID" to session.deviceId), params)
-        f.respond(head)
-        assertTrue(f.client.bluetoothDisableAccepted)
-        repeat(3) { f.arm(true, true) }
-        f.assertNoRequest()
-        assertTrue(f.logs.any { it.contains("accepted=true") && it.contains("disconnection unconfirmed") })
-    }
-
-    @Test fun rejectedResponseIsNotSuccessAndDoesNotRetry() = Fixture().use { f ->
-        f.session()
-        f.arm(true, true)
-        val (head, _) = f.request()
-        f.respond(head, "422 Unprocessable Entity")
-        assertFalse(f.client.bluetoothDisableAccepted)
-        f.arm(true, true)
-        f.assertNoRequest()
-        assertTrue(f.logs.any { it.contains("accepted=false") })
-        assertTrue(f.logs.any { it.contains("422 Unprocessable Entity") && it.contains("disconnection unconfirmed") })
-    }
-
-    @Test fun readinessRequiresBothActivationAndWifiIap2() = Fixture().use { f ->
-        val session = f.session()
-        f.arm(false, true)
-        f.arm(true, false)
-        assertFalse(f.client.bluetoothDisableAccepted)
-        assertFalse(session.attempted.get())
-        f.assertNoRequest()
-        f.arm(true, true)
-        f.respond(f.request().first)
-    }
-
-    @Test fun carPlayFirstKeepsBluetoothUntilLateSourceOnExistingFeedbackLoop() = Fixture().use { f ->
-        val session = f.session()
-        f.sourceLive = false
-        f.arm()
-        f.assertNoRequest()
-        assertFalse(session.attempted.get())
-        assertEquals(0, f.handoffRegistrations)
-        // Real heartbeat drives the late-source check; no second activation call.
-        f.client.startFeedbackLoop()
-        val initial = f.request()
-        assertTrue(initial.first.startsWith("POST /feedback "))
-        f.respondRaw(initial.first)
-        f.sourceLive = true
-        val paths = mutableListOf<String>()
-        repeat(2) {
-            val (head, _) = f.request()
-            paths += head.lineSequence().first()
-            f.respondRaw(head)
+        fun untilCommand(): Request {
+            repeat(10) {
+                val next = read()
+                if (next.head.startsWith("POST /command ")) return next
+                assertTrue(next.head.startsWith("POST /feedback "))
+                reply(next)
+            }
+            error("No disableBluetooth on control connection")
         }
-        assertTrue(paths.any { it.startsWith("POST /command ") })
-        assertTrue(paths.any { it.startsWith("POST /feedback ") })
-        assertTrue(f.responseLogged.await(3, TimeUnit.SECONDS))
-        assertTrue(f.client.bluetoothDisableAccepted)
-        assertEquals(1, f.handoffRegistrations)
-    }
 
-    @Test fun carLifeFirstWaitsForLateControlWithoutRearming() = Fixture().use { f ->
-        val session = f.session()
-        f.controlReady = false
-        f.arm()
-        f.assertNoRequest()
-        assertFalse(session.attempted.get())
-        f.controlReady = true
-        f.client.evaluateBluetoothDisable()
-        f.respond(f.request().first)
-        repeat(10) { f.client.evaluateBluetoothDisable() }
-        f.assertNoRequest()
-        assertEquals(1, f.handoffRegistrations)
-    }
-
-    @Test fun queuedSourceReplacementCannotUseOldLeaseOrSpendAttempt() = Fixture().use { f ->
-        val session = f.session()
-        synchronized(f.field("rtspWriteLock")!!) {
-            f.arm()
-            assertTrue(f.requestQueued.await(3, TimeUnit.SECONDS))
-            f.sourceIdentity = Any()
-            f.sourceLive = false
+        override fun close() {
+            client.dispose()
+            calls.shutdownNow()
+            peer.close()
+            server.close()
         }
-        assertTrue(f.gateChanged.await(3, TimeUnit.SECONDS))
-        f.awaitWorker(session)
-        f.assertNoRequest()
-        assertFalse(session.attempted.get())
-        assertEquals(0, f.handoffRegistrations)
-        f.sourceLive = true
-        f.client.evaluateBluetoothDisable()
-        f.respond(f.request().first)
-        assertEquals(1, f.handoffRegistrations)
     }
 
-    @Test fun cancellationWhileQueuedCannotSendOrRegisterHandoff() = Fixture().use { f ->
-        val session = f.session()
-        synchronized(f.field("rtspWriteLock")!!) {
-            f.arm()
-            assertTrue(f.requestQueued.await(3, TimeUnit.SECONDS))
-            f.workCurrent = false
+    @Test fun defaultKeepsFeedbackWithoutBluetoothHandoffForBothStartupOrders() {
+        for (carPlayFirst in listOf(false, true)) Fixture().use { f ->
+            val setup = f.setup()
+            if (carPlayFirst) f.source = null
+            f.client.disableBluetoothAfterActivation(
+                setup, recordSucceeded = true,
+                source = { f.source?.let { captured -> { f.source === captured } } },
+                workCurrent = { true },
+                beforeSend = { f.registrations.incrementAndGet() },
+                iap2Ready = { true },
+            )
+            f.assertSilent()
+            f.client.startFeedbackLoop(100)
+            repeat(4) { index ->
+                val request = f.read()
+                assertTrue(request.head.startsWith("POST /feedback "))
+                f.reply(request)
+                if (index == 0 && carPlayFirst) f.source = Any()
+            }
+            assertEquals(0, f.registrations.get())
+            assertFalse(f.client.bluetoothDisableAccepted(setup))
         }
-        f.awaitWorker(session)
-        f.assertNoRequest()
-        assertFalse(session.attempted.get())
-        assertEquals(0, f.handoffRegistrations)
     }
 
-    @Test fun controlLossWhileQueuedDefersUntilReadyAgain() = Fixture().use { f ->
-        val session = f.session()
-        synchronized(f.field("rtspWriteLock")!!) {
-            f.arm()
-            assertTrue(f.requestQueued.await(3, TimeUnit.SECONDS))
-            f.controlReady = false
-        }
-        f.awaitWorker(session)
-        f.assertNoRequest()
-        assertFalse(session.attempted.get())
-        assertEquals(0, f.handoffRegistrations)
-        f.controlReady = true
-        f.client.evaluateBluetoothDisable()
-        f.respond(f.request().first)
-        assertEquals(1, f.handoffRegistrations)
-    }
-
-    @Test fun replacedSetupOnSameSocketRejectsQueuedOldWork() = Fixture().use { f ->
-        val old = f.session()
-        synchronized(f.field("rtspWriteLock")!!) {
-            f.arm()
-            assertTrue(f.requestQueued.await(3, TimeUnit.SECONDS))
-            f.session()
-        }
-        f.awaitWorker(old)
-        f.assertNoRequest()
-        assertFalse(old.attempted.get())
-        f.arm()
-        f.respond(f.request().first)
-        assertEquals(1, f.handoffRegistrations)
-    }
-
-    @Test fun missingCapabilityOrPlaceholderAddressCannotSend() = Fixture().use { f ->
-        for ((id, advertised) in listOf("AA:BB:CC:11:22:33" to false, DeviceIdentity.PLACEHOLDER_MAC to true, "unknown" to true)) {
-            val session = f.session(id, advertised)
-            f.arm(true, true)
-            assertFalse(session.attempted.get())
-        }
-        f.assertNoRequest()
-    }
-
-    @Test fun retiredSessionCannotSendOnReplacementButNewSessionCan() = Fixture().use { f ->
-        val old = f.session()
+    @Test fun sendsOnlyThePhoneSetupIdOnceAndExpiresAcceptanceOnClose() = Fixture().use { f ->
+        val phone = "aa:bb:cc:11:22:33"
+        val setup = f.setup(phone)
+        f.arm(setup)
+        val request = f.read()
+        assertTrue(request.head.startsWith("POST /command RTSP/1.0\r\n"))
+        assertTrue(request.head.contains("Content-Type: application/x-apple-binary-plist"))
+        assertEquals(mapOf("type" to "disableBluetooth", "params" to mapOf("deviceID" to phone)), request.body)
+        assertFalse(f.client.bluetoothDisableAccepted(setup))
+        f.reply(request)
+        assertTrue(f.response.await(3, TimeUnit.SECONDS))
+        assertTrue(f.client.bluetoothDisableAccepted(setup))
+        repeat(3) { f.arm(setup) }
+        f.assertSilent()
+        assertEquals(1, f.registrations.get())
         f.client.close()
-        f.peer.close()
-        f.peer = f.connect()
-        f.arm(true, true)
-        assertFalse(old.attempted.get())
-        f.assertNoRequest()
-        f.session("AA:BB:CC:44:55:66")
-        f.arm(true, true)
-        val (head, command) = f.request()
-        assertEquals("AA:BB:CC:44:55:66", (command["params"] as? Map<*, *>)?.get("deviceID"))
-        f.respond(head)
+        assertFalse(f.client.bluetoothDisableAccepted(setup))
     }
 
-    @Test fun queuedOldRequestCannotCrossIntoNewControlConnection() = Fixture().use { f ->
-        f.session()
-        synchronized(f.field("rtspWriteLock")!!) {
-            f.arm(true, true)
-            assertTrue(f.requestQueued.await(3, TimeUnit.SECONDS))
-            f.client.close()
-            f.peer.close()
-            f.peer = f.connect()
+    @Test fun missingCapabilityPlaceholderOrRejectedRecordCannotSend() = Fixture().use { f ->
+        f.arm(f.setup(receiverIds = null))
+        f.arm(f.setup(receiverIds = listOf(DeviceIdentity.PLACEHOLDER_MAC, "unknown")))
+        f.arm(f.setup(phone = DeviceIdentity.PLACEHOLDER_MAC))
+        f.arm(f.setup(), record = false)
+        f.assertSilent()
+        assertEquals(0, f.registrations.get())
+    }
+
+    @Test fun feedbackHandlesBothStartupOrdersAndCannotAcceptTheCommand() {
+        for (carPlayFirst in listOf(true, false)) Fixture().use { f ->
+            val setup = f.setup()
+            if (carPlayFirst) f.source = null else f.controlReady = false
+            f.arm(setup)
+            f.assertSilent()
+            f.client.startFeedbackLoop(100)
+            val first = f.read()
+            assertTrue(first.head.startsWith("POST /feedback "))
+            f.reply(first)
+            assertEquals(0, f.registrations.get())
+            f.source = Any()
+            f.controlReady = true
+            val command = f.untilCommand()
+            assertEquals("disableBluetooth", command.body["type"])
+            val feedback = f.read()
+            assertTrue(feedback.head.startsWith("POST /feedback "))
+            f.reply(feedback)
+            f.reply(command, "422 Expected 200")
+            assertTrue(f.response.await(3, TimeUnit.SECONDS))
+            assertFalse(f.client.bluetoothDisableAccepted(setup))
+            f.arm(setup)
+            repeat(2) {
+                val next = f.read()
+                assertTrue(next.head.startsWith("POST /feedback "))
+                f.reply(next)
+            }
+            assertEquals(1, f.registrations.get())
         }
-        f.assertNoRequest()
     }
 
-    @Test fun acceptedStateExpiresWhenControlConnectionCloses() = Fixture().use { f ->
-        f.session()
-        f.arm(true, true)
-        f.respond(f.request().first)
-        assertTrue(f.client.bluetoothDisableAccepted)
-        f.client.close()
-        assertFalse(f.client.bluetoothDisableAccepted)
-        f.peer.close()
-        f.peer = f.connect()
-        f.session()
-        assertFalse(f.client.bluetoothDisableAccepted)
+    @Test fun queuedSourceReplacementControlLossOrCancellationDoesNotSpendTheAttempt() {
+        val changes = listOf<Fixture.() -> Unit>({ source = Any() }, { controlReady = false }, { current = false })
+        for (change in changes) Fixture().use { f ->
+            val setup = f.setup()
+            val lock = AirPlayClient::class.java.getDeclaredField("rtspWriteLock").apply { isAccessible = true }.get(f.client)
+            synchronized(checkNotNull(lock)) {
+                f.arm(setup)
+                f.change()
+            }
+            f.assertSilent()
+            assertEquals(0, f.registrations.get())
+            f.controlReady = true
+            f.current = true
+            f.client.startFeedbackLoop(100)
+            f.reply(f.untilCommand())
+            assertTrue(f.response.await(3, TimeUnit.SECONDS))
+            assertTrue(f.client.bluetoothDisableAccepted(setup))
+            assertEquals(1, f.registrations.get())
+        }
     }
 
-    @Test fun lateResponseCannotAcceptReplacementSetupOnSameConnection() = Fixture().use { f ->
-        f.session()
-        f.arm(true, true)
-        val (head, _) = f.request()
-        f.session()
-        f.respond(head)
-        assertFalse(f.client.bluetoothDisableAccepted)
+    @Test fun lateResponseAndOldActivationCannotCrossSetupOnSameSocket() = Fixture().use { f ->
+        val old = f.setup()
+        f.arm(old)
+        val command = f.read()
+        val replacement = f.setup("AA:BB:CC:44:55:66")
+        f.reply(command)
+        f.arm(old)
+        f.assertSilent()
+        assertFalse(f.client.bluetoothDisableAccepted(old))
+        assertFalse(f.client.bluetoothDisableAccepted(replacement))
+        f.arm(replacement)
+        val next = f.read()
+        assertEquals(mapOf("deviceID" to "AA:BB:CC:44:55:66"), next.body["params"])
+        f.reply(next)
+        assertTrue(f.response.await(3, TimeUnit.SECONDS))
+        assertTrue(f.client.bluetoothDisableAccepted(replacement))
+        assertFalse(f.client.bluetoothDisableAccepted(old))
     }
 
-    @Test fun controlFailureDoesNotAcceptHandoff() = Fixture().use { f ->
-        f.session()
-        f.arm(true, true)
-        f.request()
-        f.peer.close()
-        assertTrue(f.requestFailed.await(3, TimeUnit.SECONDS))
-        assertFalse(f.client.bluetoothDisableAccepted)
-    }
-
-    @Test fun missingResponseTimesOutWithoutAcceptingOrRetrying() = Fixture().use { f ->
-        f.session()
-        f.arm(true, true)
-        f.request()
-        assertTrue(f.requestFailed.await(12, TimeUnit.SECONDS))
-        assertTrue(f.logs.any { it.startsWith("BT-DISABLE: request failed") && it.contains("RTSP 超时") })
-        assertFalse(f.client.bluetoothDisableAccepted)
-        f.arm(true, true)
-        f.assertNoRequest()
-    }
-
-    @Test fun bluetoothCloseBeforeRealResponseStopsRecoveryAfter200Only() = Fixture().use { f ->
-        val links = BtLinkOwnership { 1_000L }
-        val recovery = BtLinkRecovery({ 1_000L }, 180_000L)
-        val owner = links.claim("outbound")!!
-        recovery.expectHandoff(owner) { f.client.bluetoothDisableAccepted }
-        f.session()
-        f.arm(true, true)
-        val (head, _) = f.request()
-        owner.finish()
-        recovery.noteLost("car", owner)
-        assertEquals("car", recovery.target(true))
-        f.respond(head)
-        assertNull(recovery.target(true))
-        f.client.close()
-        assertEquals("car", recovery.target(true))
+    @Test fun missingResponseTimesOutWithoutRetry() = Fixture().use { f ->
+        val setup = f.setup()
+        f.arm(setup)
+        val command = f.read()
+        assertTrue(f.failed.await(13, TimeUnit.SECONDS))
+        f.reply(command)
+        f.arm(setup)
+        f.assertSilent()
+        assertFalse(f.client.bluetoothDisableAccepted(setup))
+        assertEquals(1, f.registrations.get())
     }
 }

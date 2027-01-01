@@ -20,7 +20,11 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 车机订阅的蜂窝与通话状态、方向盘电话键，用户可跳过。 -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
     <!-- Live Updates：支持的系统可将连接通知提升为实时状态，无需额外运行时授权。 -->
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -36,6 +40,7 @@
 
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
     <queries>
         <package android:name="com.autonavi.amapauto" />
@@ -78,7 +83,7 @@
         <service
             android:name=".service.CarPlayService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
+            android:foregroundServiceType="connectedDevice|mediaPlayback" />
 
         <receiver android:name=".widget.WideConnectionWidget" android:label="@string/widget_connect" android:exported="false">
             <intent-filter>
@@ -126,18 +131,12 @@
             </intent-filter>
         </receiver>
 
-        <!-- 车机远离后的收摊闹钟（2026-10-30）：蓝牙断开 30 秒未回连 → 结束会话、
-             停保活服务、退出进程。
-
-             必须 exported="false"：上面那个接收器为了收系统 ACL 广播不得不导出，
-             而「退出进程」这种动作若也放在那里，任何第三方应用发一条广播就能把本应用
-             掐掉。这里只由本应用自己的 PendingIntent 显式投递，不设 intent-filter。 -->
+        <!-- 等车和离车的备用闹钟，仅由本应用的 PendingIntent 显式投递。 -->
         <receiver
             android:name=".service.CarIdleReceiver"
             android:exported="false" />
 
-        <!-- 通知监听（媒体会话枚举）：音乐卡需要「通知使用权」，
-             需用户在系统设置里手动授权（不再有 shell 静默授权通道） -->
+        <!-- 用户可在系统设置中授予通知使用权。用于媒体会话，以及已授权电话状态时的标准通话通知。 -->
         <service
             android:name=".media.MediaListenerService"
             android:exported="false"

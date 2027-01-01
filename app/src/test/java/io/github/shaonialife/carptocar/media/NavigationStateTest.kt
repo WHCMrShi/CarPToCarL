@@ -28,24 +28,34 @@ class NavigationStateTest {
         }
     }
 
-    @Test fun endedDurationIsFrozenAndDuplicateEndDoesNotExtendTenSecondHold() {
+    @Test fun summarySurvivesLongIdleAndDuplicateEndUntilNextGuide() {
         val state = started()
         state.receive(owner, event(1), 10); state.display(300)
         state.receive(owner, event(3, 24, distance = 0), 1000)
-        state.receive(owner, event(3, 24, distance = 0), 9000)
-        assertEquals("驾驶时长：00:01", state.display(10999).artist)
-        assertNull(state.display(10999).icon)
-        assertEquals("等待导航", state.display(11000).title)
+        val summary = state.display(1000)
+        assertEquals("驾驶时长：00:01", summary.artist)
+        assertNull(summary.icon)
+        assertEquals(summary, state.display(3600000))
+        state.receive(owner, event(3, 24, distance = 0), 3600001)
+        assertEquals(summary, state.display(3600002))
+        state.receive(owner, event(3, 24, distance = 1), 3601000)
+        assertEquals("导航结束", state.display(3601000).title)
+        state.receive(owner, event(1), 3601100)
+        assertEquals("导航结束", state.display(3601349).title)
+        assertEquals("100m 左转", state.display(3601350).title)
+        assertNull(state.display(3601350).endedDurationMs)
+        state.receive(owner, event(3, 24, distance = 0), 3603000)
+        assertEquals("驾驶时长：00:02", state.display(3603000).artist)
     }
 
-    @Test fun newGuideDuringEndHoldCannotBeDestroyedByOldDeadlineOrResurrectAfterEnd() {
+    @Test fun endDiscardsPendingGuideAndNextUpdateReplacesSummary() {
         val state = started()
         state.receive(owner, event(3, 24, distance = 0), 100)
         state.receive(owner, event(1), 200)
         state.receive(owner, event(3, 24, distance = 0), 300)
         assertEquals("导航结束", state.display(600).title)
-        assertEquals("等待导航", state.display(10300).title)
         state.receive(owner, event(2), 10400)
+        assertEquals("导航结束", state.display(10400).title)
         assertEquals("100m 左转", state.display(11000).title)
     }
 
@@ -81,6 +91,55 @@ class NavigationStateTest {
         state.receive(owner, event(1, distance = 300, icon = null), 2000)
         assertNull(state.display(2300).icon)
         assertEquals(0, state.display(2300).nowPlaying().elapsedMs)
+    }
+
+    @Test fun turnUsesFirstEventDeadlineAndPublishesOnlyTheLatestGuide() {
+        val state = started()
+        assertNull(state.turnRefreshAt())
+        state.receive(owner, event(distance = 180), 10)
+        assertEquals(260L, state.turnRefreshAt())
+        state.receive(owner, event(1, 3, distance = 150), 100)
+        state.receive(owner, event(2, 3, "新道路", 120), 250)
+        assertEquals(260L, state.turnRefreshAt())
+        assertEquals("等待导航", state.display(259).title)
+        val guide = state.display(260)
+        assertEquals("120m 右转", guide.title)
+        assertEquals("新道路", guide.artist)
+        assertNull(state.turnRefreshAt())
+    }
+
+    @Test fun distanceUpdatesWaitForTickUnlessTheTurnChangesWithinTheirBatch() {
+        val state = started()
+        state.receive(owner, event(1), 0)
+        state.display(250)
+        state.receive(owner, event(1), 300) // Duplicate SHOW.
+        state.receive(owner, event(distance = 95), 400)
+        assertNull(state.turnRefreshAt())
+        state.receive(owner, event(turn = 3, distance = 90), 500)
+        assertEquals(550L, state.turnRefreshAt())
+        assertEquals("90m 右转", state.display(550).title)
+        state.receive(owner, event(turn = 3, distance = 80), 700)
+        assertNull(state.turnRefreshAt())
+        state.receive(owner, event(1, 3, "下一道路", 200), 800)
+        assertEquals(950L, state.turnRefreshAt())
+    }
+
+    @Test fun endClearAndNewOwnerDiscardPendingTurnDeadline() {
+        val state = started()
+        state.receive(owner, event(1), 10)
+        state.receive(owner, event(3, 24, distance = 0), 100)
+        assertNull(state.turnRefreshAt())
+        assertEquals("导航结束", state.display(260).title)
+        state.receive(owner, event(1), 300)
+        val replacement = Any()
+        state.begin(replacement)
+        state.receive(owner, event(1), 350)
+        assertNull(state.turnRefreshAt())
+        state.receive(replacement, event(2), 400)
+        assertEquals(650L, state.turnRefreshAt())
+        state.clear()
+        assertNull(state.turnRefreshAt())
+        assertEquals("等待导航", state.display(650).title)
     }
 
     @Test fun duplicateStatusHintDoesNotReplaceRoadOrIcon() {

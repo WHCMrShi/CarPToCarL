@@ -1,21 +1,7 @@
 package io.github.shaonialife.carptocar.input
 
-/**
- * 触摸 HID 报文解析。
- *
- * 两种报文格式，**由设备 HID 描述符区分**（不按车机型号或 uuid 写死）：
- *  - **多槽格式**（DiPlay 测试台）：12 字节 = 2 槽 × 6 字节
- *    [槽号][按下 0/1][X u16LE][Y u16LE]；描述符是 Digitizer(0x0D) 页、每指含
- *    Tip Switch + X/Y 两个 16bit 字段。
- *  - **单指绝对坐标**（奥迪 MIB3 eso_touchScreen）：5 字节
- *    [tip 1bit + 7bit 填充][X u16LE][Y u16LE]；描述符同为 Digitizer 页但字段布局不同。
- *
- * 判定顺序：先看描述符里 X/Y 的 Report Size（16bit）与是否只有一个手指 Collection；
- * 描述符不可用时回退到「报文长度」判据（5B → 单指，12B+ → 多槽）。
- */
+/** Q4 的五字节绝对坐标和 DiPlay 的双槽报告。 */
 object TouchReports {
-    const val TOUCH_UUID_HEX = "2a2a2a2a"
-    const val KNOB_UUID_HEX = "2a2a2a2b"
     private const val SLOTS = 2
     private const val BYTES_PER_FINGER = 6
 
@@ -26,175 +12,88 @@ object TouchReports {
         val down: Boolean,
     )
 
-    /** 触摸报文格式（由描述符或报文长度判定）。 */
-    enum class Format { MULTI_SLOT, SINGLE_ABSOLUTE }
-
-    /**
-     * 按描述符判定触摸格式；非 Digitizer 页（触摸设备）返回 null。
-     *
-     * 识别依据：Digitizer 页（0x0D）出现且含 X/Y 的 16bit 输入 → 触摸设备；
-     * 单指 Collection（描述符里只有一个 0x22=Contact Identifier 的 Application）
-     * 且报文为 5 字节布局 → SINGLE_ABSOLUTE。
-     */
-    fun formatFromDescriptor(descriptor: ByteArray): Format? {
-        var page = 0
-        var sawDigitizer = false
-        var has16BitXy = false
-        // 单指/多槽都含 Contact ID(0x22) 的 Finger Collection；以「X 的 ReportSize=16」
-        // 作为两种格式共有的识别点，再用描述符长度与 bytes-per-finger 差异区分。
-        var index = 0
-        while (index < descriptor.size) {
-            val prefix = descriptor[index].toInt() and 0xFF
-            val size = prefix and 0x03
-            val type = (prefix shr 2) and 0x03
-            val tag = (prefix shr 4) and 0x0F
-            val dataBytes =
-                when (size) {
-                    0 -> 0
-                    1 -> 1
-                    2 -> 2
-                    else -> 4
-                }
-            if (index + 1 + dataBytes > descriptor.size) break
-            var value = 0
-            for (offset in 0 until dataBytes) {
-                value = value or ((descriptor[index + 1 + offset].toInt() and 0xFF) shl (8 * offset))
-            }
-            index += 1 + dataBytes
-            when {
-                type == 1 && tag == 0x0 -> if (value == 0x0D) sawDigitizer = true
-                // Report Size（全局项 tag=7）＝16 → X/Y 为 16bit（两种格式都是）
-                type == 1 && tag == 0x7 -> if (value == 16) has16BitXy = true
-            }
-        }
-        if (!sawDigitizer) return null
-        if (!has16BitXy) return null
-        // 奥迪单指描述符 62B、DiPlay 双指描述符更长（含两个 Finger Collection）。
-        // 单一手指 Collection 的判定：Contact Identifier(0x09 0x22) 出现次数。
-        val fingerCollections = countOccurrences(descriptor, byteArrayOf(0x09, 0x22))
-        return if (fingerCollections <= 1) Format.SINGLE_ABSOLUTE else Format.MULTI_SLOT
-    }
-
-    private fun countOccurrences(
-        haystack: ByteArray,
-        needle: ByteArray,
-    ): Int {
-        var count = 0
-        var index = 0
-        while (index <= haystack.size - needle.size) {
-            var match = true
-            for (offset in needle.indices) {
-                if (haystack[index + offset] != needle[offset]) {
-                    match = false
-                    break
-                }
-            }
-            if (match) {
-                count++
-                index += needle.size
-            } else {
-                index++
-            }
-        }
-        return count
-    }
-
-    /**
-     * 解析触摸报文。
-     * @param format 描述符判定的格式；null 时按报文长度回退（5B=单指，≥12B=多槽）
-     */
-    fun parse(
-        report: ByteArray,
-        format: Format? = null,
-    ): List<Contact>? {
-        val resolved =
-            format ?: when {
-                report.size == 5 -> Format.SINGLE_ABSOLUTE
-                report.size >= SLOTS * BYTES_PER_FINGER -> Format.MULTI_SLOT
-                else -> return null
-            }
-        return when (resolved) {
-            Format.SINGLE_ABSOLUTE -> parseSingleTouch(report)
-            Format.MULTI_SLOT -> parseMultiSlot(report)
-        }
-    }
+    enum class Format { SINGLE_ABSOLUTE, MULTI_SLOT }
 
     fun interface ContactSink {
         fun onContact(slot: Int, x: Int, y: Int, down: Boolean)
     }
 
-    private fun resolve(report: ByteArray, format: Format?): Format? = format ?: when {
-        report.size == 5 -> Format.SINGLE_ABSOLUTE
-        report.size >= SLOTS * BYTES_PER_FINGER -> Format.MULTI_SLOT
-        else -> null
-    }
-
-    fun canParse(report: ByteArray, format: Format?): Boolean = resolve(report, format) != null
-
-    /** 与 parse 的边界行为一致；稳定的 sink 可避免每报告创建 List/Contact。 */
-    fun visit(report: ByteArray, format: Format?, sink: ContactSink) {
-        when (resolve(report, format)) {
-            Format.SINGLE_ABSOLUTE -> if (report.size >= 5) {
-                sink.onContact(0, readU16Le(report, 1), readU16Le(report, 3), report[0].toInt() and 1 != 0)
+    /** 按 HID 短项读取 Touch Screen 和 Finger Collection，避免将坐标上限中的字节误认成 Usage。 */
+    fun formatFromDescriptor(descriptor: ByteArray): Format? {
+        var page = 0
+        var usage = 0
+        var reportSize = 0
+        var touchScreen = false
+        var fingers = 0
+        var pendingAxes = 0
+        var axes = 0
+        var index = 0
+        while (index < descriptor.size) {
+            val prefix = descriptor[index++].toInt() and 0xFF
+            val length = when (val size = prefix and 3) {
+                3 -> 4
+                else -> size
             }
-            Format.MULTI_SLOT -> if (report.size >= SLOTS * BYTES_PER_FINGER) {
-                for (slot in 0 until SLOTS) {
-                    val offset = slot * BYTES_PER_FINGER
-                    sink.onContact(slot, readU16Le(report, offset + 2), readU16Le(report, offset + 4),
-                        report[offset + 1].toInt() and 255 == 1)
+            if (index + length > descriptor.size) return null
+            var value = 0
+            for (offset in 0 until length) {
+                value = value or ((descriptor[index++].toInt() and 0xFF) shl (8 * offset))
+            }
+            when (prefix and 0xFC) {
+                0x04 -> page = value
+                0x08 -> {
+                    usage = value
+                    // X/Y 可分别声明，也可共用一次 Report Count 2 的 Input。
+                    if (page == 1 && usage == 0x30) pendingAxes = pendingAxes or 1
+                    if (page == 1 && usage == 0x31) pendingAxes = pendingAxes or 2
+                }
+                0x74 -> reportSize = value
+                0xA0 -> {
+                    if (page == 0x0D && usage == 0x04 && value == 1) touchScreen = true
+                    if (touchScreen && page == 0x0D && usage == 0x22) fingers++
+                }
+                0x80 -> {
+                    // Generic Desktop 的 X/Y 必须为绝对坐标输入。
+                    if (reportSize == 16 && (value and 5) == 0) axes = axes or pendingAxes
                 }
             }
-            null -> Unit
+            // 局部 Usage 在每个 Main 项之后失效。
+            if ((prefix and 0x0C) == 0) {
+                usage = 0
+                pendingAxes = 0
+            }
+        }
+        if (axes != 3) return null
+        return when (fingers) {
+            1 -> Format.SINGLE_ABSOLUTE
+            SLOTS -> Format.MULTI_SLOT
+            else -> null
         }
     }
 
-    /** 仅用于保留原有 UP 诊断策略，不分配触点集合。 */
-    fun hasPrimaryRelease(report: ByteArray, format: Format?): Boolean = when (resolve(report, format)) {
-        Format.SINGLE_ABSOLUTE -> report.size >= 5 && report[0].toInt() and 1 == 0
-        Format.MULTI_SLOT -> report.size >= SLOTS * BYTES_PER_FINGER && report[1].toInt() and 255 != 1
-        null -> false
-    }
-
-    /** 兼容旧调用点：按 uuid 选择解析器（描述符不可得时的回退路径）。 */
-    fun parseByUuid(
-        uuid: String?,
-        report: ByteArray,
-    ): List<Contact>? =
-        when (uuid) {
-            TOUCH_UUID_HEX -> parseMultiSlot(report)
-            // 单指设备（各车机 uuid 不同）：用报文长度自证
-            else -> parse(report, format = null)
+    /** format 为空仅用于没有描述符的设备。整份报告校验通过才投递，不分配触点集合。 */
+    fun visit(report: ByteArray, format: Format?, sink: ContactSink): Boolean {
+        when {
+            report.size == 5 && format != Format.MULTI_SLOT -> {
+                // Digitizers Touch (0x33) 占低一位，随后是 X、Y 两个小端无符号数。
+                sink.onContact(0, readU16Le(report, 1), readU16Le(report, 3), report[0].toInt() and 1 != 0)
+            }
+            report.size >= SLOTS * BYTES_PER_FINGER && format != Format.SINGLE_ABSOLUTE -> {
+                for (slot in 0 until SLOTS) {
+                    val offset = slot * BYTES_PER_FINGER
+                    sink.onContact(
+                        slot,
+                        readU16Le(report, offset + 2),
+                        readU16Le(report, offset + 4),
+                        report[offset + 1].toInt() == 1,
+                    )
+                }
+            }
+            else -> return false
         }
-
-    /** 多槽格式解析（DiPlay 测试台：12 字节 2 槽）。 */
-    fun parseMultiSlot(report: ByteArray): List<Contact> {
-        if (report.size < SLOTS * BYTES_PER_FINGER) return emptyList()
-        return (0 until SLOTS).mapNotNull { slot ->
-            val offset = slot * BYTES_PER_FINGER
-            Contact(
-                slot = slot,
-                down = report[offset + 1].toInt() and 0xFF == 1,
-                xPixels = readU16Le(report, offset + 2),
-                yPixels = readU16Le(report, offset + 4),
-            )
-        }
+        return true
     }
 
-    /** 单指绝对坐标：5 字节 [tip 1bit][X u16LE][Y u16LE]。 */
-    fun parseSingleTouch(report: ByteArray): List<Contact> {
-        if (report.size < 5) return emptyList()
-        return listOf(
-            Contact(
-                slot = 0,
-                down = report[0].toInt() and 0x01 != 0,
-                xPixels = readU16Le(report, 1),
-                yPixels = readU16Le(report, 3),
-            ),
-        )
-    }
-
-    private fun readU16Le(
-        source: ByteArray,
-        offset: Int,
-    ): Int = (source[offset].toInt() and 0xFF) or ((source[offset + 1].toInt() and 0xFF) shl 8)
+    private fun readU16Le(source: ByteArray, offset: Int): Int =
+        (source[offset].toInt() and 0xFF) or ((source[offset + 1].toInt() and 0xFF) shl 8)
 }

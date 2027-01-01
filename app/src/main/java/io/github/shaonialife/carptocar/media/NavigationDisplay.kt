@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.media
 
+import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import java.util.Locale
 
 /** Per-HU input, independent of the selected instrument display mode. No Android or transport IO. */
@@ -12,10 +13,11 @@ internal data class NavigationDisplay(
     fun nowPlaying(artwork: ArtworkSource? = null, music: io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying? = null) = io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying(
         title, artist, music?.title?.takeIf { it.isNotBlank() } ?: "暂无音乐",
         music?.durationMs?.coerceAtLeast(0) ?: 0,
-        music?.status ?: io.github.shaonialife.carptocar.iap2.Iap2NowPlaying.STATUS_PAUSED,
+        // 普通媒体页在 STOPPED 时隐藏详情，音乐停止后仍要显示导航。
+        music?.status?.takeUnless { it == Iap2NowPlaying.STATUS_STOPPED } ?: Iap2NowPlaying.STATUS_PAUSED,
         music?.elapsedMs?.coerceIn(0, music.durationMs.coerceAtLeast(0)) ?: 0,
         shuffleMode = music?.shuffleMode ?: 0, repeatMode = music?.repeatMode ?: 0,
-        appName = "导航", artworkSource = artwork,
+        appName = "导航", artworkSource = artwork, localSource = true,
     )
 }
 
@@ -25,7 +27,6 @@ internal class NavigationState {
     private var startedAt: Long? = null
     private var endedDurationMs: Long? = null
     private var phase = "idle"
-    private var endAt: Long? = null
     private var pending: HudTurn? = null
     private var pendingAt = 0L
     // These segment markers only retain the existing missing-icon policy, never media progress.
@@ -38,16 +39,25 @@ internal class NavigationState {
     private var imageVersion = 0L
     private var current: HudTurn? = null
 
+    // Only a fresh SHOW or a changed turn needs an early publication. Distance updates
+    // still join the batch and never move its original deadline.
+    @Synchronized fun turnRefreshAt(): Long? {
+        val next = pending ?: return null
+        if (pendingStart == null && next.turn == current?.turn) return null
+        return pendingAt + MERGE_MS
+    }
+
     @Synchronized fun begin(source: Any) { reset(); owner = source }
     @Synchronized fun clear() { reset(); owner = null }
     private fun reset() {
-        active = false; startedAt = null; endedDurationMs = null; phase = "idle"; endAt = null
+        active = false; startedAt = null; endedDurationMs = null; phase = "idle"
         pending = null; current = null; setImage(null)
         pendingStart = null; lastShow = null; segment = null; initial = 0
     }
     private fun activate(now: Long) {
         if (active) return
-        reset(); active = true; startedAt = now
+        // Keep the previous summary visible until the first new turn is ready.
+        active = true; startedAt = now
     }
     private fun setImage(bytes: ByteArray?) {
         if (image?.contentEquals(bytes ?: byteArrayOf()) == true || image == null && bytes == null) return
@@ -56,21 +66,19 @@ internal class NavigationState {
 
     @Synchronized fun receive(source: Any, event: HudTurn, now: Long) {
         if (owner !== source || event.distance < 0) return
-        expire(now)
         if (event.action == 3 && event.turn == 24) {
             if (event.distance == 1) {
                 // A status hint only: no destination/prepare layout or icon replacement.
                 activate(now)
-            } else if (event.distance == 0 && (phase != "end" || active || pending != null)) {
+            } else if (event.distance == 0 && (phase != "end" || active)) {
                 val duration = startedAt?.let { (now - it).coerceAtLeast(0) }
-                reset(); endedDurationMs = duration; phase = "end"; endAt = now + 10_000
+                reset(); endedDurationMs = duration; phase = "end"
             }
             return
         }
         if (event.action !in 1..2) return
         activate(now)
         flush(now)
-        active = true; endAt = null
         if (event.action == 1) {
             val previous = lastShow
             val duplicate = previous != null && now - lastShowAt in 0..1_000 &&
@@ -88,11 +96,11 @@ internal class NavigationState {
 
     private fun flush(now: Long) {
         val next = pending ?: return
-        if (now - pendingAt < 250) return
+        if (now - pendingAt < MERGE_MS) return
         pending = null
         val start = pendingStart
         pendingStart = null
-        active = true; endAt = null; phase = "guide"
+        endedDurationMs = null; phase = "guide"
         val old = segment
         val distanceJump = old != null && next.distance - old.distance > maxOf(100, initial / 5)
         val newSegment = start != null || old == null || next.turn != old.turn ||
@@ -103,13 +111,8 @@ internal class NavigationState {
         if (next.icon != null) setImage(next.icon.takeIf { it.isNotEmpty() }) else if (newSegment) setImage(null)
     }
 
-    private fun expire(now: Long) {
-        if (endAt?.let { now >= it } == true) reset()
-    }
     @Synchronized fun display(now: Long): NavigationDisplay {
-        // A fresh guide arriving during the end hold takes precedence over its old expiry.
-        if (pending != null) flush(now)
-        expire(now)
+        flush(now)
         val turn = current
         val guide = phase == "guide" && turn != null
         return NavigationDisplay(
@@ -123,6 +126,7 @@ internal class NavigationState {
         )
     }
     companion object {
+        private const val MERGE_MS = 250L
         const val BLANK = "   " // Three ASCII spaces: Q4 trim/placeholder behavior is an experiment.
         fun formatDrivingDuration(milliseconds: Long): String {
             val seconds = milliseconds.coerceAtLeast(0) / 1_000

@@ -1,15 +1,29 @@
 package io.github.shaonialife.carptocar.bt
 
-/** A single two-second settling window after a long observer gap, without moving the idle deadline. */
+/** 预算已到且刚从长停顿恢复时，只给在途事件一次处理机会。 */
 internal class IdleResumeWindow {
     private var lastAt: Long? = null
     private var until = 0L
-    fun reset() { lastAt = null; until = 0 }
-    fun defer(now: Long, wanted: Boolean): Boolean {
+
+    fun reset() {
+        lastAt = null
+        until = 0L
+    }
+
+    fun defer(now: Long, expired: Boolean, schedule: (Long) -> Unit): Boolean {
         val previous = lastAt
         lastAt = now
-        if (!wanted) { until = 0; return false }
-        if (previous != null && now - previous >= 10_000) until = now + 2_000
+        if (!expired) {
+            until = 0L
+            return false
+        }
+        // 复核本身也可能迟到，不能再次延长同一轮宽限。
+        if (until == 0L && previous != null && now - previous >= 10_000) {
+            until = now + GRACE_MS
+            schedule(GRACE_MS)
+        }
         return now < until
     }
+
+    private companion object { const val GRACE_MS = 2_000L }
 }

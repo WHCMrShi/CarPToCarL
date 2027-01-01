@@ -28,4 +28,23 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
     </style>
+    <style name="Q4SettingSwitch">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">@dimen/q4_row_height</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:textColor">@color/m3_on_surface</item>
+        <item name="android:thumb">@drawable/sw_thumb</item>
+        <item name="track">@drawable/sw_track</item>
+        <item name="switchMinWidth">@dimen/q4_touch_min</item>
+        <item name="switchPadding">@dimen/q4_panel_spacing</item>
+    </style>
+
+    <style name="Q4SettingDivider">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">@dimen/q4_stroke</item>
+        <item name="android:background">@color/m3_outline_var</item>
+    </style>
+
 </resources>

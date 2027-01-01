@@ -6,6 +6,20 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 class SourceKeyFrameInitTest {
+    @Test fun firstFrameWatchRequiresLiveInputAndNoDeliveryOnTheSameScreenAndSource() {
+        val screen = Any()
+        val source = Any()
+        val watch = FirstFrameWatch(screen, source, received = 8, delivered = 6)
+        assertTrue(watch.needsKeyFrame(screen, source, 9, 6))
+        assertFalse(watch.needsKeyFrame(screen, source, 8, 6)) // Static source
+        assertFalse(watch.needsKeyFrame(screen, source, 9, 7))
+        assertFalse(watch.needsKeyFrame(screen, source, 8, 7)) // Cached replay
+        assertFalse(watch.needsKeyFrame(screen, null, 9, 6))
+        assertFalse(watch.needsKeyFrame(screen, Any(), 9, 6))
+        assertFalse(watch.needsKeyFrame(Any(), source, 9, 6))
+        assertFalse(watch.needsKeyFrame(null, source, 9, 6))
+    }
+
     private class Harness(ordered: Boolean = true) {
         var now = 100L
         var current = true

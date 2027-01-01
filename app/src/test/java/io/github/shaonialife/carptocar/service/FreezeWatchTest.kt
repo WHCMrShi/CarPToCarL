@@ -14,6 +14,18 @@ import org.junit.Test
  */
 class FreezeWatchTest {
     @Test
+    fun stallUsesOnlyThePreviousHeartbeatAndSeparatesSleepFromCpuTime() {
+        val watch = FreezeWatch()
+        watch.tick(1_000, 900, 20, true)
+        watch.tick(2_000, 1_900, 50, false)
+        assertEquals(13_000L, watch.tick(16_000, 11_900, 250, true))
+        assertEquals("uptimeGapMs=10000 sleepMs=4000 processCpuDeltaMs=200 uiVisible=false->true", watch.stallDetails)
+        watch.reset()
+        assertEquals(0L, watch.tick(40_000, 28_000, 300, true))
+        assertEquals("", watch.stallDetails)
+    }
+
+    @Test
     fun `正常秒级心跳不判定为冻结`() {
         val watch = FreezeWatch()
         var now = 10_000L

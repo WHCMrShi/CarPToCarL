@@ -54,6 +54,7 @@ object DarkMessageDialog {
         message: String,
         actions: List<Action>,
         cancelable: Boolean = true,
+        stackActions: Boolean = false,
         onCancel: (() -> Unit)? = null,
     ): AlertDialog {
         val view = LayoutInflater.from(activity).inflate(R.layout.dialog_message, null)
@@ -63,8 +64,7 @@ object DarkMessageDialog {
         titleView.text = title
         bodyView.text = message
 
-        val density = activity.resources.displayMetrics.density
-        val vertical = actions.size > 2 || activity.resources.configuration.fontScale > 1.3f
+        val vertical = stackActions || actions.size > 2 || activity.resources.configuration.fontScale > 1.3f
         actionRow.orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         actionRow.gravity = if (vertical) Gravity.END else Gravity.END or Gravity.CENTER_VERTICAL
 
@@ -76,7 +76,7 @@ object DarkMessageDialog {
 
         actions.forEachIndexed { index, action ->
             actionRow.addView(
-                buildButton(activity, action, density, vertical, isFirst = index == 0) {
+                buildButton(activity, action, vertical, isFirst = index == 0) {
                     action.onClick()
                     if (action.dismissOnClick) dialog.dismiss()
                 },
@@ -101,7 +101,6 @@ object DarkMessageDialog {
     private fun buildButton(
         activity: Activity,
         action: Action,
-        density: Float,
         vertical: Boolean,
         isFirst: Boolean,
         onClick: () -> Unit,
@@ -109,13 +108,13 @@ object DarkMessageDialog {
         TextView(activity).apply {
             text = action.label
             textSize = 14f
-            minimumHeight = (48 * density).toInt()
+            minimumHeight = resources.getDimensionPixelSize(R.dimen.q4_touch_min)
             isFocusable = true
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
-            val padH = (16 * density).toInt()
-            val padV = (10 * density).toInt()
-            setPadding(padH, padV, padH, padV)
+            val padH = resources.getDimensionPixelSize(R.dimen.q4_control_inset)
+            val gap = resources.getDimensionPixelSize(R.dimen.q4_control_gap)
+            setPadding(padH, gap, padH, gap)
             when (action.emphasis) {
                 Emphasis.PRIMARY -> {
                     background = activity.getDrawable(R.drawable.bg_cta_fill)
@@ -126,7 +125,7 @@ object DarkMessageDialog {
                     // 危险动作：暗红底 + 浅红字（复用错误容器色）
                     background =
                         GradientDrawable().apply {
-                            cornerRadius = 999f * density
+                            cornerRadius = activity.resources.getDimension(R.dimen.q4_corner_action)
                             setColor(activity.getColor(R.color.m3_err_container))
                         }
                     setTextColor(activity.getColor(R.color.m3_on_err_container))
@@ -152,8 +151,7 @@ object DarkMessageDialog {
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                         ).apply {
-                            // 竖排：按钮之间留 6dp（首个不留）
-                            if (!isFirst) topMargin = (6 * density).toInt()
+                            if (!isFirst) topMargin = gap
                         }
                 } else {
                     LinearLayout
@@ -161,8 +159,7 @@ object DarkMessageDialog {
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                         ).apply {
-                            // 横排：首项贴右缘，后续各项之间留 6dp
-                            if (!isFirst) marginStart = (6 * density).toInt()
+                            if (!isFirst) marginStart = gap
                         }
                 }
             setOnClickListener {

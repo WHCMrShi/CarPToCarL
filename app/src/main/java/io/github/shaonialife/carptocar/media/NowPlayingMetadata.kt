@@ -10,7 +10,11 @@ internal fun MediaSessionsState.NowPlaying.toCarPlayNowPlaying(nowMs: Long): Car
         artist = artist,
         album = album?.takeIf { it.isNotBlank() },
         durationMs = durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-        status = if (playing) Iap2NowPlaying.STATUS_PLAYING else Iap2NowPlaying.STATUS_PAUSED,
+        status = when {
+            playing -> Iap2NowPlaying.STATUS_PLAYING
+            stopped -> Iap2NowPlaying.STATUS_STOPPED
+            else -> Iap2NowPlaying.STATUS_PAUSED
+        },
         elapsedMs = displayPositionAt(nowMs).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
         appName = pkg,
         artworkSource = artworkSource,
